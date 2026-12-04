@@ -293,11 +293,20 @@ remote-editing loop, where they are weakest:
   `wal_keep_segments` in 13+ or `promote_trigger_file` in 16+, with what to
   use instead; click one to go to it. For a check that also reloads, set the
   rule's reload to `builtin:postgresql-reload` in Settings → Checks.
-- **Lasting terminals** (the ⏷ next to + Terminal): the shell runs in tmux
-  (or screen) on the server, so `pg_upgrade`, a dump or a release upgrade
-  keeps going when the connection drops. The tab goes back into it on
-  reconnect, and after restarting MalasDoh; closed tabs can be reattached
-  from the same menu. Type `exit` in it to end it.
+- **Lasting terminals**: the shell runs in tmux (or screen) on the server,
+  so `pg_upgrade`, a dump or a release upgrade keeps going when the
+  connection drops. The tab goes back into it on reconnect, and after
+  restarting MalasDoh, at the window's size. Turn on "Terminals keep running
+  if the connection drops" in a connection's settings to make every terminal
+  there lasting, or open one at a time from the ⏷ next to + Terminal. It is
+  off by default: some servers have neither tmux nor screen (MalasDoh then
+  opens an ordinary terminal and says so), and a forgotten tmux keeps running
+  until ended. When a drop ends ordinary terminals, MalasDoh offers once to
+  make that connection's terminals last. Inside tmux, the mouse wheel or a
+  swipe scrolls tmux's history, and what you select is copied to your
+  clipboard (OSC 52); hold Shift to select with MalasDoh instead. The ⏷ menu
+  lists the server's lasting terminals: go back to a closed one, or End it
+  (and whatever runs in it). Typing `exit` in one ends it too.
 - **Resilience**: a dropped connection is detected; open files keep your
   unsaved edits, and Reconnect picks up where you were. Unsaved edits are
   also written to disk every few seconds, so after a crash, a power cut or

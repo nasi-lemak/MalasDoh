@@ -2863,6 +2863,7 @@ name = "malasdoh"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64",
  "eframe",
  "egui",
  "malasdoh-core",

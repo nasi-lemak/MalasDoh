@@ -17,8 +17,10 @@ scroll back, pinch to zoom, and press and hold to select text.
 
 iOS stops an app's connections soon after it goes to the background.
 MalasDoh reconnects them when you come back; what ran in a lasting terminal
-(… menu, tmux on the server) is still there, while an ordinary terminal
-starts again.
+(tmux on the server) is still there, while an ordinary terminal starts
+again. Open one from … → ⟳ More terminals, or turn on "Terminals keep
+running if the connection drops" in the connection's settings to make them
+all last.
 
 Building needs a Mac with Xcode, and the Rust targets:
 

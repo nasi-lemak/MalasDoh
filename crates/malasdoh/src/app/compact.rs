@@ -114,11 +114,15 @@ fn menu(
         }
         ui.separator();
     }
-    if s.state == ConnState::Connected && ui.button("⟳ New lasting terminal").clicked() {
-        // Keeps running on the server if the connection drops.
-        s.open_lasting_terminal(None, shared, settings);
-        s.compact_view = V::Panes;
-        ui.close();
+    if s.state == ConnState::Connected {
+        let before = s.terms.len();
+        let menu = ui.menu_button("⟳ More terminals", |ui| super::lasting::menu(ui, s, shared, settings));
+        if menu.response.clicked() {
+            s.list_lasting(shared);
+        }
+        if s.terms.len() > before || s.terminals_coming() > 0 {
+            s.compact_view = V::Panes;
+        }
     }
     let device = if s.local.is_some() { "Hide this device's files" } else { "🖥 This device's files" };
     if ui.button(device).clicked() {

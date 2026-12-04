@@ -22,7 +22,10 @@ While connections are open, MalasDoh keeps running in the background with a
 notification ("2 connections open"), so switching apps does not drop them.
 Android's battery saving can still pause it after a long while; MalasDoh
 then reconnects when you come back. For long jobs, use a lasting terminal
-(… menu): it keeps running on the server whatever happens to the phone.
+(… → ⟳ More terminals, or turn on "Terminals keep running if the connection
+drops" in the connection's settings): it runs in tmux on the server, keeps
+going whatever happens to the phone, and the same menu goes back to it or
+ends it.
 
 ## Install
 

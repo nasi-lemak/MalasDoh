@@ -65,6 +65,9 @@ pub struct Terminal {
     log: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)>,
     strip: AnsiStrip,
     osc7: Osc7,
+    osc52: Osc52,
+    /// Text a program on the server put on the clipboard (OSC 52).
+    copied: Option<String>,
     /// The shell's folder, as last reported with OSC 7.
     pub cwd: Option<String>,
     /// How many reports there have been; the first is where the shell started.
@@ -107,6 +110,8 @@ impl Terminal {
             log: None,
             strip: AnsiStrip::default(),
             osc7: Osc7::default(),
+            osc52: Osc52::default(),
+            copied: None,
             cwd: None,
             cwd_reports: 0,
             theme: &crate::themes::THEMES[0],
@@ -137,6 +142,9 @@ impl Terminal {
             if w.write_all(&text).and_then(|_| w.flush()).is_err() {
                 self.log = None;
             }
+        }
+        if let Some(text) = self.osc52.scan(bytes) {
+            self.copied = Some(text);
         }
         let (dir, n) = self.osc7.scan(bytes);
         if let Some(dir) = dir {
@@ -431,8 +439,16 @@ impl Terminal {
         }
     }
 
+    /// The screen's size: (rows, columns).
+    pub fn size(&self) -> (u16, u16) {
+        self.parser.screen().size()
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, opts: &TermOptions) -> TerminalOutput {
         let mut out = TerminalOutput::default();
+        if let Some(text) = self.copied.take() {
+            ui.ctx().copy_text(text);
+        }
         self.theme = opts.theme;
         // Pinch (or Ctrl+scroll) over the terminal: bigger or smaller text.
         let area = ui.available_rect_before_wrap();
@@ -635,13 +651,16 @@ impl Terminal {
         }
 
         if scroll != 0.0 && reporting {
-            // One wheel report per line scrolled, like a real mouse wheel.
+            // One wheel report per notch of a mouse wheel (about three lines
+            // of scrolling), as a real one sends: programs scroll several
+            // lines for each (tmux five, vim three).
+            let notch = 3.0 * cell_h;
             self.scroll_accum += scroll;
-            let lines = (self.scroll_accum / cell_h).trunc() as i64;
+            let lines = (self.scroll_accum / notch).trunc() as i64;
             if lines != 0
                 && let Some(p) = response.hover_pos().or(response.interact_pointer_pos())
             {
-                self.scroll_accum -= lines as f32 * cell_h;
+                self.scroll_accum -= lines as f32 * notch;
                 let (r, c) = to_cell(p);
                 let b = if lines > 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
                 for _ in 0..lines.unsigned_abs().min(5) {
@@ -1119,63 +1138,108 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Finds `ESC ] 7 ; file://host/path` (ended by BEL or ESC \\), the way
-/// shells report their folder, across chunk boundaries.
-#[derive(Default)]
-struct Osc7 {
+/// Finds one kind of OSC sequence (`start`, then up to BEL or ESC \\) in
+/// output that comes in chunks: one split between chunks is kept for the
+/// next. Gives each one's contents.
+struct OscScan {
+    start: &'static [u8],
+    /// Longer sequences are dropped.
+    max: usize,
     /// An unfinished sequence from the previous chunk.
     pending: Vec<u8>,
 }
 
-impl Osc7 {
-    const START: &'static [u8] = b"\x1b]7;";
-    const MAX: usize = 4096;
+impl OscScan {
+    const fn new(start: &'static [u8], max: usize) -> Self {
+        Self { start, max, pending: Vec::new() }
+    }
 
-    /// The last folder reported in `bytes`, if any, and how many reports
-    /// there were.
-    fn scan(&mut self, bytes: &[u8]) -> (Option<String>, u64) {
+    fn scan(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(bytes);
-        let mut found = None;
-        let mut count = 0;
+        let mut found = Vec::new();
         let mut pos = 0;
-        while let Some(i) = find(&buf[pos..], Self::START) {
-            let start = pos + i + Self::START.len();
+        while let Some(i) = find(&buf[pos..], self.start) {
+            let start = pos + i + self.start.len();
             let end = buf[start..].iter().position(|&b| b == 0x07 || b == 0x1b);
             match end {
                 Some(e) if buf[start + e] == 0x07 || buf.get(start + e + 1) == Some(&b'\\') => {
-                    if let Some(dir) = osc7_path(&buf[start..start + e]) {
-                        found = Some(dir);
-                        count += 1;
-                    }
+                    found.push(buf[start..start + e].to_vec());
                     pos = start + e + 1;
                 }
                 // ESC at the very end: the backslash may be in the next chunk.
                 Some(e) if start + e + 1 == buf.len() => {
                     self.keep(&buf[pos + i..]);
-                    return (found, count);
+                    return found;
                 }
                 Some(e) => pos = start + e,
                 None => {
                     self.keep(&buf[pos + i..]);
-                    return (found, count);
+                    return found;
                 }
             }
         }
         // A chunk can end part-way through the introducer itself.
-        for n in (1..Self::START.len()).rev() {
-            if buf.ends_with(&Self::START[..n]) {
+        for n in (1..self.start.len()).rev() {
+            if buf.ends_with(&self.start[..n]) {
                 self.keep(&buf[buf.len() - n..]);
                 break;
             }
         }
-        (found, count)
+        found
     }
 
     fn keep(&mut self, b: &[u8]) {
-        if b.len() <= Self::MAX {
+        if b.len() <= self.max {
             self.pending = b.to_vec();
         }
+    }
+}
+
+/// Finds `ESC ] 7 ; file://host/path`, the way shells report their folder.
+struct Osc7(OscScan);
+
+impl Default for Osc7 {
+    fn default() -> Self {
+        Self(OscScan::new(b"\x1b]7;", 4096))
+    }
+}
+
+impl Osc7 {
+    /// The last folder reported in `bytes`, if any, and how many reports
+    /// there were.
+    fn scan(&mut self, bytes: &[u8]) -> (Option<String>, u64) {
+        let dirs: Vec<String> = self.0.scan(bytes).iter().filter_map(|u| osc7_path(u)).collect();
+        (dirs.last().cloned(), dirs.len() as u64)
+    }
+}
+
+/// Finds `ESC ] 52 ; c ; base64`: a program on the server (tmux, after
+/// selecting with the mouse; vim, with a plugin) putting text on the
+/// clipboard. Only setting it: asking what is on the clipboard (`?`) is
+/// never answered.
+struct Osc52(OscScan);
+
+impl Default for Osc52 {
+    fn default() -> Self {
+        // About a megabyte of text.
+        Self(OscScan::new(b"\x1b]52;", 1 << 20))
+    }
+}
+
+impl Osc52 {
+    /// The last text put on the clipboard in `bytes`.
+    fn scan(&mut self, bytes: &[u8]) -> Option<String> {
+        use base64::Engine as _;
+        self.0.scan(bytes).iter().rev().find_map(|seq| {
+            let at = seq.iter().position(|&b| b == b';')?;
+            let data = &seq[at + 1..];
+            if data == b"?" {
+                return None;
+            }
+            let text = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+            Some(String::from_utf8_lossy(&text).into_owned())
+        })
     }
 }
 
@@ -1208,6 +1272,27 @@ fn osc7_path(url: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc52_puts_text_on_the_clipboard() {
+        let mut o = Osc52::default();
+        // "hello" from tmux, ended by BEL, then by ESC \.
+        assert_eq!(o.scan(b"x\x1b]52;c;aGVsbG8=\x07y").as_deref(), Some("hello"));
+        assert_eq!(o.scan(b"\x1b]52;;aGk=\x1b\\").as_deref(), Some("hi"));
+        // Split across chunks.
+        assert_eq!(o.scan(b"\x1b]52;c;aGVs"), None);
+        assert_eq!(o.scan(b"bG8=\x07").as_deref(), Some("hello"));
+        // Asking what is on the clipboard is never answered; junk is ignored.
+        assert_eq!(o.scan(b"\x1b]52;c;?\x07"), None);
+        assert_eq!(o.scan(b"\x1b]52;c;not base64!\x07"), None);
+    }
+
+    #[test]
+    fn terminal_copies_what_the_server_sends() {
+        let mut t = Terminal::new(14.0);
+        t.feed(b"\x1b]52;c;bWFsYXNkb2g=\x07");
+        assert_eq!(t.copied.as_deref(), Some("malasdoh"));
+    }
 
     #[test]
     fn osc7_folder_reports() {

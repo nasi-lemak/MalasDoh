@@ -93,6 +93,14 @@ pub struct Profile {
     /// Works with bash and zsh (a prompt hook is set up quietly), and with any
     /// shell that reports its folder itself (OSC 7).
     pub follow_terminal: bool,
+    /// Terminals run in tmux (or screen) on the server, so what runs in them
+    /// survives a dropped connection, and they come back on reconnecting.
+    /// Where the server has neither, terminals are ordinary ones.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lasting_terminals: bool,
+    /// Lasting terminals were offered after a drop (yes or no): not again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lasting_offered: bool,
     /// Let programs on the server use your local SSH agent (`ssh -A`), e.g.
     /// to `git pull` with your key. Only for servers you trust: while you are
     /// connected, their administrators can use your keys too.
@@ -151,6 +159,8 @@ impl Default for Profile {
             notes: String::new(),
             startup_command: String::new(),
             follow_terminal: false,
+            lasting_terminals: false,
+            lasting_offered: false,
             bookmarks: Vec::new(),
             forward_agent: false,
             sudo_uses_login_password: false,

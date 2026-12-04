@@ -53,27 +53,50 @@ pub struct Shared {
 }
 
 /// Typed into a new terminal when "follow the terminal" is on: bash and zsh
-/// then report their folder (OSC 7) at each prompt. The screen is cleared so
-/// the typed line does not stay; the leading space keeps it out of history
-/// where the shell ignores such lines.
+/// then report their folder (OSC 7) at each prompt. Inside tmux the report
+/// is wrapped so tmux passes it on (lasting terminals allow that). The
+/// screen is cleared so the typed line does not stay; the leading space
+/// keeps it out of history where the shell ignores such lines.
 const FOLLOW_HOOK: &str = concat!(
-    r#" if [ -n "$ZSH_VERSION" ]; then _malasdoh_cwd() { printf '\033]7;file://%s%s\007' "$HOST" "$PWD"; };"#,
+    r#" if [ -n "$TMUX" ]; then _malasdoh_o='\033Ptmux;\033\033]7;'; _malasdoh_c='\007\033\\';"#,
+    r#" else _malasdoh_o='\033]7;'; _malasdoh_c='\007'; fi;"#,
+    r#" if [ -n "$ZSH_VERSION" ]; then _malasdoh_cwd() { printf "${_malasdoh_o}file://%s%s${_malasdoh_c}" "$HOST" "$PWD"; };"#,
     // `eval`: POSIX sh cannot even parse zsh's array syntax.
     r#" eval 'precmd_functions+=(_malasdoh_cwd)'; elif [ -n "$BASH_VERSION" ]; then"#,
-    r#" PROMPT_COMMAND='printf "\033]7;file://%s%s\007" "$HOSTNAME" "$PWD"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"; fi; clear"#,
+    r#" PROMPT_COMMAND='printf "${_malasdoh_o}file://%s%s${_malasdoh_c}" "$HOSTNAME" "$PWD"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"; fi; clear"#,
     "\r"
 );
 
 /// Typed into a new shell to start or rejoin lasting terminal `name`. `exec`,
 /// so leaving tmux ends the SSH channel too; the leading space keeps it out
 /// of history where the shell ignores such lines.
+///
+/// In this tmux session only (the user's own tmux settings are left alone):
+/// the mouse is on, so a swipe or the wheel scrolls tmux's history (the
+/// terminal's own has nothing: tmux redraws the screen), and passthrough is
+/// allowed, for the folder reports "follow the terminal" uses. `-q`: older
+/// tmux without them just goes without.
 fn lasting_command(name: &str) -> String {
     format!(
-        " if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {name}; \
+        " if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {name} \\; \
+         set-option -q mouse on \\; set-option -wq allow-passthrough on; \
          elif command -v screen >/dev/null 2>&1; then exec screen -D -RR -S {name}; \
          else echo 'MalasDoh: a lasting terminal needs tmux or screen on the server (e.g. apt install tmux).'; fi\r"
     )
 }
+
+/// What the server has for lasting terminals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Multiplexer {
+    Tmux,
+    Screen,
+    /// Neither: terminals there are ordinary ones.
+    Missing,
+}
+
+/// Prints which of tmux and screen the server has, tmux first.
+const MULTIPLEXER_CHECK: &str = "if command -v tmux >/dev/null 2>&1; then echo tmux; \
+     elif command -v screen >/dev/null 2>&1; then echo screen; else echo none; fi";
 
 /// Names MalasDoh gives lasting terminals (and so trusts in a command line).
 fn is_lasting_name(name: &str) -> bool {
@@ -86,6 +109,10 @@ pub enum SessionMsg {
     TeleportLogin(malasdoh_core::teleport::ClusterId),
     /// Lasting terminals on the server: name, and whether something is attached.
     LastingList(Vec<(String, bool)>),
+    /// Whether the server has tmux or screen.
+    Multiplexer(Multiplexer),
+    /// Something to tell the user (an error?).
+    Notice(String, bool),
     RootFs(Result<RemoteFs, String>),
     PatchChecked(Result<Vec<crate::patch_ui::FileCheck>, String>),
     PatchApplied(Vec<(String, Result<String, String>)>),
@@ -236,6 +263,8 @@ pub struct TermPane {
     /// terminal: it keeps running on the server when the connection drops,
     /// and the tab goes back to it on reconnect.
     pub lasting: Option<String>,
+    /// Typed into since it opened.
+    pub used: bool,
 }
 
 impl TermPane {
@@ -286,6 +315,20 @@ pub struct Session {
     pub terms: Vec<TermPane>,
     /// The server's lasting terminals, for "Reattach"; `None` while asking.
     pub lasting_list: Option<Vec<(String, bool)>>,
+    /// Whether the server has tmux or screen; `None`: not known yet.
+    multiplexer: Option<Multiplexer>,
+    /// Asking the server which it has.
+    multiplexer_asked: bool,
+    /// Lasting terminals to open once that is known: names to go back to,
+    /// or `None` for a new one.
+    queued_lasting: Vec<Option<String>>,
+    /// Connecting again after a drop (not a disconnect on purpose).
+    after_drop: bool,
+    /// Offer lasting terminals: ordinary ones just ended with a drop.
+    pub offer_lasting: bool,
+    /// The lasting-terminal choices changed; the app saves them to the
+    /// connection.
+    pub lasting_choice_changed: bool,
     pub editors: Vec<Editor>,
     pub active: Option<Pane>,
     pub browser: Browser,
@@ -355,6 +398,12 @@ impl Session {
             fs: None,
             terms: Vec::new(),
             lasting_list: None,
+            multiplexer: None,
+            multiplexer_asked: false,
+            queued_lasting: Vec::new(),
+            after_drop: false,
+            offer_lasting: false,
+            lasting_choice_changed: false,
             editors: Vec::new(),
             active: None,
             browser: {
@@ -418,6 +467,7 @@ impl Session {
     }
 
     pub fn connect(&mut self, shared: &Shared) {
+        self.after_drop = !self.disconnected_by_user && !self.terms.is_empty();
         self.disconnected_by_user = false;
         self.state = ConnState::Connecting("Connecting…".into());
         let chain = self.chain.clone();
@@ -486,39 +536,102 @@ impl Session {
         self.disconnected_by_user = true;
     }
 
+    /// A new terminal: a lasting one if the connection asks for them.
     pub fn open_terminal(&mut self, shared: &Shared, settings: &Settings) {
-        self.add_terminal(None, shared, settings);
+        if self.profile.lasting_terminals {
+            self.open_lasting_terminal(None, shared, settings);
+        } else {
+            self.open_ordinary_terminal(shared, settings);
+        }
+    }
+
+    /// A terminal that ends with the connection.
+    pub fn open_ordinary_terminal(&mut self, shared: &Shared, settings: &Settings) {
+        self.add_terminal(None, true, shared, settings);
     }
 
     /// A terminal whose shell runs in tmux (or screen) on the server, so
     /// what runs in it survives a dropped connection. `attach` names one
-    /// that is already there; otherwise a new one is started.
+    /// that is already there; otherwise a new one is started. Where the
+    /// server has neither, a new one is an ordinary terminal (said once).
     pub fn open_lasting_terminal(&mut self, attach: Option<String>, shared: &Shared, settings: &Settings) {
-        let name = attach.unwrap_or_else(|| format!("malasdoh-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
-        self.add_terminal(Some(name), shared, settings);
+        match self.multiplexer {
+            None => {
+                self.queued_lasting.push(attach);
+                self.check_multiplexer(shared);
+            }
+            Some(Multiplexer::Missing) => {
+                if attach.is_none() {
+                    self.add_terminal(None, true, shared, settings);
+                }
+            }
+            Some(_) => {
+                let fresh = attach.is_none();
+                let name =
+                    attach.unwrap_or_else(|| format!("malasdoh-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
+                self.add_terminal(Some(name), fresh, shared, settings);
+            }
+        }
     }
 
-    fn add_terminal(&mut self, lasting: Option<String>, shared: &Shared, settings: &Settings) {
+    /// Terminals asked for and not open yet (waiting to know about tmux).
+    pub fn terminals_coming(&self) -> usize {
+        self.queued_lasting.len()
+    }
+
+    /// Ask the server whether it has tmux or screen, once.
+    fn check_multiplexer(&mut self, shared: &Shared) {
+        if self.multiplexer_asked {
+            return;
+        }
+        let Some(conn) = self.conn.clone() else { return };
+        self.multiplexer_asked = true;
+        let (events, id) = (shared.events.clone(), self.id);
+        shared.rt.spawn(async move {
+            // A server that runs no commands (a restricted shell, some
+            // appliances) gets ordinary terminals.
+            let found = match conn.exec(MULTIPLEXER_CHECK, None).await {
+                Ok(o) => match String::from_utf8_lossy(&o.stdout).trim() {
+                    "tmux" => Multiplexer::Tmux,
+                    "screen" => Multiplexer::Screen,
+                    _ => Multiplexer::Missing,
+                },
+                Err(_) => Multiplexer::Missing,
+            };
+            events.session(id, SessionMsg::Multiplexer(found));
+        });
+    }
+
+    /// `fresh`: a new shell (or new lasting session), where the folder hook
+    /// and the startup command are typed; not when going back into one.
+    fn add_terminal(&mut self, lasting: Option<String>, fresh: bool, shared: &Shared, settings: &Settings) {
         let id = self.next();
-        let Some(tx) = self.start_shell(id, lasting.as_deref(), shared) else { return };
+        let Some(tx) = self.start_shell(id, lasting.as_deref(), fresh, shared) else { return };
         let mut term = Terminal::new(settings.terminal_font_size);
         term.take_focus = true;
-        self.terms.push(TermPane { id, term, tx: Some(tx), lasting });
+        self.terms.push(TermPane { id, term, tx: Some(tx), lasting, used: false });
         self.active = Some(Pane::Term(id));
     }
 
     /// Open a shell for terminal `id`, or go back into its lasting session.
-    fn start_shell(&self, id: u64, lasting: Option<&str>, shared: &Shared) -> Option<mpsc::UnboundedSender<ShellCmd>> {
+    fn start_shell(
+        &self,
+        id: u64,
+        lasting: Option<&str>,
+        fresh: bool,
+        shared: &Shared,
+    ) -> Option<mpsc::UnboundedSender<ShellCmd>> {
         let conn = self.conn.clone()?;
         let (tx, mut rx) = mpsc::unbounded_channel();
         // Queued before the shell is open; the shell reads them as typed-ahead
-        // input. The folder hook goes first, so a startup command like
-        // `sudo -i` cannot swallow it as a password.
+        // input (in a new lasting terminal, the shell inside tmux does). The
+        // folder hook goes first, so a startup command like `sudo -i` cannot
+        // swallow it as a password. Going back into a lasting terminal, they
+        // already ran there.
         if let Some(name) = lasting {
-            // Inside tmux the startup command would run again on every
-            // reattach, so neither it nor the folder hook is typed.
             let _ = tx.send(ShellCmd::Input(lasting_command(name).into_bytes()));
-        } else {
+        }
+        if fresh {
             if self.profile.follow_terminal {
                 let _ = tx.send(ShellCmd::Input(FOLLOW_HOOK.as_bytes().to_vec()));
             }
@@ -560,6 +673,36 @@ impl Session {
             }
         });
         Some(tx)
+    }
+
+    /// End lasting terminal `name` on the server (tmux kill-session), and
+    /// close its tab if one is open.
+    pub fn end_lasting(&mut self, name: &str, shared: &Shared) {
+        if !is_lasting_name(name) {
+            return;
+        }
+        let Some(conn) = self.conn.clone() else { return };
+        self.terms.retain(|t| t.lasting.as_deref() != Some(name));
+        if matches!(self.active, Some(Pane::Term(id)) if !self.terms.iter().any(|t| t.id == id)) {
+            self.active = self.terms.first().map(|t| Pane::Term(t.id));
+        }
+        if let Some(list) = &mut self.lasting_list {
+            list.retain(|(n, _)| n != name);
+        }
+        let (events, id) = (shared.events.clone(), self.id);
+        // `=`: exactly this session, not one whose name starts the same.
+        let cmd = format!("tmux kill-session -t ={name} 2>&1 || screen -S {name} -X quit 2>&1");
+        let name = name.to_string();
+        shared.rt.spawn(async move {
+            let failed = match conn.exec(&cmd, None).await {
+                Ok(o) if o.status == Some(0) => None,
+                Ok(o) => Some(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(why) = failed {
+                events.session(id, SessionMsg::Notice(format!("Could not end {name}: {why}"), true));
+            }
+        });
     }
 
     /// Ask the server which lasting terminals (tmux sessions) it has.
@@ -704,14 +847,30 @@ impl Session {
                     .filter_map(|t| t.lasting.clone().map(|n| (t.id, n)))
                     .collect();
                 for (id, name) in back {
-                    let tx = self.start_shell(id, Some(&name), shared);
+                    let tx = self.start_shell(id, Some(&name), false, shared);
                     if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
+                        // The new shell starts at 80x24; the tab keeps its
+                        // size, so tell it (tmux then redraws to fit).
+                        let (rows, cols) = t.term.size();
+                        if let Some(tx) = &tx {
+                            let _ = tx.send(ShellCmd::Resize(cols, rows));
+                        }
                         t.tx = tx;
                         t.term.exited = None;
                     }
                 }
                 let old: Vec<u64> = self.terms.iter().filter(|t| t.tx.is_none()).map(|t| t.id).collect();
                 self.terms.retain(|t| !old.contains(&t.id));
+                // Ordinary terminals just ended with a dropped connection:
+                // offer lasting ones, once per connection.
+                if std::mem::take(&mut self.after_drop)
+                    && !old.is_empty()
+                    && !self.profile.lasting_terminals
+                    && !self.profile.lasting_offered
+                    && self.multiplexer != Some(Multiplexer::Missing)
+                {
+                    self.offer_lasting = true;
+                }
                 // Reopening lasting terminals counts as having one.
                 let lasting_to_restore = self.restore.as_ref().is_some_and(|r| !r.lasting.is_empty());
                 if self.terms.is_empty() && !lasting_to_restore {
@@ -735,7 +894,7 @@ impl Session {
                             self.open_lasting_terminal(Some(name.clone()), shared, settings);
                         }
                     }
-                    while self.terms.len() < r.terminals.min(8) {
+                    while self.terms.len() + self.terminals_coming() < r.terminals.min(8) {
                         self.open_terminal(shared, settings);
                     }
                     if let Some(d) = r.local_dir {
@@ -773,6 +932,21 @@ impl Session {
                 }
             }
             SessionMsg::LastingList(list) => self.lasting_list = Some(list),
+            SessionMsg::Notice(msg, error) => self.notify(msg, error),
+            SessionMsg::Multiplexer(found) => {
+                self.multiplexer = Some(found);
+                let queued = std::mem::take(&mut self.queued_lasting);
+                if found == Multiplexer::Missing && queued.iter().any(Option::is_none) {
+                    self.notify(
+                        "This server has neither tmux nor screen, so its terminals are ordinary ones: they end if \
+                         the connection drops. Install tmux there (e.g. sudo apt install tmux) to keep them running.",
+                        false,
+                    );
+                }
+                for attach in queued {
+                    self.open_lasting_terminal(attach, shared, settings);
+                }
+            }
             // The app takes these before they get here.
             SessionMsg::TeleportLogin(_) => {}
             SessionMsg::ShellExited { term, status } => {
@@ -1944,7 +2118,10 @@ impl Session {
     pub fn close_terminal(&mut self, id: u64) {
         if let Some(name) = self.terms.iter().find(|t| t.id == id && t.is_live()).and_then(|t| t.lasting.clone()) {
             self.notify(
-                format!("{name} keeps running on the server. Reattach it from the ⏷ next to + Terminal, or type exit in it to end it."),
+                format!(
+                    "{name} keeps running on the server. Go back to it, or end it, from the terminal menu \
+                     (⏷ next to + Terminal; … on a phone), or type exit in it to end it."
+                ),
                 false,
             );
         }
@@ -2067,7 +2244,46 @@ impl Session {
         }
     }
 
+    /// After a drop that ended ordinary terminals: offer lasting ones.
+    fn offer_lasting_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
+        if !self.offer_lasting {
+            return;
+        }
+        let mut answer = None;
+        egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
+            ui.label(RichText::new("The connection dropped, and its terminals ended with it").strong());
+            ui.label(
+                "Terminals that last run in tmux on the server: what runs in them keeps going while the \
+                 connection is down, and they come back when it reconnects.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(crate::look::primary(ui, "Make terminals here last")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Not now").on_hover_text("Connection settings can change this later").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(yes) = answer else { return };
+        self.offer_lasting = false;
+        self.profile.lasting_offered = true;
+        self.profile.lasting_terminals = yes;
+        self.lasting_choice_changed = true;
+        if yes {
+            // The terminal opened in place of the lost ones, if not typed in
+            // yet, becomes a lasting one.
+            let unused: Vec<u64> = self.terms.iter().filter(|t| t.lasting.is_none() && !t.used).map(|t| t.id).collect();
+            self.terms.retain(|t| !unused.contains(&t.id));
+            if matches!(self.active, Some(Pane::Term(id)) if unused.contains(&id)) {
+                self.active = self.terms.first().map(|t| Pane::Term(t.id));
+            }
+            self.open_lasting_terminal(None, shared, settings);
+        }
+    }
+
     pub fn pane_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
+        self.offer_lasting_ui(ui, shared, settings);
         self.drafts_ui(ui, shared, settings);
         let panes = self.panes();
         // A split side that closed, or became the active pane, goes away.
@@ -2150,6 +2366,7 @@ impl Session {
                         let _ = tx.send(ShellCmd::Resize(c, r));
                     }
                     if !out.send.is_empty() {
+                        t.used = true;
                         // Kept for "type into several terminals".
                         self.typed.push((id, out.send.clone()));
                         let _ = tx.send(ShellCmd::Input(out.send));
@@ -2464,6 +2681,8 @@ mod tests {
         assert!(!is_lasting_name("malasdoh-"));
         assert!(!is_lasting_name("work"));
         assert!(!is_lasting_name("malasdoh-x;rm -rf ~"));
-        assert!(lasting_command("malasdoh-2d0feb").contains("tmux new-session -A -s malasdoh-2d0feb;"));
+        let cmd = lasting_command("malasdoh-2d0feb");
+        assert!(cmd.contains("exec tmux new-session -A -s malasdoh-2d0feb \\; set-option -q mouse on"));
+        assert!(cmd.contains("exec screen -D -RR -S malasdoh-2d0feb;"));
     }
 }

@@ -8,6 +8,7 @@ mod appearance;
 mod backup;
 mod compact;
 mod keys;
+mod lasting;
 mod rdp;
 mod shortcuts;
 mod teleport;
@@ -1246,60 +1247,20 @@ impl App {
                     }
                 }
                 if s.state == ConnState::Connected {
+                    let kind = if s.profile.lasting_terminals {
+                        "New lasting terminal: it keeps running if the connection drops"
+                    } else {
+                        "New terminal"
+                    };
                     if ui
                         .button("+ Terminal")
-                        .on_hover_text("New terminal (Ctrl+Shift+T). Ctrl+PgUp / Ctrl+PgDn switch between tabs.")
+                        .on_hover_text(format!("{kind} (Ctrl+Shift+T). Ctrl+PgUp / Ctrl+PgDn switch between tabs."))
                         .clicked()
                     {
                         s.open_terminal(&shared, &settings);
                     }
-                    let menu = ui.menu_button("⏷", |ui| {
-                        if ui
-                            .button("⟳ Lasting terminal")
-                            .on_hover_text(
-                                "Runs in tmux (or screen) on the server: long jobs like pg_upgrade, a dump or a \
-                             release upgrade keep going if the connection drops, and the tab goes back to them \
-                             when you reconnect, even after restarting MalasDoh.",
-                            )
-                            .clicked()
-                        {
-                            s.open_lasting_terminal(None, &shared, &settings);
-                            ui.close();
-                        }
-                        ui.separator();
-                        match &s.lasting_list {
-                            None => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Looking for lasting terminals…");
-                                });
-                            }
-                            Some(list) => {
-                                let open: Vec<&str> = s.terms.iter().filter_map(|t| t.lasting.as_deref()).collect();
-                                let others: Vec<&(String, bool)> =
-                                    list.iter().filter(|(n, _)| !open.contains(&n.as_str())).collect();
-                                if others.is_empty() {
-                                    ui.label(RichText::new("No other lasting terminals on this server").weak());
-                                }
-                                let mut pick = None;
-                                for (name, attached) in others {
-                                    let label = if *attached {
-                                        format!("Reattach {name} (open elsewhere)")
-                                    } else {
-                                        format!("Reattach {name}")
-                                    };
-                                    if ui.button(label).clicked() {
-                                        pick = Some(name.clone());
-                                        ui.close();
-                                    }
-                                }
-                                if let Some(name) = pick {
-                                    s.open_lasting_terminal(Some(name), &shared, &settings);
-                                }
-                            }
-                        }
-                    });
-                    if menu.response.on_hover_text("More terminals: lasting, or reattach one").clicked() {
+                    let menu = ui.menu_button("⏷", |ui| lasting::menu(ui, s, &shared, &settings));
+                    if menu.response.on_hover_text("More terminals, and the lasting ones on the server").clicked() {
                         s.list_lasting(&shared);
                     }
                 }
@@ -1342,6 +1303,8 @@ impl App {
         }
         let compare = s.compare.take();
         let bookmarks = std::mem::take(&mut s.bookmarks_changed).then(|| s.profile.bookmarks.clone());
+        let lasting = std::mem::take(&mut s.lasting_choice_changed)
+            .then_some((s.profile.lasting_terminals, s.profile.lasting_offered));
         if let Some((path, sudo)) = s.edit_many.take() {
             self.multi_edit.show_with(path, pid, sudo);
         }
@@ -1353,6 +1316,15 @@ impl App {
             && let Some(mut p) = self.profiles.get(pid).cloned()
         {
             p.bookmarks = b;
+            if self.profiles.upsert(p).is_ok() {
+                self.save_profiles();
+            }
+        }
+        if let Some((on, offered)) = lasting
+            && let Some(mut p) = self.profiles.get(pid).cloned()
+        {
+            p.lasting_terminals = on;
+            p.lasting_offered = offered;
             if self.profiles.upsert(p).is_ok() {
                 self.save_profiles();
             }
@@ -1889,6 +1861,11 @@ impl App {
                     "After each command the browser moves to the terminal's current folder (bash and zsh, or shells that report it themselves)",
                 );
                 ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut p.lasting_terminals, "Terminals keep running if the connection drops").on_hover_text(
+                    "Terminals run in tmux (or screen) on the server: what runs in them keeps going while the connection is down, and they come back when it reconnects, even after restarting MalasDoh. Closing a tab leaves its terminal running; end it from the terminal menu, or type exit. Where the server has neither tmux nor screen, terminals are ordinary ones.",
+                );
+                ui.end_row();
                 ui.label("Backups");
                 ui.checkbox(&mut p.remote_backup, "Also keep a .bak copy next to edited files on the server");
                 ui.end_row();
@@ -1989,6 +1966,14 @@ impl App {
                 let (forget, forget_sudo) = (form.forget_password, form.forget_sudo);
                 match self.profiles.upsert(profile.clone()) {
                     Ok(()) => {
+                        // Open connections take the kind of terminal at once.
+                        for s in self.sessions.iter_mut().filter(|s| s.profile.id == profile.id) {
+                            s.profile.lasting_terminals = profile.lasting_terminals;
+                            s.profile.lasting_offered = profile.lasting_offered;
+                            if profile.lasting_terminals {
+                                s.offer_lasting = false;
+                            }
+                        }
                         if forget {
                             let secrets = self.shared.secrets.clone();
                             self.shared.rt.spawn_blocking(move || secrets.delete(&SecretKey::Password(profile.id)));

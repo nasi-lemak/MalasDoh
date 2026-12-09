@@ -8,16 +8,49 @@ use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
 
 use crate::ssh::{Connection, shell_quote};
 
+/// The kinds of key MalasDoh makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// Ed25519: what every server of the last ten years accepts.
+    Ed25519,
+    /// ML-DSA-44 and Ed25519 together (`ssh-mldsa44-ed25519`): post-quantum,
+    /// for servers with OpenSSH 10.6 or newer.
+    MlDsa44Ed25519,
+}
+
+impl KeyKind {
+    fn algorithm(self) -> Algorithm {
+        match self {
+            KeyKind::Ed25519 => Algorithm::Ed25519,
+            KeyKind::MlDsa44Ed25519 => Algorithm::MlDsa44Ed25519,
+        }
+    }
+
+    /// The file name OpenSSH's `ssh-keygen` uses for this kind.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            KeyKind::Ed25519 => "id_ed25519",
+            KeyKind::MlDsa44Ed25519 => "id_mldsa44_ed25519",
+        }
+    }
+}
+
 /// Where a new key goes by default: `~/.ssh/id_ed25519`, or a numbered name
 /// if that is taken.
 pub fn default_path() -> PathBuf {
+    default_path_for(KeyKind::Ed25519)
+}
+
+/// Where a new key of this kind goes by default: `~/.ssh/id_ed25519` or
+/// `~/.ssh/id_mldsa44_ed25519`, or a numbered name if that is taken.
+pub fn default_path_for(kind: KeyKind) -> PathBuf {
     let dir = crate::paths::user_ssh_dir().unwrap_or_else(|| PathBuf::from("."));
-    let first = dir.join("id_ed25519");
+    let first = dir.join(kind.file_name());
     if !first.exists() && !pub_path(&first).exists() {
         return first;
     }
     (2..)
-        .map(|n| dir.join(format!("id_ed25519_{n}")))
+        .map(|n| dir.join(format!("{}_{n}", kind.file_name())))
         .find(|p| !p.exists() && !pub_path(p).exists())
         .expect("a free name")
 }
@@ -32,6 +65,11 @@ pub fn pub_path(private: &Path) -> PathBuf {
 /// existing file. An empty passphrase leaves the private key unencrypted.
 /// Returns the public key line.
 pub fn generate(path: &Path, comment: &str, passphrase: &str) -> Result<String> {
+    generate_kind(path, comment, passphrase, KeyKind::Ed25519)
+}
+
+/// [`generate`], for a key of the given kind.
+pub fn generate_kind(path: &Path, comment: &str, passphrase: &str, kind: KeyKind) -> Result<String> {
     let public = pub_path(path);
     for p in [path, public.as_path()] {
         if p.exists() {
@@ -42,7 +80,7 @@ pub fn generate(path: &Path, comment: &str, passphrase: &str) -> Result<String> 
         crate::paths::create_private_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let mut rng = rand::rng();
-    let mut key = PrivateKey::random(&mut rng, Algorithm::Ed25519).context("generating the key")?;
+    let mut key = PrivateKey::random(&mut rng, kind.algorithm()).context("generating the key")?;
     key.set_comment(comment);
     let line = key.public_key().to_openssh().context("encoding the public key")?;
     let stored =
@@ -163,6 +201,19 @@ mod tests {
         // Without the .pub, an encrypted key cannot give its public half.
         std::fs::remove_file(pub_path(&enc)).unwrap();
         assert!(public_line(&enc).is_err());
+    }
+
+    #[test]
+    fn generates_a_post_quantum_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KeyKind::MlDsa44Ed25519.file_name());
+        let line = generate_kind(&path, "pq", "secret", KeyKind::MlDsa44Ed25519).unwrap();
+        assert!(line.starts_with("ssh-mldsa44-ed25519 ") && line.ends_with(" pq"), "{line}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let key = russh::keys::decode_secret_key(&text, Some("secret")).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::MlDsa44Ed25519);
+        assert_eq!(key.public_key().to_openssh().unwrap(), line);
+        assert!(default_path_for(KeyKind::MlDsa44Ed25519).ends_with("id_mldsa44_ed25519"));
     }
 
     #[test]

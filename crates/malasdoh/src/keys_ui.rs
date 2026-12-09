@@ -5,7 +5,7 @@ use crate::dlg::FitScreen as _;
 use std::path::PathBuf;
 
 use egui::RichText;
-use malasdoh_core::keys::{self, Installed};
+use malasdoh_core::keys::{self, Installed, KeyKind};
 use malasdoh_core::profile::ProfileId;
 use malasdoh_core::stored_keys::{self, KeyStore, PasteError, StoredKey};
 
@@ -57,6 +57,8 @@ enum Editing {
 pub struct KeysWindow {
     pub open: bool,
     path: String,
+    /// The kind of key to make.
+    kind: KeyKind,
     comment: String,
     pass: String,
     pass2: String,
@@ -91,6 +93,7 @@ impl Default for KeysWindow {
         Self {
             open: false,
             path: String::new(),
+            kind: KeyKind::Ed25519,
             comment,
             pass: String::new(),
             pass2: String::new(),
@@ -128,7 +131,7 @@ impl KeysWindow {
     pub fn show(&mut self, session: Option<SessionId>) {
         self.open = true;
         if self.path.is_empty() {
-            self.path = keys::default_path().display().to_string();
+            self.path = keys::default_path_for(self.kind).display().to_string();
         }
         if self.install_key.is_empty()
             && let Some(k) = known_keys().into_iter().next()
@@ -203,6 +206,30 @@ impl KeysWindow {
                     ui.separator();
                     ui.heading("New key");
                     egui::Grid::new("keygen").num_columns(2).show(ui, |ui| {
+                        ui.label("Type");
+                        ui.horizontal_wrapped(|ui| {
+                            let before = self.kind;
+                            ui.radio_value(&mut self.kind, KeyKind::Ed25519, "Ed25519").on_hover_text(
+                                "Works with every server from the last ten years. The one to pick unless you \
+                                 want post-quantum.",
+                            );
+                            ui.radio_value(
+                                &mut self.kind,
+                                KeyKind::MlDsa44Ed25519,
+                                "ML-DSA-44 + Ed25519 (post-quantum)",
+                            )
+                            .on_hover_text(
+                                "ML-DSA-44 and Ed25519 together (ssh-mldsa44-ed25519): a future quantum computer \
+                                     could not forge it, and it is still as strong as Ed25519 today. Needs OpenSSH \
+                                     10.6 or newer on the server; older servers refuse the key.",
+                            );
+                            // Follow the kind with the file name, unless one was chosen.
+                            if self.kind != before && self.path == keys::default_path_for(before).display().to_string()
+                            {
+                                self.path = keys::default_path_for(self.kind).display().to_string();
+                            }
+                        });
+                        ui.end_row();
                         ui.label("Save as");
                         ui.horizontal(|ui| {
                             ui.add(
@@ -212,7 +239,7 @@ impl KeysWindow {
                             if ui.button("Browse…").clicked()
                                 && let Some(p) = crate::dialogs::FileDialog::new()
                                     .id("key-save")
-                                    .set_file_name("id_ed25519")
+                                    .set_file_name(self.kind.file_name())
                                     .set_title("Save the new key as")
                                     .save_file()
                             {
@@ -241,12 +268,15 @@ impl KeysWindow {
                     if ui
                         .add_enabled(
                             !mismatch && !self.path.trim().is_empty(),
-                            egui::Button::new("Generate Ed25519 key"),
+                            egui::Button::new(match self.kind {
+                                KeyKind::Ed25519 => "Generate Ed25519 key",
+                                KeyKind::MlDsa44Ed25519 => "Generate post-quantum key",
+                            }),
                         )
                         .clicked()
                     {
                         let path = malasdoh_core::paths::expand_tilde(self.path.trim());
-                        match keys::generate(&path, self.comment.trim(), &self.pass) {
+                        match keys::generate_kind(&path, self.comment.trim(), &self.pass, self.kind) {
                             Ok(line) => {
                                 self.generated = Some(line);
                                 self.error = None;

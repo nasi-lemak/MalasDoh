@@ -93,8 +93,19 @@ remote-editing loop, where they are weakest:
   its SHA256 fingerprint for you to confirm. A *changed* or `@revoked` key is
   refused outright and never offered as "accept anyway". Host certificates
   signed by a `@cert-authority` you trust are accepted without a prompt.
-- **SSH keys** (Tools → SSH keys): make an Ed25519 key (with a passphrase if
-  you like), put any key on a server like `ssh-copy-id` does (owner-only
+- **Post-quantum**: the key exchange is `mlkem768x25519-sha256` (ML-KEM and
+  X25519 together) whenever the server offers it (OpenSSH 9.9 and newer), so
+  traffic recorded today cannot be decrypted by a quantum computer later.
+  Signatures can be post-quantum too, with OpenSSH 10.6's
+  `ssh-mldsa44-ed25519` (ML-DSA-44 and Ed25519 together, both checked): as
+  your key (`~/.ssh/id_mldsa44_ed25519` is tried like the others, or make one
+  in Tools → SSH keys), as a server's host key (preferred for hosts not yet
+  known, so an existing host keeps the key you trust), and as the CA of user
+  or host certificates, for any key type. A certificate signed by a CA type
+  MalasDoh does not know is still passed on to the server to judge.
+- **SSH keys** (Tools → SSH keys): make an Ed25519 key, or a post-quantum
+  ML-DSA-44 + Ed25519 one for OpenSSH 10.6 servers (with a passphrase if you
+  like), put any key on a server like `ssh-copy-id` does (owner-only
   permissions, never added twice), then switch the connection to log in with
   it. **Paste a key…** keeps a private key without a file (from a password
   manager such as Proton Pass, say): OpenSSH, PEM or PuTTY format, checked

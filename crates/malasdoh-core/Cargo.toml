@@ -14,6 +14,9 @@ tokio.workspace = true
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 russh.workspace = true
 russh-sftp.workspace = true
+# The version russh uses, with OpenSSH 10.6's post-quantum keys turned on
+# (third_party/ssh-key).
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["mldsa"] }
 serde.workspace = true
 toml.workspace = true
 directories.workspace = true

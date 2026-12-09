@@ -43,6 +43,8 @@ codegen-units = 1
 strip = true
 
 # winit with Android's modifier keys (Ctrl, Alt, Shift) reported; see
-# third_party/winit/MALASDOH-PATCH.md.
+# third_party/winit/MALASDOH-PATCH.md. ssh-key with OpenSSH 10.6's
+# post-quantum ssh-mldsa44-ed25519 keys; see third_party/ssh-key/MALASDOH-PATCH.md.
 [patch.crates-io]
 winit = { path = "third_party/winit" }
+ssh-key = { path = "third_party/ssh-key" }

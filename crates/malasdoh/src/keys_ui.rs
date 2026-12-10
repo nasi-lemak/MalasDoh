@@ -1,10 +1,11 @@
 //! Tools → SSH keys: keys pasted into MalasDoh (from a password manager,
 //! say), making a key, and putting one on a server.
 
+use crate::dlg::FitScreen as _;
 use std::path::PathBuf;
 
 use egui::RichText;
-use malasdoh_core::keys::{self, Installed};
+use malasdoh_core::keys::{self, Installed, KeyKind};
 use malasdoh_core::profile::ProfileId;
 use malasdoh_core::stored_keys::{self, KeyStore, PasteError, StoredKey};
 
@@ -56,6 +57,8 @@ enum Editing {
 pub struct KeysWindow {
     pub open: bool,
     path: String,
+    /// The kind of key to make.
+    kind: KeyKind,
     comment: String,
     pass: String,
     pass2: String,
@@ -90,6 +93,7 @@ impl Default for KeysWindow {
         Self {
             open: false,
             path: String::new(),
+            kind: KeyKind::Ed25519,
             comment,
             pass: String::new(),
             pass2: String::new(),
@@ -127,7 +131,7 @@ impl KeysWindow {
     pub fn show(&mut self, session: Option<SessionId>) {
         self.open = true;
         if self.path.is_empty() {
-            self.path = keys::default_path().display().to_string();
+            self.path = keys::default_path_for(self.kind).display().to_string();
         }
         if self.install_key.is_empty()
             && let Some(k) = known_keys().into_iter().next()
@@ -188,8 +192,12 @@ impl KeysWindow {
             return out;
         }
         let mut open = self.open;
-        let shown =
-            egui::Window::new("SSH keys").open(&mut open).resizable(false).default_width(560.0).show(ctx, |ui| {
+        let shown = egui::Window::new("SSH keys")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(560.0)
+            .fit_to_screen(ctx)
+            .show(ctx, |ui| {
                 // As tall as the screen allows before it scrolls, so "Put on a
                 // server" can be seen filling in the section below.
                 let tall = ui.ctx().content_rect().height() - 120.0;
@@ -198,18 +206,52 @@ impl KeysWindow {
                     ui.separator();
                     ui.heading("New key");
                     egui::Grid::new("keygen").num_columns(2).show(ui, |ui| {
+                        ui.label("Type");
+                        ui.horizontal_wrapped(|ui| {
+                            let before = self.kind;
+                            ui.radio_value(&mut self.kind, KeyKind::Ed25519, "Ed25519").on_hover_text(
+                                "Works with every server from the last ten years. The one to pick unless you \
+                                 want post-quantum.",
+                            );
+                            ui.radio_value(
+                                &mut self.kind,
+                                KeyKind::MlDsa44Ed25519,
+                                "ML-DSA-44 + Ed25519 (post-quantum)",
+                            )
+                            .on_hover_text(
+                                "ML-DSA-44 and Ed25519 together (ssh-mldsa44-ed25519): a future quantum computer \
+                                     could not forge it, and it is still as strong as Ed25519 today. Needs OpenSSH \
+                                     10.6 or newer on the server; older servers refuse the key.",
+                            );
+                            // Follow the kind with the file name, unless one was chosen.
+                            if self.kind != before && self.path == keys::default_path_for(before).display().to_string()
+                            {
+                                self.path = keys::default_path_for(self.kind).display().to_string();
+                            }
+                        });
+                        ui.end_row();
                         ui.label("Save as");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(360.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.path)
+                                    .desired_width(crate::dlg::field_width(ui, 360.0)),
+                            );
                             if ui.button("Browse…").clicked()
-                                && let Some(p) = rfd::FileDialog::new().set_title("Save the new key as").save_file()
+                                && let Some(p) = crate::dialogs::FileDialog::new()
+                                    .id("key-save")
+                                    .set_file_name(self.kind.file_name())
+                                    .set_title("Save the new key as")
+                                    .save_file()
                             {
                                 self.path = p.display().to_string();
                             }
                         });
                         ui.end_row();
                         ui.label("Comment");
-                        ui.add(egui::TextEdit::singleline(&mut self.comment).desired_width(360.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.comment)
+                                .desired_width(crate::dlg::field_width(ui, 360.0)),
+                        );
                         ui.end_row();
                         ui.label("Passphrase");
                         ui.add(egui::TextEdit::singleline(&mut self.pass).password(true).desired_width(240.0))
@@ -226,12 +268,15 @@ impl KeysWindow {
                     if ui
                         .add_enabled(
                             !mismatch && !self.path.trim().is_empty(),
-                            egui::Button::new("Generate Ed25519 key"),
+                            egui::Button::new(match self.kind {
+                                KeyKind::Ed25519 => "Generate Ed25519 key",
+                                KeyKind::MlDsa44Ed25519 => "Generate post-quantum key",
+                            }),
                         )
                         .clicked()
                     {
                         let path = malasdoh_core::paths::expand_tilde(self.path.trim());
-                        match keys::generate(&path, self.comment.trim(), &self.pass) {
+                        match keys::generate_kind(&path, self.comment.trim(), &self.pass, self.kind) {
                             Ok(line) => {
                                 self.generated = Some(line);
                                 self.error = None;
@@ -275,7 +320,10 @@ impl KeysWindow {
                     egui::Grid::new("keyinstall").num_columns(2).show(ui, |ui| {
                         ui.label("Key");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.install_key).desired_width(300.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.install_key)
+                                    .desired_width(300f32.min((ui.available_width() - 160.0).max(120.0))),
+                            );
                             egui::ComboBox::from_id_salt("known-keys").selected_text("…").width(30.0).show_ui(
                                 ui,
                                 |ui| {
@@ -287,8 +335,11 @@ impl KeysWindow {
                                     }
                                 },
                             );
-                            if ui.button("Browse…").clicked()
-                                && let Some(p) = rfd::FileDialog::new().set_title("Key to install").pick_file()
+                            if (ui.button("Browse…").clicked() || crate::dialogs::ready("key-install"))
+                                && let Some(p) = crate::dialogs::FileDialog::new()
+                                    .id("key-install")
+                                    .set_title("Key to install")
+                                    .pick_file()
                             {
                                 self.install_key = p.display().to_string();
                             }
@@ -514,7 +565,7 @@ impl KeysWindow {
                         .font(egui::TextStyle::Monospace)
                         .password(!f.show)
                         .desired_rows(5)
-                        .desired_width(400.0)
+                        .desired_width(crate::dlg::field_width(ui, 400.0))
                         .hint_text("-----BEGIN OPENSSH PRIVATE KEY-----\n…"),
                 );
                 ui.checkbox(&mut f.show, "Show");
@@ -529,7 +580,7 @@ impl KeysWindow {
             ui.add(
                 egui::TextEdit::singleline(&mut f.certificate)
                     .hint_text("optional: ssh-ed25519-cert-v01@openssh.com AAAA…")
-                    .desired_width(400.0),
+                    .desired_width(crate::dlg::field_width(ui, 400.0)),
             );
             ui.end_row();
         });

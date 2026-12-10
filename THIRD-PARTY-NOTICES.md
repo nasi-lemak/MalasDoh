@@ -10,15 +10,15 @@ Generated with `cargo about generate about.hbs > THIRD-PARTY-NOTICES.md`.
 
 | Licence | Libraries |
 | --- | --- |
-| MIT License | 448 |
+| MIT License | 449 |
 | ISC License | 24 |
 | Apache License 2.0 | 20 |
 | Unicode License v3 | 19 |
 | BSD 3-Clause "New" or "Revised" License | 8 |
+| GNU General Public License v3.0 or later | 5 |
 | BSD Zero Clause License | 2 |
 | BSD 2-Clause "Simplified" License | 2 |
 | Boost Software License 1.0 | 2 |
-| GNU General Public License v3.0 or later | 2 |
 | Community Data License Agreement Permissive 2.0 | 1 |
 | Mozilla Public License 2.0 | 1 |
 | SIL Open Font License 1.1 | 1 |
@@ -1620,8 +1620,8 @@ Apache License
 ### Apache License 2.0
 
 Used by:
-- dpi 0.1.2 (https://github.com/rust-windowing/winit)
 - winit 0.30.13 (https://github.com/rust-windowing/winit)
+- dpi 0.1.2 (https://github.com/rust-windowing/winit)
 
 ```
 Apache License
@@ -2362,8 +2362,11 @@ insights.
 ### GNU General Public License v3.0 or later
 
 Used by:
-- malasdoh 0.1.0 (https://github.com/nasi-lemak/MalasDoh)
-- malasdoh-core 0.1.0 (https://github.com/nasi-lemak/MalasDoh)
+- malasdoh 0.2.0 (https://github.com/nasi-lemak/MalasDoh)
+- malasdoh-android 0.2.0 (https://github.com/nasi-lemak/MalasDoh)
+- malasdoh-core 0.2.0 (https://github.com/nasi-lemak/MalasDoh)
+- malasdoh-ios 0.2.0 (https://github.com/nasi-lemak/MalasDoh)
+- malasdoh-ohos 0.2.0 (https://github.com/nasi-lemak/MalasDoh)
 
 ```
 GNU GENERAL PUBLIC LICENSE
@@ -7019,34 +7022,6 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 Used by:
-- num_threads 0.1.7 (https://github.com/jhpratt/num_threads)
-
-```
-Copyright (c) 2021 Jacob Pratt
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License
-
-Used by:
 - crypto-common 0.1.7 (https://github.com/RustCrypto/traits)
 
 ```
@@ -7151,6 +7126,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 Used by:
+- ssh-key 0.7.0-rc.11 (https://github.com/RustCrypto/SSH)
 - argon2 0.6.0 (https://github.com/RustCrypto/password-hashes)
 - crypto-bigint 0.7.5 (https://github.com/RustCrypto/crypto-bigint)
 - pkcs5 0.8.1 (https://github.com/RustCrypto/formats)
@@ -7158,7 +7134,6 @@ Used by:
 - sec1 0.8.1 (https://github.com/RustCrypto/formats)
 - spki 0.8.1 (https://github.com/RustCrypto/formats)
 - ssh-encoding 0.3.0 (https://github.com/RustCrypto/SSH)
-- ssh-key 0.7.0-rc.11 (https://github.com/RustCrypto/SSH)
 
 ```
 Copyright (c) 2021-2026 The RustCrypto Project Developers
@@ -7576,6 +7551,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 Used by:
+- ml-dsa 0.1.2 (https://github.com/RustCrypto/signatures)
 - primefield 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
 
 ```
@@ -7611,7 +7587,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - ml-kem 0.3.2 (https://github.com/RustCrypto/KEMs)
-- module-lattice 0.2.3 (https://github.com/RustCrypto/KEMs)
+- module-lattice 0.2.6 (https://github.com/RustCrypto/KEMs)
 
 ```
 Copyright (c) 2024-2026 RustCrypto Developers
@@ -7673,7 +7649,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 Used by:
-- ctutils 0.4.3 (https://github.com/RustCrypto/utils)
+- ctutils 0.4.9 (https://github.com/RustCrypto/utils)
 
 ```
 Copyright (c) 2025-2026 The RustCrypto Project Developers
@@ -7742,6 +7718,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License
 
 Used by:
+- shake 0.1.0 (https://github.com/RustCrypto/XOFs)
 - sponge-cursor 0.1.0 (https://github.com/RustCrypto/utils)
 
 ```
@@ -10763,3 +10740,4 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 ```
+

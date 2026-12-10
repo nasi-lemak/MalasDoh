@@ -92,7 +92,10 @@ pub struct ConnectContext<P> {
 impl<P> ConnectContext<P> {
     pub fn new(known_hosts: KnownHosts, secrets: Arc<dyn SecretStore>, prompter: Arc<P>) -> Self {
         let default_keys = user_ssh_dir()
-            .map(|d| ["id_ed25519", "id_ecdsa", "id_rsa"].iter().map(|n| d.join(n)).collect())
+            .map(|d| {
+                // OpenSSH 10.6 tries its post-quantum key last too.
+                ["id_ed25519", "id_ecdsa", "id_rsa", "id_mldsa44_ed25519"].iter().map(|n| d.join(n)).collect()
+            })
             .unwrap_or_default();
         Self {
             known_hosts,
@@ -286,7 +289,12 @@ fn config_for(
 ) -> Arc<client::Config> {
     // Offer key types we already trust for this host first, as OpenSSH does,
     // so a server with several host keys presents the one we can verify.
-    let mut keys: Vec<Algorithm> = Preferred::DEFAULT.key.to_vec();
+    // Otherwise the post-quantum ML-DSA-44 + Ed25519 key (OpenSSH 10.6) goes
+    // first: a server that has one proves who it is in a way a future quantum
+    // computer cannot forge. (OpenSSH itself lists it last.)
+    let mut keys: Vec<Algorithm> = std::iter::once(Algorithm::MlDsa44Ed25519)
+        .chain(Preferred::DEFAULT.key.iter().filter(|a| **a != Algorithm::MlDsa44Ed25519).cloned())
+        .collect();
     keys.sort_by_key(|a| !known.iter().any(|k| same_family(k, a)));
     Arc::new(client::Config {
         // Ask for host certificates only when a CA is trusted for this host;
@@ -1162,6 +1170,11 @@ mod tests {
         assert_eq!(cfg.preferred.compression[0], russh::compression::ZLIB_LEGACY);
         assert!(cfg.keepalive_interval.is_none());
         assert!(!cfg.preferred.host_key_certificates.is_empty());
+        assert_eq!(cfg.preferred.key[0], Algorithm::MlDsa44Ed25519);
+        assert_eq!(cfg.preferred.key[1], Algorithm::Ed25519);
+        // A host already known by its Ed25519 key keeps presenting that one.
+        let cfg = config_for(&[Algorithm::Ed25519], false, 30, false);
         assert_eq!(cfg.preferred.key[0], Algorithm::Ed25519);
+        assert_eq!(cfg.preferred.key[1], Algorithm::MlDsa44Ed25519);
     }
 }

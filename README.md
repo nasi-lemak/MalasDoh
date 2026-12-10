@@ -93,8 +93,19 @@ remote-editing loop, where they are weakest:
   its SHA256 fingerprint for you to confirm. A *changed* or `@revoked` key is
   refused outright and never offered as "accept anyway". Host certificates
   signed by a `@cert-authority` you trust are accepted without a prompt.
-- **SSH keys** (Tools → SSH keys): make an Ed25519 key (with a passphrase if
-  you like), put any key on a server like `ssh-copy-id` does (owner-only
+- **Post-quantum**: the key exchange is `mlkem768x25519-sha256` (ML-KEM and
+  X25519 together) whenever the server offers it (OpenSSH 9.9 and newer), so
+  traffic recorded today cannot be decrypted by a quantum computer later.
+  Signatures can be post-quantum too, with OpenSSH 10.6's
+  `ssh-mldsa44-ed25519` (ML-DSA-44 and Ed25519 together, both checked): as
+  your key (`~/.ssh/id_mldsa44_ed25519` is tried like the others, or make one
+  in Tools → SSH keys), as a server's host key (preferred for hosts not yet
+  known, so an existing host keeps the key you trust), and as the CA of user
+  or host certificates, for any key type. A certificate signed by a CA type
+  MalasDoh does not know is still passed on to the server to judge.
+- **SSH keys** (Tools → SSH keys): make an Ed25519 key, or a post-quantum
+  ML-DSA-44 + Ed25519 one for OpenSSH 10.6 servers (with a passphrase if you
+  like), put any key on a server like `ssh-copy-id` does (owner-only
   permissions, never added twice), then switch the connection to log in with
   it. **Paste a key…** keeps a private key without a file (from a password
   manager such as Proton Pass, say): OpenSSH, PEM or PuTTY format, checked
@@ -293,11 +304,20 @@ remote-editing loop, where they are weakest:
   `wal_keep_segments` in 13+ or `promote_trigger_file` in 16+, with what to
   use instead; click one to go to it. For a check that also reloads, set the
   rule's reload to `builtin:postgresql-reload` in Settings → Checks.
-- **Lasting terminals** (the ⏷ next to + Terminal): the shell runs in tmux
-  (or screen) on the server, so `pg_upgrade`, a dump or a release upgrade
-  keeps going when the connection drops. The tab goes back into it on
-  reconnect, and after restarting MalasDoh; closed tabs can be reattached
-  from the same menu. Type `exit` in it to end it.
+- **Lasting terminals**: the shell runs in tmux (or screen) on the server,
+  so `pg_upgrade`, a dump or a release upgrade keeps going when the
+  connection drops. The tab goes back into it on reconnect, and after
+  restarting MalasDoh, at the window's size. Turn on "Terminals keep running
+  if the connection drops" in a connection's settings to make every terminal
+  there lasting, or open one at a time from the ⏷ next to + Terminal. It is
+  off by default: some servers have neither tmux nor screen (MalasDoh then
+  opens an ordinary terminal and says so), and a forgotten tmux keeps running
+  until ended. When a drop ends ordinary terminals, MalasDoh offers once to
+  make that connection's terminals last. Inside tmux, the mouse wheel or a
+  swipe scrolls tmux's history, and what you select is copied to your
+  clipboard (OSC 52); hold Shift to select with MalasDoh instead. The ⏷ menu
+  lists the server's lasting terminals: go back to a closed one, or End it
+  (and whatever runs in it). Typing `exit` in one ends it too.
 - **Resilience**: a dropped connection is detected; open files keep your
   unsaved edits, and Reconnect picks up where you were. Unsaved edits are
   also written to disk every few seconds, so after a crash, a power cut or
@@ -343,6 +363,10 @@ cargo build --release
 Linux needs the usual desktop libraries at run time (X11 or Wayland, OpenGL,
 `libxkbcommon`); every desktop distribution has them.
 
+Phones and tablets, all early: [Android](docs/android.md),
+[iPhone and iPad](docs/ios.md), [HarmonyOS](docs/harmonyos.md) (PCs and
+tablets).
+
 ## Where things are kept
 
 | What | Where |
@@ -366,7 +390,14 @@ them.
   Profiles, `known_hosts`, SSH connect/auth (on [`russh`](https://github.com/warp-tech/russh),
   pure Rust), SFTP and the shell fallback, port forwarding, folder sync, config
   checks, the safe-edit logic, diff and three-way merge. No GUI code.
-- `crates/malasdoh`: the [egui](https://github.com/emilk/egui) desktop app.
+- `crates/malasdoh`: the [egui](https://github.com/emilk/egui) app, as a
+  library and the desktop program.
+- `crates/malasdoh-ohos` and `ohos/`: the HarmonyOS native module and the
+  DevEco Studio project that loads it.
+- `crates/malasdoh-android` and `android/`: the Android native library and
+  the APK's manifest, icon and build script.
+- `crates/malasdoh-ios` and `ios/`: the iOS program and the app bundle's
+  Info.plist, icons and build script.
 
 ## Tests
 

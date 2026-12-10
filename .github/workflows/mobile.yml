@@ -70,11 +70,34 @@ jobs:
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      # For iPhones and iPads; only built, since signing needs an Apple account.
-      - name: Build for devices
-        run: cargo build --release --target aarch64-apple-ios -p malasdoh-ios
+      # The App Store package, as the release workflow makes it, but signed
+      # ad hoc (signing for real needs the Apple account). Checks what App
+      # Store Connect checks first: the icons, the SDK keys, the privacy
+      # manifest, the build number.
+      - name: App Store package
+        run: ios/build-app.sh --appstore
         env:
-          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+          MALASDOH_IOS_IDENTITY: "-"
+          MALASDOH_IOS_BUILD: ${{ github.run_number }}
+      - name: Check the App Store package
+        run: |
+          app=target/ios/appstore/MalasDoh.app
+          plist=$app/Info.plist
+          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion MinimumOSVersion \
+              DTPlatformName DTPlatformVersion DTSDKName DTXcode DTXcodeBuild BuildMachineOSBuild \
+              CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName \
+              CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconName; do
+            echo "$key = $(/usr/libexec/PlistBuddy -c "Print :$key" "$plist")"
+          done
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "${{ github.run_number }}"
+          test -f "$app/Assets.car"
+          ls "$app"
+          echo "--- the program"
+          lipo -info "$app/MalasDoh"
+          otool -l "$app/MalasDoh" | grep -A4 LC_BUILD_VERSION
+          otool -L "$app/MalasDoh"
+          ls -lh "$app/MalasDoh" target/ios/*.ipa
+          unzip -l target/ios/*.ipa | head -n 20
       - name: Build the Simulator app
         run: ios/build-app.sh
       - name: Pillow, for the screenshot

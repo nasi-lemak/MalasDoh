@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- build-app.sh fills in the @...@ values. -->
+<!-- build-app.sh fills in the @...@ values, and adds the icons (from
+     Assets.xcassets) and what Xcode would say about the SDK. -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
@@ -20,35 +21,18 @@
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
-	<string>@VERSION@</string>
+	<string>@BUILD@</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>@PLATFORM@</string>
 	</array>
-	<key>CFBundleIcons</key>
-	<dict>
-		<key>CFBundlePrimaryIcon</key>
-		<dict>
-			<key>CFBundleIconFiles</key>
-			<array>
-				<string>AppIcon60x60</string>
-			</array>
-		</dict>
-	</dict>
-	<key>CFBundleIcons~ipad</key>
-	<dict>
-		<key>CFBundlePrimaryIcon</key>
-		<dict>
-			<key>CFBundleIconFiles</key>
-			<array>
-				<string>AppIcon60x60</string>
-				<string>AppIcon76x76</string>
-				<string>AppIcon83.5x83.5</string>
-			</array>
-		</dict>
-	</dict>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<!-- 64-bit ARM only, as built. -->
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
 	<key>MinimumOSVersion</key>
 	<string>@MIN_IOS@</string>
 	<!-- iPhone and iPad. -->
@@ -65,6 +49,10 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- iOS asks before an app reaches a computer on the local network
+	     (a server at 192.168.x.x, say), and shows this. -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>MalasDoh connects to the servers you choose, including ones on your local network.</string>
 	<!-- The app lock (Settings). -->
 	<key>NSFaceIDUsageDescription</key>
 	<string>MalasDoh can lock itself with Face ID, so no one else can use your saved connections.</string>

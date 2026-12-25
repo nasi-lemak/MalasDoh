@@ -50,8 +50,17 @@ Paste `%APPDATA%\MalasDoh` into the Explorer address bar to open it.
 
 - [ ] 3.1 Typing, Backspace, arrows, Tab completion, Ctrl+C work. `htop` or
   `vim` draws correctly; resizing the window resizes them.
-- [ ] 3.2 Select text and right-click: it is copied (paste into Notepad).
-  Right-click with nothing selected pastes. Pasting several lines asks first.
+- [ ] 3.2 On a new installation (no `%APPDATA%\MalasDoh` yet): select text and
+  right-click: a menu opens. **Copy** copies it (paste into Notepad);
+  **Paste** pastes. Pasting several lines asks first.
+- [ ] 3.2b **Settings → General → Right click: copies the selection, or
+  pastes, at once**: right-click on a selection copies it, with nothing
+  selected it pastes, and several lines still ask first.
+- [ ] 3.2c Start this version over the settings of 0.1.0: right-click still
+  copies or pastes at once, without a menu.
+- [ ] 3.2d In `htop` (or `vim` with `:set mouse=a`), right-click goes to the
+  program with either setting. **Shift+right-click** opens the menu, and it
+  stays when Shift is let go.
 - [ ] 3.3 Non-English text: `echo héllo 日本` shows correctly.
 
 ## 4. Files

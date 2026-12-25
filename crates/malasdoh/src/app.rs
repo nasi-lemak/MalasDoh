@@ -380,7 +380,7 @@ impl App {
             .expect("tokio runtime");
         let (events, rx) = Events::new(egui_ctx.clone());
         let mut unreadable = Vec::new();
-        let settings = Settings::load(&paths.settings_file(), &mut unreadable);
+        let settings = Settings::load(&paths, &mut unreadable);
         let (themes, theme_errors) = crate::look::load_all(&paths.themes_dir());
         crate::look::apply(egui_ctx, &themes, &look_choice(&settings));
         egui_ctx.set_fonts(bundled_fonts());
@@ -1873,13 +1873,17 @@ impl App {
                         ui.checkbox(&mut s.confirm_paste, "Ask before pasting several lines into a shell");
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Right click");
-                            ui.radio_value(&mut s.right_click_menu, false, "copies the selection, or pastes, at once");
                             ui.radio_value(&mut s.right_click_menu, true, "opens a menu");
+                            ui.radio_value(
+                                &mut s.right_click_menu,
+                                false,
+                                "copies the selection, or pastes, at once (PuTTY style)",
+                            );
                         });
                         ui.label(
                             RichText::new(
-                                "Middle click pastes; Ctrl+click opens a link; Shift+drag selects in programs that \
-                                 use the mouse.",
+                                "Middle click pastes; Ctrl+click opens a link. Programs that use the mouse get \
+                                 these clicks; hold Shift to select or right-click in MalasDoh instead.",
                             )
                             .weak()
                             .small(),

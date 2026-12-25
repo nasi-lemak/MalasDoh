@@ -73,7 +73,7 @@ The Status column says what this pass did about each.
 | 47 | Backups are listed by raw file name, in UTC, without size. | Fixed. Age, time and size. Times are still UTC. |
 | 48 | Terms differ: hosts / servers, change journal / history, bookmarks / saved folders, synchronise / sync. | Mostly fixed. "Servers", "history" and "sync" throughout; saved folders are still called bookmarks. |
 | 49 | Tabs cannot be reordered, and those that do not fit are found only by scrolling. | Fixed. Drag to move; a menu lists those that do not fit. |
-| 50 | Right click pastes into the terminal, which surprises people not used to PuTTY; there is no menu. | Partly. A menu is a setting; pasting stays the default (see Decisions). |
+| 50 | Right click pastes into the terminal, which surprises people not used to PuTTY; there is no menu. | Fixed. A menu on new installations; older ones keep pasting, and either can be chosen (see Decisions). |
 
 ## P3
 
@@ -130,6 +130,15 @@ before this work; 77 and 78 came with it.
 | 83 | P2 | "Browse as root" and a patch check stayed busy when asked while disconnected. |
 | 84 | P1 | Upload and Delete in this computer's list also took selected files that the filter hid. |
 
+Found while making the terminal's menu the default, and fixed:
+
+| # | Class | Finding |
+| --- | --- | --- |
+| 85 | P1 | Over a program that uses the mouse, the menu opened with Shift+right click vanished when Shift was let go. |
+| 86 | P1 | The Escape that closed the terminal's menu was also typed into the shell. |
+| 87 | P1 | Clicks on a menu or dialog drawn over a program that uses the mouse could reach the program too. |
+| 88 | P2 | After a click in the terminal's menu, such as on Copy, typing went nowhere until the terminal was clicked. |
+
 ## Workflows, before and after
 
 | Workflow | Before | Now |
@@ -169,8 +178,8 @@ Not checked by hand:
 
 ## Decisions for the owner
 
-- **Right click in a terminal** still pastes. A menu is safer for new users,
-  but would surprise those used to it.
+- **Right click in a terminal** (decided): a menu on new installations.
+  Installations from before keep PuTTY's way, which stays a setting.
 - **Production always asks** before deleting, before a command on many servers
   and before saving to many, whatever "ask before deleting" says.
 - **Ctrl+Shift+P** used to go to the connection search, now to all commands.

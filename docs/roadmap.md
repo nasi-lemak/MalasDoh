@@ -28,7 +28,8 @@
 - Transfer queue: parallel files, pause/resume, continue interrupted files, temp-name writes, kept times, SHA-256 checks on the server, skip patterns; compression per connection
 - Post-quantum signatures: OpenSSH 10.6's `ssh-mldsa44-ed25519` for user keys, host keys and certificate CAs (patched ssh-key, checked against OpenSSH's test data)
 - Teleport: password + authenticator login without tsh, server list, proxy jump (separate SSH port or TLS routing), CA trust, login-expired prompt
-- Terminal: themes, font file, copy-on-select, right/middle-click paste,
+- Terminal: themes, font file, right-click menu (or PuTTY-style
+  copy-on-select and right-click paste), middle-click paste,
   multi-line paste check, links, mouse reporting, split panes, typing into
   several servers, agent forwarding
 - Browser: sort, bookmarks, chown, symlinks, archives, find files, follow logs

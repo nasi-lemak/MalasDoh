@@ -139,11 +139,14 @@ remote-editing loop, where they are weakest:
   terminals per connection. Ctrl+C copies when text is selected and interrupts
   otherwise. Search the scrollback (Ctrl+Shift+F), and log a terminal to a
   plain-text file. Its colours follow the app theme (or any other terminal
-  palette), and you can use your own monospace font file. Right click
-  copies a selection or pastes (or opens a menu: Settings), middle click
-  pastes, copy-on-select if you like; pasting several lines into a shell asks first. Ctrl+click opens
-  links. Programs that use the mouse (htop, mc, vim) get it; Shift+drag still
-  selects.
+  palette), and you can use your own monospace font file. Right click opens a
+  menu (Copy, Paste, Find, Copy everything, Log to a file) and middle click
+  pastes. For PuTTY's way, Settings → General → Terminal has copy-on-select
+  and a right click that copies the selection or pastes at once; an
+  installation from before 0.2 keeps that until you change it. Pasting several
+  lines into a shell asks first, whichever way you paste. Ctrl+click opens
+  links. Programs that use the mouse (htop, mc, vim) get the clicks, the right
+  one too; hold Shift to select or to open the menu.
 - **Split**: two panes side by side, any mix of terminals, files and logs.
   Maximise (Ctrl+Shift+M) gives one the whole window, and back.
 - **Type into several terminals** (Tools): what you type goes to the servers

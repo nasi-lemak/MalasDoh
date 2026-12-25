@@ -535,7 +535,10 @@ impl Terminal {
             (s.mouse_protocol_mode(), s.mouse_protocol_encoding())
         };
         let mods = ui.input(|i| i.modifiers);
-        let reporting = mode != vt100::MouseProtocolMode::None && !mods.shift;
+        // The menu opened with Shift stays once Shift is let go, and the
+        // clicks and keys meant for it are not the program's.
+        let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+        let reporting = mode != vt100::MouseProtocolMode::None && !mods.shift && !menu_open;
         let sgr = encoding == vt100::MouseProtocolEncoding::Sgr;
 
         // Ctrl+click opens a link.
@@ -673,14 +676,25 @@ impl Terminal {
             }
         }
 
-        // The menu, instead of copying and pasting straight away (Settings).
+        // The menu, or copying and pasting straight away (Settings).
         // Programs that use the mouse get the click, unless Shift is held.
         if opts.right_click_menu && !touch && !reporting {
-            response.context_menu(|ui| self.menu_ui(ui, &mut out));
+            let mut find = false;
+            let menu = response.context_menu(|ui| find = self.menu_ui(ui, &mut out));
+            // A click in it, on a command or between two, took the keyboard
+            // from the terminal: back again, but for the search box.
+            let clicked = |r: Rect| {
+                ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| r.contains(p)))
+            };
+            if !find && menu.is_some_and(|m| clicked(m.response.rect)) {
+                self.take_focus = true;
+            }
         }
 
         // Keys typed into a dialog or menu must not also reach the shell.
-        let blocked = ui.ctx().memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx());
+        // Nor the Escape that has just closed the menu.
+        let blocked =
+            menu_open || ui.ctx().memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx());
         if focused && !blocked {
             self.handle_input(ui, opts.confirm_paste, &mut out);
         }
@@ -733,9 +747,11 @@ impl Terminal {
     ) {
         use vt100::MouseProtocolMode as M;
         let events = ui.input(|i| i.events.clone());
+        // Not clicks on a menu or dialog over the terminal.
+        let ours = |p: Pos2| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
         for ev in events {
             match ev {
-                Event::PointerButton { pos, button, pressed, modifiers } if rect.contains(pos) || !pressed => {
+                Event::PointerButton { pos, button, pressed, modifiers } if !pressed || ours(pos) => {
                     let b = match button {
                         egui::PointerButton::Primary => MouseButton::Left,
                         egui::PointerButton::Middle => MouseButton::Middle,
@@ -764,8 +780,9 @@ impl Terminal {
         }
     }
 
-    /// What can be done with the terminal's text.
-    fn menu_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) {
+    /// What can be done with the terminal's text. Whether the search box was
+    /// opened, which then has the keyboard.
+    fn menu_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) -> bool {
         let selected = self.selected_text();
         let copy = egui::Button::new("Copy").shortcut_text("Ctrl+Shift+C");
         if ui.add_enabled(selected.is_some(), copy).clicked()
@@ -776,13 +793,12 @@ impl Terminal {
             ui.close();
         }
         if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+Shift+V")).clicked() {
-            // Asked for once the menu is gone: the terminal has the keyboard again.
-            self.take_focus = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             ui.close();
         }
         ui.separator();
-        if ui.add(egui::Button::new("Find…").shortcut_text("Ctrl+Shift+F")).clicked() {
+        let find = ui.add(egui::Button::new("Find…").shortcut_text("Ctrl+Shift+F")).clicked();
+        if find {
             self.open_search();
             ui.close();
         }
@@ -795,6 +811,7 @@ impl Terminal {
             out.start_log = true;
             ui.close();
         }
+        find
     }
 
     fn paste_confirm_ui(&mut self, ctx: &egui::Context, id: egui::Id, out: &mut TerminalOutput) {
@@ -1448,6 +1465,246 @@ mod tests {
         let line = s.matches[s.current].0;
         let top = t.top_line();
         assert!(line >= top && line < top + 24, "line {line} not in view from {top}");
+    }
+
+    /// What a frame of the terminal did.
+    struct Frame {
+        sent: Vec<u8>,
+        copied: Vec<String>,
+        /// It asked for the clipboard, to paste it.
+        asked_to_paste: bool,
+        menu: bool,
+    }
+
+    /// A terminal that has run a frame and has the keyboard.
+    struct Rig {
+        ctx: egui::Context,
+        term: Terminal,
+        menu: bool,
+        /// One of the app's windows is over the terminal.
+        window: bool,
+    }
+
+    const AT: Pos2 = Pos2::new(300.0, 200.0);
+
+    impl Rig {
+        fn new(right_click_menu: bool, fed: &[u8]) -> Self {
+            let mut r =
+                Rig { ctx: Default::default(), term: Terminal::new(14.0), menu: right_click_menu, window: false };
+            r.term.feed(fed);
+            r.term.take_focus = true;
+            r.frame(vec![], NONE);
+            r.frame(vec![Event::PointerMoved(AT)], NONE);
+            r
+        }
+
+        fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) -> Frame {
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let opts = TermOptions {
+                theme: &crate::themes::THEMES[0],
+                copy_on_select: false,
+                confirm_paste: true,
+                right_click_menu: self.menu,
+                touch: false,
+                on_screen_keys: false,
+                compact: false,
+            };
+            let mut sent = Vec::new();
+            let mut full = self.ctx.run_ui(input, |ui| {
+                sent.extend(self.term.ui(ui, &opts).send);
+                if self.window {
+                    egui::Window::new("Over it").fixed_pos(AT - Vec2::splat(60.0)).show(ui.ctx(), |ui| {
+                        ui.set_min_size(Vec2::splat(200.0));
+                        ui.label("Text");
+                    });
+                }
+            });
+            full.textures_delta.clear();
+            Frame {
+                sent,
+                copied: (full.platform_output.commands.iter())
+                    .filter_map(|c| match c {
+                        egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                asked_to_paste: (full.viewport_output.values())
+                    .any(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste)),
+                menu: egui::Popup::is_any_open(&self.ctx),
+            }
+        }
+
+        /// Pressed and let go in two frames, and one more to settle.
+        fn click(&mut self, button: egui::PointerButton, at: Pos2, modifiers: Modifiers) -> Frame {
+            let ev = |pressed| Event::PointerButton { pos: at, button, pressed, modifiers };
+            let mut all = self.frame(vec![Event::PointerMoved(at), ev(true)], modifiers);
+            for events in [vec![ev(false)], vec![]] {
+                let f = self.frame(events, modifiers);
+                all.sent.extend(f.sent);
+                all.copied.extend(f.copied);
+                all.asked_to_paste |= f.asked_to_paste;
+                all.menu = f.menu;
+            }
+            all
+        }
+
+        fn right_click(&mut self, modifiers: Modifiers) -> Frame {
+            self.click(egui::PointerButton::Secondary, AT, modifiers)
+        }
+
+        fn choose_paste(&mut self) -> Frame {
+            self.choose(1.0)
+        }
+
+        /// A line of the menu, which opens at the pointer: 0 is Copy.
+        fn choose(&mut self, line: f32) -> Frame {
+            let menu = self.ctx.memory(|m| {
+                let at = AT + Vec2::splat(12.0);
+                m.layer_id_at(at).and_then(|l| m.area_rect(l.id))
+            });
+            let menu = menu.expect("a menu at the pointer");
+            assert!(menu.width() < 600.0, "the menu, not the terminal: {menu:?}");
+            let row = self.ctx.global_style().spacing.interact_size.y;
+            self.click(egui::PointerButton::Primary, menu.min + Vec2::new(30.0, 6.0 + (0.6 + line) * row), NONE)
+        }
+    }
+
+    /// Asks for the mouse, as htop and vim do (button events, SGR).
+    const MOUSE_ON: &[u8] = b"\x1b[?1002h\x1b[?1006h";
+
+    #[test]
+    fn right_click_opens_the_menu() {
+        let mut r = Rig::new(true, b"hello world");
+        r.term.selection = Some(((0, 0), (0, 4)));
+        let f = r.right_click(NONE);
+        assert!(f.menu && !f.asked_to_paste && f.copied.is_empty() && f.sent.is_empty());
+        assert_eq!(r.term.selected_text().as_deref(), Some("hello"), "still there, for Copy");
+        // Escape closes it, and is not typed as well.
+        let esc = crate::testui::key(Key::Escape, NONE);
+        let f = r.frame(vec![esc], NONE);
+        assert!(f.sent.is_empty(), "{:?}", f.sent);
+        assert!(!r.frame(vec![], NONE).menu);
+    }
+
+    #[test]
+    fn the_menu_gives_the_keyboard_back() {
+        let mut r = Rig::new(true, b"hello world");
+        r.term.selection = Some(((0, 0), (0, 4)));
+        r.right_click(NONE);
+        let f = r.choose(0.0);
+        assert_eq!(f.copied, ["hello"]);
+        assert!(!f.menu && !f.asked_to_paste && f.sent.is_empty());
+        assert_eq!(r.frame(vec![Event::Text("ls".into())], NONE).sent, b"ls");
+        // Also when the click misses the commands: its edge.
+        r.right_click(NONE);
+        let f = r.choose(-0.5);
+        assert!(!f.menu && f.copied.is_empty() && !f.asked_to_paste);
+        assert_eq!(r.frame(vec![Event::Text("x".into())], NONE).sent, b"x");
+        // Find has a box of its own to type in.
+        let mut r = Rig::new(true, b"hello world");
+        r.right_click(NONE);
+        r.choose(2.5);
+        assert!(r.term.search.is_some());
+        assert!(r.frame(vec![Event::Text("wor".into())], NONE).sent.is_empty());
+    }
+
+    #[test]
+    fn right_click_pastes_or_copies_when_set_to() {
+        let mut r = Rig::new(false, b"hello world");
+        let f = r.right_click(NONE);
+        assert!(f.asked_to_paste && !f.menu && f.copied.is_empty());
+        r.term.selection = Some(((0, 0), (0, 4)));
+        let f = r.right_click(NONE);
+        assert_eq!(f.copied, ["hello"]);
+        assert!(!f.asked_to_paste && !f.menu);
+    }
+
+    #[test]
+    fn several_lines_are_asked_about_however_they_are_pasted() {
+        for menu in [true, false] {
+            let mut r = Rig::new(menu, b"$ ");
+            let mut f = r.right_click(NONE);
+            if menu {
+                assert!(!f.asked_to_paste);
+                f = r.choose_paste();
+            }
+            assert!(f.asked_to_paste, "menu: {menu}");
+            // What the window system answers with.
+            let f = r.frame(vec![Event::Paste("rm a\nrm b\n".into())], NONE);
+            assert!(f.sent.is_empty(), "menu: {menu}");
+            assert_eq!(r.term.pending_paste.as_deref(), Some("rm a\nrm b\n"), "menu: {menu}");
+            // Not answered by Enter, and nothing typed meanwhile gets through.
+            let enter = crate::testui::key(Key::Enter, NONE);
+            r.frame(vec![], NONE);
+            assert!(r.frame(vec![enter, Event::Text("x".into())], NONE).sent.is_empty(), "menu: {menu}");
+            assert!(r.term.pending_paste.is_some(), "menu: {menu}");
+            // The same with the middle button.
+            let mut r = Rig::new(menu, b"$ ");
+            assert!(r.click(egui::PointerButton::Middle, AT, NONE).asked_to_paste, "menu: {menu}");
+            assert!(r.frame(vec![Event::Paste("a\nb\n".into())], NONE).sent.is_empty(), "menu: {menu}");
+            assert!(r.term.pending_paste.is_some(), "menu: {menu}");
+            // One line goes straight in.
+            let mut r = Rig::new(menu, b"$ ");
+            r.right_click(NONE);
+            if menu {
+                r.choose_paste();
+            }
+            assert_eq!(r.frame(vec![Event::Paste("ls".into())], NONE).sent, b"ls", "menu: {menu}");
+        }
+    }
+
+    #[test]
+    fn programs_that_use_the_mouse_get_the_right_click() {
+        let clicked = |menu| {
+            let f = Rig::new(menu, MOUSE_ON).right_click(NONE);
+            assert!(!f.menu && !f.asked_to_paste && f.copied.is_empty(), "menu: {menu}");
+            f.sent
+        };
+        let sent = clicked(true);
+        // Button 2 pressed (M), then let go (m), once each.
+        let text = String::from_utf8(sent.clone()).unwrap();
+        assert!(text.starts_with("\x1b[<2;") && text.ends_with('m'), "{text:?}");
+        assert_eq!((text.matches('M').count(), text.matches('m').count()), (1, 1), "{text:?}");
+        assert_eq!(sent, clicked(false), "the same whichever is set");
+    }
+
+    #[test]
+    fn clicks_on_a_window_over_a_program_are_not_the_programs() {
+        for menu in [true, false] {
+            let mut r = Rig::new(menu, MOUSE_ON);
+            r.window = true;
+            r.frame(vec![], NONE);
+            r.frame(vec![], NONE);
+            assert!(r.right_click(NONE).sent.is_empty(), "menu: {menu}");
+            assert!(r.click(egui::PointerButton::Primary, AT, NONE).sent.is_empty(), "menu: {menu}");
+        }
+    }
+
+    #[test]
+    fn shift_right_click_opens_the_menu_over_such_a_program() {
+        let mut r = Rig::new(true, MOUSE_ON);
+        let f = r.right_click(Modifiers::SHIFT);
+        assert!(f.menu && f.sent.is_empty());
+        // Shift is let go to use it: it stays, and clicks on it are its own.
+        let f = r.frame(vec![Event::PointerMoved(AT + Vec2::splat(20.0))], NONE);
+        assert!(f.menu && f.sent.is_empty());
+        let f = r.choose_paste();
+        assert!(f.asked_to_paste && f.sent.is_empty(), "{:?}", String::from_utf8_lossy(&f.sent));
+        // So are clicks in the question about several lines.
+        r.frame(vec![Event::Paste("a\nb\n".into())], NONE);
+        r.frame(vec![], NONE);
+        let f = r.click(egui::PointerButton::Primary, Pos2::new(600.0, 380.0), NONE);
+        assert!(f.sent.is_empty(), "{:?}", String::from_utf8_lossy(&f.sent));
+        // With it gone, the mouse is the program's again.
+        r.term.pending_paste = None;
+        r.frame(vec![], NONE);
+        r.click(egui::PointerButton::Primary, AT, NONE);
+        assert!(!r.click(egui::PointerButton::Primary, AT, NONE).sent.is_empty());
     }
 
     #[test]

@@ -494,6 +494,8 @@ impl Terminal {
             || std::mem::take(&mut self.take_focus)
         {
             response.request_focus();
+            // Escape and Tab are kept from egui from the next frame on: have it now.
+            ui.ctx().request_repaint();
         }
         let focused = response.has_focus();
         self.had_focus = focused;

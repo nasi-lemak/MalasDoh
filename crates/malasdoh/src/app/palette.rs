@@ -61,6 +61,26 @@ pub(super) enum Cmd {
 type Info = (&'static str, &'static str, &'static str);
 
 impl Cmd {
+    /// Opens a window to work in.
+    fn opens_window(self) -> bool {
+        use Cmd::*;
+        matches!(
+            self,
+            RunOnMany
+                | EditOnMany
+                | Sync
+                | FindFiles
+                | Patch
+                | Journal
+                | Snippets
+                | Keys
+                | Teleport
+                | WireGuard
+                | Settings
+                | Help
+        )
+    }
+
     fn info(self) -> Info {
         match self {
             Cmd::NewConnection => ("New connection…", "Ctrl+N", ""),
@@ -174,7 +194,8 @@ fn rank(name: &str, side: &str, text: &str) -> Option<usize> {
     }
     Some(if name.starts_with(&text) {
         0
-    } else if name.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && w.starts_with(&text)) {
+    } else if text.split_whitespace().all(|t| name.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(t))) {
+        // "edit on" is more "Edit a file on many servers" than "Edit connection".
         1
     } else if name.contains(&text) {
         2
@@ -211,6 +232,10 @@ impl App {
     }
 
     pub(super) fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        if cmd.opens_window() {
+            // What is typed next is for the window, not the terminal behind it.
+            ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+        }
         let (shared, settings) = (self.shared.clone(), self.settings.clone());
         let active = self.active;
         let session = active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id));
@@ -397,7 +422,7 @@ impl App {
             None if close || shown.should_close() => {}
             None => self.palette = Some(p),
         }
-        if self.palette.is_none() && !matches!(chosen, Some(Cmd::FindConnection)) {
+        if self.palette.is_none() && chosen.is_none_or(|c| c != Cmd::FindConnection && !c.opens_window()) {
             // Back to the terminal or file, which had the keyboard before.
             if let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
                 s.focus_active();
@@ -411,12 +436,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn whole_words_come_before_parts_of_words() {
+        let r = |name| rank(name, "", "edit on");
+        assert!(r("Edit a file on many servers…") < r("Edit connection…"));
+        assert!(r("Edit connection…").is_some());
+    }
+
+    #[test]
     fn names_that_start_with_the_text_come_first() {
         let r = |name: &str, text: &str| rank(name, "", text);
         assert_eq!(r("Split", "sp"), Some(0));
         assert_eq!(r("Edit snippets…", "sn"), Some(1));
         assert_eq!(r("Edit snippets…", "nipp"), Some(2));
-        assert_eq!(r("Edit a file on many servers…", "many edit"), Some(3));
+        assert_eq!(r("Edit a file on many servers…", "many edit"), Some(1));
         assert_eq!(r("Split", "splat"), None);
         assert_eq!(rank("web-1", "Production · root@10.0.0.1", "prod web"), Some(3));
     }

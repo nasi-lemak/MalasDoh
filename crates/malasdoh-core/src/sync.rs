@@ -261,9 +261,9 @@ pub async fn plan(
     for (rel, l) in &local {
         match remote.get(rel) {
             None if up => plan.items.push(if l.dir {
-                item(rel, Action::MkdirRemote, "only here")
+                item(rel, Action::MkdirRemote, "only on this computer")
             } else {
-                item(rel, Action::Upload { size: l.size }, "only here")
+                item(rel, Action::Upload { size: l.size }, "only on this computer")
             }),
             None if deletes => plan.items.push(item(rel, Action::DeleteLocal { dir: l.dir }, "not on the server")),
             None => {}
@@ -288,7 +288,7 @@ pub async fn plan(
                         item(
                             rel,
                             Action::Upload { size: l.size },
-                            if local_newer { "newer here" } else { "different here" },
+                            if local_newer { "newer on this computer" } else { "different on this computer" },
                         ),
                         r.size,
                     )),
@@ -300,9 +300,9 @@ pub async fn plan(
                         ),
                         l.size,
                     )),
-                    Direction::Both if local_newer => {
-                        plan.items.push(over(item(rel, Action::Upload { size: l.size }, "newer here"), r.size))
-                    }
+                    Direction::Both if local_newer => plan
+                        .items
+                        .push(over(item(rel, Action::Upload { size: l.size }, "newer on this computer"), r.size)),
                     Direction::Both if r.mtime > l.mtime => plan
                         .items
                         .push(over(item(rel, Action::Download { size: r.size }, "newer on the server"), l.size)),
@@ -323,7 +323,7 @@ pub async fn plan(
                 item(rel, Action::Download { size: r.size }, "only on the server")
             });
         } else if deletes {
-            let it = item(rel, Action::DeleteRemote { dir: r.dir }, "not here");
+            let it = item(rel, Action::DeleteRemote { dir: r.dir }, "not on this computer");
             plan.items.push(if r.dir { it } else { over(it, r.size) });
         }
     }

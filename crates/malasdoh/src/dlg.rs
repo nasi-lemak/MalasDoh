@@ -86,6 +86,29 @@ pub fn closes<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>) ->
     shown.as_ref().is_some_and(|s| ours(ctx, s.response.layer_id)) && escape_ctx(ctx)
 }
 
+/// Put the keyboard in `field` once its window has opened, unless something
+/// else has it by then.
+pub fn first_field(ui: &egui::Ui, field: &egui::Response) {
+    let (ctx, key) = (ui.ctx(), field.id.with("first-field"));
+    if ctx.memory(|m| !m.areas().visible_last_frame(&ui.layer_id())) {
+        ctx.data_mut(|d| d.insert_temp(key, true));
+        ctx.request_repaint();
+    }
+    // A dialog in front (the command search it was opened from) still takes
+    // the keyboard.
+    if ctx.memory(|m| m.top_modal_layer().is_none())
+        && ctx.data_mut(|d| d.remove_temp::<bool>(key)).is_some()
+        && ctx.memory(|m| m.focused().is_none())
+    {
+        field.request_focus();
+    }
+}
+
+/// Is a window open?
+pub fn any_window(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.order == egui::Order::Middle))
+}
+
 /// Narrower than this (in points) is a phone's screen: windows fill it.
 pub const NARROW: f32 = 640.0;
 
@@ -94,8 +117,19 @@ pub fn narrow(ctx: &egui::Context) -> bool {
     ctx.content_rect().width() < NARROW
 }
 
+fn bars_id() -> egui::Id {
+    egui::Id::new("bars-bottom")
+}
+
+/// Say where the bars at the top end; windows stay below.
+pub fn set_bars_bottom(ctx: &egui::Context, y: f32) {
+    let top = y - ctx.content_rect().min.y;
+    ctx.data_mut(|d| d.insert_temp(bars_id(), top));
+}
+
 /// Windows on a phone: one fills the screen, like a page, and scrolls; its
-/// close button stays. On a wider screen nothing changes.
+/// close button stays. On a wider screen it only keeps off the tabs and the
+/// line that names the server: those must stay in view.
 pub trait FitScreen {
     fn fit_to_screen(self, ctx: &egui::Context) -> Self;
 }
@@ -103,7 +137,12 @@ pub trait FitScreen {
 impl FitScreen for egui::Window<'_> {
     fn fit_to_screen(self, ctx: &egui::Context) -> Self {
         if !narrow(ctx) {
-            return self;
+            let mut room = ctx.content_rect();
+            let top: f32 = ctx.data(|d| d.get_temp(bars_id())).unwrap_or(28.0);
+            if room.height() - top > 300.0 {
+                room.min.y += top;
+            }
+            return self.constrain_to(room);
         }
         self.fixed_rect(ctx.content_rect().shrink(4.0)).collapsible(false).vscroll(true)
     }

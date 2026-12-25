@@ -429,6 +429,8 @@ pub struct Session {
     /// Your own file access, kept while browsing as root.
     fs_user: Option<RemoteFs>,
     pub patch: crate::patch_ui::PatchWindow,
+    /// A file was opened: it takes the keyboard, unless that is in use.
+    focus_if_idle: bool,
     /// The terminal being given a name, and the name so far.
     pub renaming: Option<(Pane, String)>,
     /// The folder the next new terminal starts in.
@@ -501,6 +503,7 @@ impl Session {
             close_after_save: None,
             fs_user: None,
             patch: Default::default(),
+            focus_if_idle: false,
             renaming: None,
             start_dir: None,
             listing: 0,
@@ -1195,6 +1198,7 @@ impl Session {
                         let check = find_rule(&settings.validation_rules, &session.path).cloned();
                         self.editors.push(Editor::new(id, session, access, check));
                         self.active = Some(Pane::Editor(id));
+                        self.focus_if_idle = true;
                     }
                 }
                 Err(e) => {
@@ -2587,6 +2591,17 @@ impl Session {
         self.terms.retain(|t| t.id != id);
     }
 
+    /// Give a file just opened the keyboard, unless that is in use.
+    fn focus_opened(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.focus_if_idle)
+            && !crate::shortcut::typing(ctx)
+            && !crate::shortcut::blocked(ctx)
+            && !crate::look::is_touch(ctx)
+        {
+            self.focus_active();
+        }
+    }
+
     /// Give the keyboard to the pane shown (after switching to it).
     pub fn focus_active(&mut self) {
         match self.active {
@@ -2725,6 +2740,10 @@ impl Session {
     }
 
     fn drafts_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
+        // The one whose "Discard" was clicked once: there is no undo.
+        let key = egui::Id::new(("draft-discard", self.id));
+        let asked: Option<String> = ui.data(|d| d.get_temp(key));
+        let mut ask = None;
         if self.found_drafts.is_empty() {
             return;
         }
@@ -2736,10 +2755,19 @@ impl Session {
                 // The path is cut to leave room for the buttons.
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Discard").on_hover_text("Delete these edits for good").clicked() {
-                            discard = Some(i);
+                        let this = format!("{}{}", d.session.path, d.sudo);
+                        if asked.as_ref() == Some(&this) {
+                            if ui.button("Keep").clicked() {
+                                ask = Some(None);
+                            }
+                            if ui.add(crate::look::danger(ui, "Discard for good")).clicked() {
+                                discard = Some(i);
+                            }
+                        } else if ui.button("Discard…").on_hover_text("Delete these edits for good").clicked() {
+                            ask = Some(Some(this));
                         }
-                        if ui.button("Restore").clicked() {
+                        if ui.button("Restore").on_hover_text("Open the file with these edits, not saved yet").clicked()
+                        {
                             restore = Some(i);
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -2753,6 +2781,14 @@ impl Session {
                 });
             }
         });
+        if ask.is_some() || discard.is_some() {
+            ui.data_mut(|m| match ask.flatten() {
+                Some(this) => {
+                    m.insert_temp(key, this);
+                }
+                None => m.remove::<String>(key),
+            });
+        }
         if let Some(i) = restore {
             let d = self.found_drafts.remove(i);
             self.restore_draft(d, shared, settings);
@@ -2801,6 +2837,7 @@ impl Session {
     }
 
     pub fn pane_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
+        self.focus_opened(ui.ctx());
         self.offer_lasting_ui(ui, shared, settings);
         self.drafts_ui(ui, shared, settings);
         let panes = self.panes();

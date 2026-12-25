@@ -440,37 +440,14 @@ impl Editor {
             let bom = if self.session.format.bom { "UTF-8 BOM" } else { "UTF-8" };
             ui.label(RichText::new(format!("{bom} · {}", self.session.format.line_ending.label())).weak())
                 .on_hover_text("The file's encoding and line endings. Both are kept when saving.");
-            egui::ComboBox::from_id_salt(("lang", self.id))
-                .selected_text(self.lang.label())
-                .width(110.0)
-                .show_ui(ui, |ui| {
-                    for l in highlight::Lang::ALL {
-                        ui.selectable_value(&mut self.lang, l, l.label());
-                    }
-                })
-                .response
-                .on_hover_text("Colours for this kind of file");
-            egui::ComboBox::from_id_salt(("indent", self.id))
-                .selected_text(self.indent.label())
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    for i in [Indent::Spaces(2), Indent::Spaces(4), Indent::Spaces(8), Indent::Tab] {
-                        ui.selectable_value(&mut self.indent, i, i.label());
-                    }
-                })
-                .response
-                .on_hover_text("What the Tab key types");
-            ui.checkbox(&mut self.wrap, "Wrap lines");
-            if let Some(rule) = &self.check {
-                let when = match rule.when {
-                    CheckWhen::BeforeWrite => "on a copy before writing; nothing is written if it fails",
-                    CheckWhen::AfterWrite => "after writing; the original is put back if it fails",
-                };
-                let mut tip = format!("Runs {} {when}.", malasdoh_core::validate::describe(&rule.check));
-                if !rule.reload.trim().is_empty() {
-                    tip.push_str(&format!("\nThen: {}", malasdoh_core::validate::describe(&rule.reload)));
-                }
-                ui.checkbox(&mut self.check_enabled, format!("{} check when saving", rule.name)).on_hover_text(tip);
+            // On one row if there is room, or else behind one button.
+            if ui.available_width() > 420.0 {
+                self.options_ui(ui);
+            } else {
+                let keep = egui::PopupCloseBehavior::CloseOnClickOutside;
+                egui::containers::menu::MenuButton::new("Options ⏷")
+                    .config(egui::containers::menu::MenuConfig::new().close_behavior(keep))
+                    .ui(ui, |ui| self.options_ui(ui));
             }
         });
 
@@ -871,6 +848,42 @@ impl Editor {
         Some((line + 1, self.text[line_start..b].chars().count() + 1))
     }
 
+    /// How the file is coloured, indented, wrapped and checked.
+    fn options_ui(&mut self, ui: &mut egui::Ui) {
+        egui::ComboBox::from_id_salt(("lang", self.id))
+            .selected_text(self.lang.label())
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                for l in highlight::Lang::ALL {
+                    ui.selectable_value(&mut self.lang, l, l.label());
+                }
+            })
+            .response
+            .on_hover_text("Colours for this kind of file");
+        egui::ComboBox::from_id_salt(("indent", self.id))
+            .selected_text(self.indent.label())
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for i in [Indent::Spaces(2), Indent::Spaces(4), Indent::Spaces(8), Indent::Tab] {
+                    ui.selectable_value(&mut self.indent, i, i.label());
+                }
+            })
+            .response
+            .on_hover_text("What the Tab key types");
+        ui.checkbox(&mut self.wrap, "Wrap lines");
+        if let Some(rule) = &self.check {
+            let when = match rule.when {
+                CheckWhen::BeforeWrite => "on a copy before writing; nothing is written if it fails",
+                CheckWhen::AfterWrite => "after writing; the original is put back if it fails",
+            };
+            let mut tip = format!("Runs {} {when}.", malasdoh_core::validate::describe(&rule.check));
+            if !rule.reload.trim().is_empty() {
+                tip.push_str(&format!("\nThen: {}", malasdoh_core::validate::describe(&rule.reload)));
+            }
+            ui.checkbox(&mut self.check_enabled, format!("{} check when saving", rule.name)).on_hover_text(tip);
+        }
+    }
+
     /// Where the file stands: only here, on the server, verified, or in
     /// need of repair. Always one line at least, so nothing jumps.
     fn standing_ui(&mut self, ui: &mut egui::Ui, at: &Place) -> Option<EditorAction> {
@@ -1076,12 +1089,16 @@ impl Editor {
                 v.push(format!("run {}", malasdoh_core::validate::describe(&r.reload)));
             }
         }
-        format!("Saving will: {}.", v.join(", then "))
+        format!(
+            "Saving will: {}.",
+            v.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("  ")
+        )
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context, at: &Place) -> Option<EditorAction> {
         let mut action = None;
         let mut close = false;
+        let mut note = None;
         let name = malasdoh_core::sftp::file_name(&self.session.path).to_string();
         let height = (ctx.content_rect().height() - 330.0).clamp(160.0, 640.0);
         // Who and what, at the top of each dialog.
@@ -1099,7 +1116,8 @@ impl Editor {
                 egui::Modal::new(egui::Id::new(("review", self.id))).show(ctx, |ui| {
                     ui.set_min_width(at_most(ui, wide.min(760.0)));
                     head(ui, format!("Save changes to {name}?"), wide);
-                    let names = [&format!("On {} now", at.who.name) as &str, "Your version"];
+                    // Not "now": whether it has changed since is checked when saving.
+                    let names = [&format!("As last read from {}", at.who.name) as &str, "Your version"];
                     crate::diffview::show(ui, d, egui::Id::new(("review-diff", self.id)), height, names);
                     ui.add_space(4.0);
                     ui.label(RichText::new(self.steps(&at.who.name)).weak());
@@ -1251,6 +1269,8 @@ impl Editor {
                             || enter(ui, false)
                         {
                             close = true;
+                            let first = output.lines().next().unwrap_or_default().trim();
+                            note = Some(format!("Not saved: the {rule} check failed. {first}"));
                         }
                         if ui.button("Copy the output").clicked() {
                             ui.ctx().copy_text(output.clone());
@@ -1305,6 +1325,9 @@ impl Editor {
                 });
             }
             State::Ready | State::Busy(_) => {}
+        }
+        if let Some(n) = note {
+            self.message = Some((n, true));
         }
         if close {
             self.state = State::Ready;

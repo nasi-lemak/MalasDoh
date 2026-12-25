@@ -461,6 +461,7 @@ impl MultiEdit {
                                 .hint_text("/etc/nginx/nginx.conf")
                                 .desired_width(crate::dlg::field_width(ui, 320.0)),
                         );
+                        crate::dlg::first_field(ui, &r);
                         if r.changed() {
                             self.clear_hosts();
                         }

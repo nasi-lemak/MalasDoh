@@ -84,6 +84,7 @@ pub struct App {
     /// The layout as last written.
     layout_written: layout::Layout,
     palette: Option<palette::Palette>,
+    had_windows: bool,
     /// The window is narrow (a phone): one thing at a time, not side by side.
     compact: bool,
     /// Text for the field with this id, from the touch-screen Paste button.
@@ -435,6 +436,7 @@ impl App {
             last_typed: None,
             layout_written: layout,
             palette: None,
+            had_windows: false,
             compact: false,
             paste_into: None,
             locked: false,
@@ -843,7 +845,10 @@ impl App {
                 let shown = egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
                     for p in members {
                         let rdp = p.rdp.is_some();
-                        let label = if rdp { format!("{} · RDP", p.display_name()) } else { p.display_name() };
+                        let dot = if self.sessions.iter().any(|s| s.profile.id == p.id) { 14.0 } else { 0.0 };
+                        let room = ((ui.available_width() - 30.0 - dot) / 6.6).max(12.0) as usize;
+                        let name = bar::shorten_server(&p.display_name(), room - if rdp { 6 } else { 0 });
+                        let label = if rdp { format!("{name} · RDP") } else { name };
                         let what = if rdp {
                             format!(
                                 "Remote Desktop to {}:{}{}",
@@ -1849,6 +1854,7 @@ impl App {
         let (icon, color) = if *err { ("⚠", sem.bad) } else { ("✔", sem.good) };
         let mut close = false;
         egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -2242,6 +2248,17 @@ impl App {
         let actions = self.keys_win.ui(&ctx, &self.sessions, &self.shared, &self.key_store);
         self.key_actions(actions);
         self.question_ui(&ctx);
+        // The last window or dialog closed: the keyboard goes back to where it was.
+        let windows = crate::dlg::any_window(&ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
+        if std::mem::replace(&mut self.had_windows, windows)
+            && !windows
+            && !self.compact
+            && !crate::look::is_touch(&ctx)
+            && !crate::shortcut::typing(&ctx)
+            && let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id))
+        {
+            s.focus_active();
+        }
 
         if self.last_persist.elapsed() > Duration::from_secs(5) {
             self.persist_session();

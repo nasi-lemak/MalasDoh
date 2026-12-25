@@ -37,7 +37,10 @@ pub(super) fn identity_bar(
         if let Some(e) = &who.env {
             identity::badge(ui, e).on_hover_text("What this server is for: set it in the connection's settings");
         }
-        ui.menu_button(RichText::new(format!("{} ⏷", who.name)).strong(), |ui| details(ui, s, &who, &mut act));
+        // The buttons on the right need this much; the name gets the rest.
+        let room = ((ui.available_width() - if roomy { 460.0 } else { 270.0 }) / 7.5).max(8.0) as usize;
+        let name = shorten_server(&who.name, room);
+        ui.menu_button(RichText::new(format!("{name} ⏷")).strong(), |ui| details(ui, s, &who, &mut act));
         let state = match &s.state {
             ConnState::Connected => None,
             ConnState::Connecting(_) => Some(("connecting…", ui.visuals().warn_fg_color)),
@@ -112,7 +115,9 @@ pub(super) fn identity_bar(
     let color = who.env.as_ref().map(|e| identity::color(ui.ctx(), e.kind));
     let plain = ui.visuals().widgets.noninteractive.bg_stroke;
     let line = color.map_or(plain, |c| egui::Stroke::new(2.0, c));
-    ui.painter().hline(ui.max_rect().x_range(), bar.response.rect.bottom() + 5.0, line);
+    let y = bar.response.rect.bottom() + 5.0;
+    ui.painter().hline(ui.max_rect().x_range(), y, line);
+    crate::dlg::set_bars_bottom(ui.ctx(), y + 2.0);
     ui.add_space(4.0);
     act
 }
@@ -321,6 +326,20 @@ pub(super) fn shorten(name: &str, most: usize) -> String {
     format!("{text}…{}", chars[chars.len() - end..].iter().collect::<String>())
 }
 
+/// A server's name, shortened. Of a long host name the domain goes first: it
+/// is the same for all of them, and what comes before tells them apart.
+pub(super) fn shorten_server(name: &str, most: usize) -> String {
+    if name.chars().count() <= most {
+        return name.into();
+    }
+    match name.split_once('.') {
+        Some((host, _)) if !name.contains(' ') && !host.is_empty() => {
+            format!("{}…", shorten(host, most.saturating_sub(1)).trim_end_matches('…'))
+        }
+        _ => shorten(name, most),
+    }
+}
+
 /// "2 transfers and a folder sync are running" for the bottom bar.
 pub(super) fn busy_text(work: &[String]) -> Option<String> {
     match work {
@@ -333,6 +352,17 @@ pub(super) fn busy_text(work: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_server_names_stay_apart() {
+        assert_eq!(shorten_server("web-1", 20), "web-1");
+        let of = |n: u32| shorten_server(&format!("frontend-worker-{n:03}.internal.example.com"), 21);
+        assert_eq!(of(7), "frontend-worker-007…");
+        let tight = |n: u32| shorten_server(&format!("frontend-worker-{n:03}.internal.example.com"), 14);
+        assert_ne!(tight(7), tight(8));
+        assert!(tight(7).chars().count() <= 14);
+        assert_eq!(shorten_server("The old one. Do not use", 11), "The o…t use");
+    }
 
     #[test]
     fn long_names_keep_both_ends() {

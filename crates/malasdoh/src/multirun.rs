@@ -196,13 +196,14 @@ impl MultiRun {
                         }
                     });
                 });
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::multiline(&mut self.command)
                         .font(egui::TextStyle::Monospace)
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
                         .hint_text("uptime && df -h /"),
                 );
+                crate::dlg::first_field(ui, &r);
                 let missing = snippets::placeholders(&self.command);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.as_root, "As root (sudo -n)").on_hover_text(
@@ -291,7 +292,12 @@ impl MultiRun {
             crate::dlg::fit_modal(ui);
             ui.set_max_width(crate::dlg::at_most(ui, 560.0));
             let production = servers.iter().filter(|w| w.is_production()).count();
-            ui.heading(format!("Run on {}, {production} of them production?", count(servers.len(), "server")));
+            let all = count(servers.len(), "server");
+            ui.heading(if production == servers.len() {
+                format!("Run on {}?", count(production, "production server"))
+            } else {
+                format!("Run on {all}, {production} of them production?")
+            });
             let root = if self.as_root { "As root:" } else { "The command:" };
             ui.label(RichText::new(root).weak());
             egui::ScrollArea::vertical().id_salt("run-command").max_height(120.0).show(ui, |ui| {
@@ -388,22 +394,25 @@ impl MultiRun {
                     egui::TextFormat::simple(font.clone(), ui.visuals().strong_text_color()),
                 );
                 header.append(&status, 12.0, egui::TextFormat::simple(font, color));
-                egui::CollapsingHeader::new(header).id_salt(("res", r.id)).default_open(problem).show(ui, |ui| {
-                    ui.label(RichText::new(&r.who.address).weak());
-                    match &r.state {
-                        HostState::Done(o, _) => {
-                            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-                            if !o.stderr.is_empty() {
-                                text.push_str(&format!("\n[stderr]\n{}", String::from_utf8_lossy(&o.stderr)));
+                egui::CollapsingHeader::new(header).id_salt(("res", r.id, problem)).default_open(problem).show(
+                    ui,
+                    |ui| {
+                        ui.label(RichText::new(&r.who.address).weak());
+                        match &r.state {
+                            HostState::Done(o, _) => {
+                                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+                                if !o.stderr.is_empty() {
+                                    text.push_str(&format!("\n[stderr]\n{}", String::from_utf8_lossy(&o.stderr)));
+                                }
+                                ui.add(egui::Label::new(RichText::new(text.trim_end()).monospace()).selectable(true));
                             }
-                            ui.add(egui::Label::new(RichText::new(text.trim_end()).monospace()).selectable(true));
+                            HostState::Failed(e, _) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e);
+                            }
+                            _ => {}
                         }
-                        HostState::Failed(e, _) => {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
-                        }
-                        _ => {}
-                    }
-                });
+                    },
+                );
             }
         });
     }

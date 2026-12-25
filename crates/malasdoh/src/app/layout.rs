@@ -52,12 +52,18 @@ impl Layout {
     /// A side panel as wide as `width`, which follows when it is dragged.
     /// Never so wide that nothing is left for the rest.
     pub fn side(ui: &mut egui::Ui, id: &'static str, width: &mut f32, body: impl FnOnce(&mut egui::Ui)) {
-        let most = (ui.available_width() - 260.0).max(120.0);
-        let shown =
-            egui::Panel::left(id).resizable(true).default_size(width.min(most)).size_range(120.0..=most).show(ui, body);
-        // Squeezed by a small window is not a choice to remember.
+        let room = ui.available_width();
+        let most = (room - 260.0).max(120.0);
+        let want = width.min(most);
+        // When the window changes size the panel goes back to its own width:
+        // being squeezed by a small window is not a choice to remember.
+        let key = egui::Id::new(("side-room", id));
+        let steady = ui.data(|d| d.get_temp::<f32>(key)).is_some_and(|r| (r - room).abs() < 0.5);
+        ui.data_mut(|d| d.insert_temp(key, room));
+        let range = if steady { 120.0..=most } else { want..=want };
+        let shown = egui::Panel::left(id).resizable(true).default_size(want).size_range(range).show(ui, body);
         let w = shown.response.rect.width().round();
-        if w < most - 1.0 {
+        if steady && w < most - 1.0 {
             *width = w;
         }
     }

@@ -112,11 +112,12 @@ impl SyncWindow {
                     egui::Grid::new(("sync-form", session)).num_columns(2).show(ui, |ui| {
                         ui.label("This computer");
                         ui.horizontal(|ui| {
-                            ui.add(
+                            let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.local)
                                     .desired_width(crate::dlg::field_width(ui, 420.0))
                                     .hint_text("C:\\site or ~/site"),
                             );
+                            crate::dlg::first_field(ui, &r);
                             if ui.button("Browse…").clicked()
                                 && let Some(d) = crate::dialogs::FileDialog::new()
                                     .id("sync-folder")
@@ -501,9 +502,9 @@ fn plan_ui(ui: &mut egui::Ui, plan: &mut Plan, showing: Option<&str>, session: S
                     .inner
                 };
                 cell(ui, 185.0, egui::Label::new(t).truncate());
-                let w = (ui.available_width() - 260.0).max(120.0);
+                let w = (ui.available_width() - 290.0).max(120.0);
                 cell(ui, w, egui::Label::new(RichText::new(&it.rel).monospace()).truncate()).on_hover_text(&it.rel);
-                cell(ui, 140.0, egui::Label::new(RichText::new(it.reason).weak()).truncate()).on_hover_text(it.reason);
+                cell(ui, 170.0, egui::Label::new(RichText::new(it.reason).weak()).truncate()).on_hover_text(it.reason);
                 let copy = matches!(it.action, Action::Upload { .. } | Action::Download { .. });
                 if copy && it.replaces.is_some_and(|old| old <= DIFF_MAX) && it.action_size() <= DIFF_MAX {
                     let shown = showing == Some(it.rel.as_str());

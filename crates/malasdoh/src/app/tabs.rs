@@ -235,6 +235,11 @@ impl App {
         let moved = std::mem::replace(&mut self.tab_seen, self.active) != self.active;
         let key = egui::Id::new("tabs-overflow");
         let overflow: bool = ui.data(|d| d.get_temp(key)).unwrap_or(false);
+        // Also when the bar got narrower or wider: the one in front stays in view.
+        let room = ui.available_width();
+        let was = ui.data_mut(|d| d.get_temp_mut_or(key.with("room"), room).to_owned());
+        ui.data_mut(|d| d.insert_temp(key.with("room"), room));
+        let moved = moved || (was - room).abs() > 0.5 || ui.data(|d| d.get_temp(key.with("again"))).unwrap_or(false);
         let mut placed = Vec::new();
         let shown = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if overflow {
@@ -294,7 +299,15 @@ impl App {
         // With the list gone there is a little more room: not so little that
         // the two would take turns.
         let over = over || (overflow && shown.inner.content_size.x > shown.inner.inner_rect.width() - 60.0);
-        ui.data_mut(|d| d.insert_temp(key, over));
+        ui.data_mut(|d| {
+            d.insert_temp(key, over);
+            // The list at the end takes room from the tabs once it shows.
+            // So does a tab that grew (an unsaved mark).
+            let wide = shown.inner.content_size.x;
+            let before = d.get_temp::<f32>(key.with("wide")).unwrap_or(wide);
+            d.insert_temp(key.with("wide"), wide);
+            d.insert_temp(key.with("again"), over != overflow || (before - wide).abs() > 0.5);
+        });
         if let Some((from, to)) = super::bar::dragged(ui, &placed) {
             let s = self.sessions.remove(from);
             self.sessions.insert(to, s);
@@ -411,7 +424,7 @@ impl App {
 /// The environment, the state's mark, the name, and whether something in it
 /// is unsaved.
 fn tab_text(ui: &egui::Ui, s: &Session, name: &str, selected: bool) -> egui::text::LayoutJob {
-    let name = super::bar::shorten(name, 28);
+    let name = super::bar::shorten_server(name, 28);
     let name = if s.has_unsaved() { format!("{name} •") } else { name };
     let mut job = egui::text::LayoutJob::default();
     if let Some(e) = s.profile.environment() {

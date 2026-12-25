@@ -2,6 +2,7 @@
 //! first (every hunk must match), see each file's change, then save them
 //! one by one the safe way (conflict check, backup, config check, journal).
 
+use crate::dlg::FitScreen as _;
 use egui::RichText;
 use malasdoh_core::diff;
 use malasdoh_core::edit::EditSession;
@@ -51,7 +52,7 @@ pub struct PatchWindow {
     pub busy: bool,
     pub checked: Option<Result<Vec<FileCheck>, String>>,
     /// Per file, after applying: what happened.
-    pub applied: Vec<(String, Result<String, String>)>,
+    pub applied: Vec<(String, Result<crate::editor::SaveNote, String>)>,
     expanded: Option<usize>,
     error: Option<String>,
 }
@@ -85,28 +86,37 @@ pub fn remote_path(base: &str, patch_path: &str, strip: usize) -> String {
 
 impl PatchWindow {
     pub fn show(&mut self, dir: &str, root: bool) {
-        if !self.open {
+        // A check still running keeps the folder it is for.
+        if !self.open && !self.busy {
+            if (self.base.as_str(), self.sudo) != (dir, root) {
+                self.checked = None;
+                self.applied.clear();
+            }
             self.base = dir.to_string();
             self.sudo = root;
         }
         self.open = true;
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, session: u64) -> Option<PatchAction> {
+    pub fn ui(&mut self, ctx: &egui::Context, who: &crate::identity::Who, session: u64) -> Option<PatchAction> {
         if !self.open {
             return None;
         }
         let mut action = None;
         let mut open = self.open;
-        let shown = egui::Window::new("Apply a patch")
+        let shown = egui::Window::new(format!("Apply a patch on {}", who.name))
             .id(egui::Id::new(("patch", session)))
             .open(&mut open)
             .default_size([760.0, 560.0])
-            .show(ctx, |ui| {
+            .fit_to_screen(ctx).show(ctx, |ui| {
+                who.line(ui);
                 ui.horizontal(|ui| {
                     ui.label("Patch (diff -u or git diff):");
-                    if ui.button("Open file…").clicked()
-                        && let Some(f) = rfd::FileDialog::new().add_filter("Patch", &["patch", "diff", "txt"]).pick_file()
+                    if (ui.button("Open file…").clicked() || crate::dialogs::ready("patch-file"))
+                        && let Some(f) = crate::dialogs::FileDialog::new()
+                            .id("patch-file")
+                            .add_filter("Patch", &["patch", "diff", "txt"])
+                            .pick_file()
                     {
                         match std::fs::read_to_string(&f) {
                             Ok(t) => {
@@ -120,7 +130,8 @@ impl PatchWindow {
                     }
                 });
                 egui::ScrollArea::vertical().id_salt("patch-text").max_height(160.0).show(ui, |ui| {
-                    let r = ui.add(
+                    let r = ui.add_enabled(
+                        !self.busy,
                         egui::TextEdit::multiline(&mut self.text)
                             .code_editor()
                             .desired_rows(6)
@@ -132,14 +143,23 @@ impl PatchWindow {
                         self.applied.clear();
                     }
                 });
-                ui.horizontal(|ui| {
+                let was = (self.base.clone(), self.strip, self.sudo);
+                ui.add_enabled_ui(!self.busy, |ui| ui.horizontal(|ui| {
                     ui.label("Paths are relative to");
-                    ui.add(egui::TextEdit::singleline(&mut self.base).desired_width(220.0));
-                    ui.label("strip");
+                    let id = egui::Id::new(("patch-base", who.address.as_str()));
+                    crate::browser::path_field(ui, id, &mut self.base, "/folder/on/the/server");
+                }));
+                ui.add_enabled_ui(!self.busy, |ui| ui.horizontal(|ui| {
+                    ui.label("Leading folders to drop");
                     ui.add(egui::DragValue::new(&mut self.strip).range(0..=6))
-                        .on_hover_text("Leading folders to drop from the paths in the patch (like patch -p). a/ and b/ are dropped already.");
+                        .on_hover_text("From the paths in the patch (like patch -p). a/ and b/ are dropped already.");
                     ui.checkbox(&mut self.sudo, "As root (sudo)");
-                });
+                }));
+                // It was checked against other files than these.
+                if was != (self.base.clone(), self.strip, self.sudo) {
+                    self.checked = None;
+                    self.applied.clear();
+                }
                 if let Some(e) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                 }
@@ -161,8 +181,11 @@ impl PatchWindow {
                         _ => 0,
                     };
                     let all_ok = matches!(&self.checked, Some(Ok(v)) if v.iter().all(|f| !matches!(f.status, Status::Failed(_))));
-                    let label = format!("Apply to {ready} file(s)");
-                    let b = ui.add_enabled(!self.busy && ready > 0 && all_ok && self.applied.is_empty(), egui::Button::new(label));
+                    let label = match ready {
+                        0 => format!("Apply on {}", who.name),
+                        n => format!("Apply to {} on {}", crate::dlg::count(n, "file"), who.name),
+                    };
+                    let b = ui.add_enabled(!self.busy && ready > 0 && all_ok && self.applied.is_empty(), crate::look::primary(ui, label));
                     let b = if !all_ok && ready > 0 {
                         b.on_disabled_hover_text("Some files do not match; nothing is applied until all do")
                     } else {
@@ -205,7 +228,11 @@ impl PatchWindow {
                     for (i, f) in files.iter().enumerate() {
                         ui.horizontal(|ui| {
                             let (text, color) = match &f.status {
-                                Status::Ready { added, removed, .. } => (format!("ready  +{added} -{removed}"), ok),
+                                // Once tried, what came of it is said instead.
+                                Status::Ready { added, removed, .. } => {
+                                    let tried = self.applied.iter().any(|(p, _)| *p == f.remote);
+                                    (format!("{}+{added} −{removed}", if tried { "" } else { "ready  " }), ok)
+                                }
                                 Status::New { text } => {
                                     let n = text.lines().count();
                                     (format!("new file, {n} line{}", if n == 1 { "" } else { "s" }), ok)
@@ -224,9 +251,11 @@ impl PatchWindow {
                             ui.colored_label(color, text);
                             if let Some((_, r)) = self.applied.iter().find(|(p, _)| *p == f.remote) {
                                 match r {
-                                    Ok(m) => ui.colored_label(ok, format!("✔ {m}")),
-                                    Err(m) => ui.colored_label(err, format!("✖ {m}")),
-                                };
+                                    Ok(m) => m.label(ui),
+                                    Err(m) => {
+                                        ui.colored_label(err, format!("✖ {m}"));
+                                    }
+                                }
                             }
                         });
                         if self.expanded == Some(i) {
@@ -235,7 +264,13 @@ impl PatchWindow {
                                 Status::New { text } => diff::diff("", text, 3),
                                 _ => Default::default(),
                             };
-                            crate::editor::diff_ui(ui, &d, egui::Id::new(("patch-diff", i)));
+                            crate::diffview::show(
+                                ui,
+                                &d,
+                                egui::Id::new(("patch-diff", i)),
+                                400.0,
+                                ["On the server now", "After the patch"],
+                            );
                         }
                     }
                 });
@@ -245,7 +280,7 @@ impl PatchWindow {
                 if !self.applied.is_empty() && self.applied.iter().any(|(_, r)| r.is_err()) {
                     ui.colored_label(
                         err,
-                        "Stopped at the first file that could not be saved; the files before it are changed (each has a backup and a journal entry).",
+                        "Stopped at the first file that could not be saved; the files before it are changed (each has a backup, and is in the change history).",
                     );
                 }
             }
@@ -256,6 +291,22 @@ impl PatchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_is_only_for_the_folder_it_was_made_in() {
+        let mut w = PatchWindow::default();
+        w.show("/srv/app", false);
+        w.checked = Some(Ok(Vec::new()));
+        w.open = false;
+        w.show("/srv/app", false);
+        assert!(w.checked.is_some());
+        for (dir, root) in [("/srv/other", false), ("/srv/other", true)] {
+            w.checked = Some(Ok(Vec::new()));
+            w.open = false;
+            w.show(dir, root);
+            assert!(w.checked.is_none(), "{dir} {root}");
+        }
+    }
 
     #[test]
     fn where_patch_paths_land() {

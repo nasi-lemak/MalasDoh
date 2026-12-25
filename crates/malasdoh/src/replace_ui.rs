@@ -2,6 +2,7 @@
 //! with what differs, the changes of a text file side by side, and a tick
 //! for each.
 
+use crate::dlg::FitScreen as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -62,7 +63,7 @@ impl Review {
         (keep, drop)
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, id: egui::Id) -> Option<ReviewAction> {
+    pub fn ui(&mut self, ctx: &egui::Context, who: &crate::identity::Who, id: egui::Id) -> Option<ReviewAction> {
         let mut action = None;
         let mut open = true;
         let same = self.replaced.iter().filter(|r| r.same == Some(true)).count();
@@ -75,9 +76,13 @@ impl Review {
             .default_width(760.0)
             .default_height(560.0)
             .collapsible(false)
+            .fit_to_screen(ctx)
             .show(ctx, |ui| {
+                who.line(ui);
+                let n = self.replaced.len();
+                let are = if n == 1 { "is" } else { "are" };
                 ui.label(
-                    RichText::new(format!("{} file(s) are already in {}", self.replaced.len(), self.place)).strong(),
+                    RichText::new(format!("{} {are} already in {}", crate::dlg::count(n, "file"), self.place)).strong(),
                 );
                 let mut parts = Vec::new();
                 if differ > 0 {
@@ -197,18 +202,12 @@ impl Review {
                             if diff.is_empty() {
                                 ui.label("The text is the same.");
                             } else {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "+{} -{} lines (- is in the current copy, + in the one replacing it)",
-                                        diff.added, diff.removed
-                                    ))
-                                    .weak(),
-                                );
-                                crate::editor::diff_ui_max(
+                                crate::diffview::show(
                                     ui,
                                     &diff,
                                     egui::Id::new(("replace-diff", self.id, i)),
                                     300.0,
+                                    ["There now", "Replacing it"],
                                 );
                             }
                         }
@@ -222,20 +221,21 @@ impl Review {
                         human_size(BACKUP_MAX)
                     ),
                     (Way::Up, false) => "The server's copies are not backed up (Settings > Transfers).".into(),
-                    (Way::Down, _) => "The copies on this computer are replaced.".into(),
+                    (Way::Down, _) => "The copies on this computer are replaced, without a backup.".into(),
                 };
                 ui.label(RichText::new(note).weak().small());
                 let n = self.tick.iter().zip(&self.replaced).filter(|(t, r)| **t && r.same != Some(true)).count();
                 ui.horizontal(|ui| {
                     let label = match (n, new_files) {
                         (0, 0) => "Copy nothing".to_string(),
-                        (0, m) => format!("Copy only the {m} new file(s)"),
-                        (n, 0) => format!("Replace {n} file(s)"),
+                        (0, m) => format!("Copy only the {m} new"),
+                        (n, 0) => format!("Replace {}", crate::dlg::count(n, "file")),
                         (n, m) => format!("Replace {n} and copy {m} new"),
                     };
-                    if ui.button(RichText::new(label).strong()).on_hover_text("Enter").clicked()
-                        || crate::dlg::window_enter(ui, false)
-                    {
+                    // Red where what is replaced is gone; Enter only where nothing is.
+                    let gone = n > 0 && !(self.job.way == Way::Up && self.backup);
+                    let b = if gone { crate::look::danger(ui, label) } else { crate::look::primary(ui, label) };
+                    if ui.add(b).clicked() || (n == 0 && crate::dlg::window_enter(ui, false)) {
                         action = Some(ReviewAction::Go);
                     }
                     if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::window_escape(ui) {

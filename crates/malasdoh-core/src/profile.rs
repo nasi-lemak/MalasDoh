@@ -74,6 +74,10 @@ pub struct Profile {
     pub name: String,
     /// Free-form folder, e.g. "Production / Web". Empty means ungrouped.
     pub group: String,
+    /// What the server is for ("Production"), shown wherever something is
+    /// about to happen on it. `None`: from the group's name; empty: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -93,6 +97,14 @@ pub struct Profile {
     /// Works with bash and zsh (a prompt hook is set up quietly), and with any
     /// shell that reports its folder itself (OSC 7).
     pub follow_terminal: bool,
+    /// Terminals run in tmux (or screen) on the server, so what runs in them
+    /// survives a dropped connection, and they come back on reconnecting.
+    /// Where the server has neither, terminals are ordinary ones.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lasting_terminals: bool,
+    /// Lasting terminals were offered after a drop (yes or no): not again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lasting_offered: bool,
     /// Let programs on the server use your local SSH agent (`ssh -A`), e.g.
     /// to `git pull` with your key. Only for servers you trust: while you are
     /// connected, their administrators can use your keys too.
@@ -141,6 +153,7 @@ impl Default for Profile {
             id: ProfileId::new(),
             name: String::new(),
             group: String::new(),
+            environment: None,
             host: String::new(),
             port: 22,
             user: String::new(),
@@ -151,6 +164,8 @@ impl Default for Profile {
             notes: String::new(),
             startup_command: String::new(),
             follow_terminal: false,
+            lasting_terminals: false,
+            lasting_offered: false,
             bookmarks: Vec::new(),
             forward_agent: false,
             sudo_uses_login_password: false,
@@ -165,6 +180,17 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// How it logs in, and with what, for showing: never a secret.
+    pub fn sign_in(&self) -> String {
+        match &self.auth {
+            AuthMethod::Auto => "SSH agent, then your key files, then a password".into(),
+            AuthMethod::Agent => "a key in the SSH agent".into(),
+            AuthMethod::Key { path } => format!("the key file {path}"),
+            AuthMethod::Stored { name, .. } => format!("the stored key {name}"),
+            AuthMethod::Password => "a password".into(),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() { self.name.trim().to_string() } else { self.destination() }
     }
@@ -226,12 +252,9 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
-    pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+    /// Connections that cannot be read are left out, and told in `problems`.
+    pub fn load(path: &Path, problems: &mut Vec<crate::store::Unreadable>) -> Self {
+        Self { profiles: crate::store::read_list(path, "profile", crate::store::Quote::Yes, problems) }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -350,14 +373,14 @@ mod tests {
         p.auth = AuthMethod::Key { path: "~/.ssh/id_ed25519".into() };
         store.upsert(p.clone()).unwrap();
         store.save(&path).unwrap();
-        let loaded = ProfileStore::load(&path).unwrap();
+        let loaded = ProfileStore::load(&path, &mut Vec::new());
         assert_eq!(loaded.profiles, vec![p]);
     }
 
     #[test]
     fn missing_file_is_empty_store() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(ProfileStore::load(&dir.path().join("nope.toml")).unwrap().profiles.is_empty());
+        assert!(ProfileStore::load(&dir.path().join("nope.toml"), &mut Vec::new()).profiles.is_empty());
     }
 
     #[test]

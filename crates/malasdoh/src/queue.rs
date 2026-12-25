@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use egui::RichText;
 
+use crate::dlg::count;
 use crate::listsel::KeyAction;
 use malasdoh_core::sftp::{Progress, human_size};
 use malasdoh_core::transfer::{Ended, Job, Way};
@@ -54,6 +55,11 @@ impl Transfer {
     /// Still has work to do (running, paused or waiting to reconnect).
     pub fn is_unfinished(&self) -> bool {
         !matches!(self.state, State::Finished | State::Cancelled)
+    }
+
+    /// Ended with something not copied.
+    fn has_failed(&self) -> bool {
+        self.state == State::Finished && (matches!(self.result, Some(Err(_))) || self.failures() > 0)
     }
 
     fn failures(&self) -> usize {
@@ -145,8 +151,10 @@ impl Queue {
 
     pub fn finish_external(&mut self, id: u64, result: Result<String, String>) {
         if let Some(t) = self.get_mut(id) {
-            t.state = if result.is_ok() { State::Finished } else { State::Cancelled };
-            t.result = Some(result);
+            // Failing is not being cancelled, and must not look like it.
+            let cancelled = result.is_err() && t.progress.cancel.load(Ordering::Relaxed);
+            t.state = if cancelled { State::Cancelled } else { State::Finished };
+            t.result = Some(if cancelled { Ok("Cancelled: not copied in full".into()) } else { result });
         }
     }
 
@@ -178,9 +186,9 @@ impl Queue {
         t.result = Some(match ended {
             Err(e) => Err(e),
             Ok(Ended::Cancelled) => Ok(format!(
-                "Cancelled after {} of {} file(s); the unfinished file was removed",
+                "Cancelled after {} of {}; the unfinished file was removed",
                 job.done(),
-                job.files.len()
+                count(job.files.len(), "file")
             )),
             Ok(_) => Ok(summary(&job)),
         });
@@ -216,9 +224,45 @@ impl Queue {
         }
     }
 
+    /// The connection goes to another server now: what was left to copy is
+    /// not for that one.
+    pub fn abandon(&mut self) {
+        for t in &mut self.items {
+            if matches!(t.state, State::Paused | State::Interrupted | State::Reviewing) {
+                t.state = State::Finished;
+                t.job = None;
+                t.result = Some(Err(
+                    "Not finished: the connection goes to another server now. Start it again if it is for that one."
+                        .into(),
+                ));
+            }
+        }
+    }
+
     /// Rows a reconnect should continue.
     pub fn interrupted(&self) -> Vec<u64> {
         self.items.iter().filter(|t| t.state == State::Interrupted).map(|t| t.id).collect()
+    }
+
+    /// "Transfers: 2 running, 1 failed".
+    fn title(&self) -> String {
+        let n = |f: &dyn Fn(&Transfer) -> bool| self.items.iter().filter(|t| f(t)).count();
+        let parts: Vec<String> = [
+            (n(&|t| t.is_active()), "running"),
+            (n(&|t| t.state == State::Reviewing), "waiting for your answer"),
+            (n(&|t| matches!(t.state, State::Paused | State::Interrupted)), "paused"),
+            (n(&|t| t.has_failed()), "failed"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        if parts.is_empty() { "Transfers".into() } else { format!("Transfers: {}", parts.join(", ")) }
+    }
+
+    /// How many ended with something not copied.
+    pub fn failed(&self) -> usize {
+        self.items.iter().filter(|t| t.has_failed()).count()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, session: crate::bridge::SessionId) -> Vec<Control> {
@@ -227,7 +271,7 @@ impl Queue {
             return out;
         }
         let running = self.items.iter().filter(|t| t.is_active()).count();
-        let title = if running > 0 { format!("Transfers ({running} running)") } else { "Transfers".to_string() };
+        let title = self.title();
         let order: Vec<u64> = self.items.iter().map(|t| t.id).collect();
         let items = &self.items;
         let (key, _) = self.sel.keys(ui.ctx(), &order, |id| {
@@ -293,12 +337,12 @@ fn summary(job: &Job) -> String {
         job.files.iter().filter(|f| f.status == malasdoh_core::transfer::Status::Done).map(|f| f.size).sum();
     let same = job.skipped.iter().filter(|s| s.ends_with(SAME)).count();
     if total == 0 && same > 0 && same == job.skipped.len() {
-        return format!("Nothing to copy: {same} file(s) already the same");
+        return format!("Nothing to copy: {} already the same", count(same, "file"));
     }
     let mut s = if done == total {
-        format!("{verb} {total} file(s), {}", human_size(bytes))
+        format!("{verb} {}, {}", count(total, "file"), human_size(bytes))
     } else {
-        format!("{verb} {done} of {total} file(s); {} failed", total - done)
+        format!("{verb} {done} of {}; {} failed", count(total, "file"), total - done)
     };
     let verified = job.verified();
     if verified > 0 && verified == done {
@@ -324,14 +368,14 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
     ui.horizontal(|ui| match t.state {
         State::Planning => {
             ui.spinner();
-            ui.add(egui::Label::new(format!("{} — listing files…", t.label)).truncate());
+            ui.add(egui::Label::new(format!("{}: listing files…", t.label)).truncate());
         }
         State::Reviewing => {
             ui.colored_label(warn, "waiting");
-            ui.add(egui::Label::new(format!("{} — choose what it replaces (Replace files?)", t.label)).truncate());
+            ui.add(egui::Label::new(format!("{}: choose what it replaces", t.label)).truncate());
         }
         State::Running | State::Stopping => {
-            let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+            let frac = p.fraction();
             ui.add(egui::ProgressBar::new(frac).desired_width(110.0).show_percentage());
             if !t.external {
                 if ui.small_button("⏸").on_hover_text("Pause (keeps what is copied so far)").clicked() {
@@ -346,7 +390,7 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
             ui.add(egui::Label::new(&t.label).truncate());
         }
         State::Paused | State::Interrupted => {
-            let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+            let frac = p.fraction();
             let word = if t.state == State::Paused { "paused" } else { "waiting" };
             ui.add(
                 egui::ProgressBar::new(frac).desired_width(110.0).text(format!("{word} · {}%", (frac * 100.0).round())),
@@ -417,8 +461,8 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
     if !incomplete.is_empty() && t.is_unfinished() {
         ui.label(
             RichText::new(format!(
-                "{} file(s) on the server are only partly overwritten until this finishes.",
-                incomplete.len()
+                "{} on the server only partly overwritten until this finishes.",
+                count(incomplete.len(), "file")
             ))
             .small()
             .color(warn),
@@ -448,4 +492,33 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
             ui.label(RichText::new(format!("left out: {s}")).small().weak());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transfer_is_not_continued_on_another_server() {
+        let mut q = Queue::default();
+        let (a, _) = q.add_external("Upload a".into());
+        q.get_mut(a).unwrap().state = State::Interrupted;
+        assert_eq!(q.interrupted(), [a]);
+        q.abandon();
+        assert!(q.interrupted().is_empty() && q.started(a).is_none());
+        assert_eq!(q.failed(), 1);
+    }
+
+    #[test]
+    fn a_failed_copy_is_not_called_cancelled() {
+        let mut q = Queue::default();
+        let (a, _) = q.add_external("Copy a".into());
+        let (b, stop) = q.add_external("Copy b".into());
+        q.finish_external(a, Err("disk full".into()));
+        stop.cancel.store(true, Ordering::Relaxed);
+        q.finish_external(b, Err("cancelled".into()));
+        assert_eq!(q.items[0].state, State::Finished);
+        assert_eq!(q.items[1].state, State::Cancelled);
+        assert_eq!((q.failed(), q.title()), (1, "Transfers: 1 failed".to_string()));
+    }
 }

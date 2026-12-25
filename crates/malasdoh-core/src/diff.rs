@@ -29,6 +29,9 @@ pub struct Diff {
     pub hunks: Vec<Hunk>,
     pub added: usize,
     pub removed: usize,
+    /// Changes with the texts compared, so what was worked out from a diff
+    /// can be kept until then.
+    pub stamp: u64,
 }
 
 impl Diff {
@@ -41,7 +44,13 @@ impl Diff {
 /// each change.
 pub fn diff(old: &str, new: &str, context: usize) -> Diff {
     let td = TextDiff::from_lines(old, new);
-    let mut out = Diff::default();
+    let stamp = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (old, new, context).hash(&mut h);
+        h.finish()
+    };
+    let mut out = Diff { stamp, ..Default::default() };
     for group in td.grouped_ops(context) {
         let mut hunk = Hunk { old_start: 0, new_start: 0, lines: Vec::new() };
         for op in &group {

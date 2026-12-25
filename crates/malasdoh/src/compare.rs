@@ -1,10 +1,11 @@
 //! Compare two files: the same config on two servers, a server file and one
 //! on this computer, or a server file and one of its backups.
 
+use crate::dlg::FitScreen as _;
 use std::path::PathBuf;
 
-use egui::{Color32, RichText};
-use malasdoh_core::diff::{self, Diff, DiffLine, LineKind};
+use egui::RichText;
+use malasdoh_core::diff::{self, Diff};
 use malasdoh_core::edit::{self, MAX_EDIT_SIZE, RemoteIo};
 use malasdoh_core::{sftp, text};
 
@@ -131,15 +132,10 @@ impl Context {
     }
 }
 
-enum Row {
-    Gap,
-    Line(DiffLine),
-}
-
 enum State {
     Loading,
     Failed(String),
-    Ready { left: Loaded, right: Loaded, diff: Diff, rows: Vec<Row> },
+    Ready { left: Loaded, right: Loaded, diff: Diff },
 }
 
 struct Window {
@@ -154,15 +150,8 @@ struct Window {
 impl Window {
     fn rebuild(&mut self) {
         let context = self.context;
-        if let State::Ready { left, right, diff, rows } = &mut self.state {
+        if let State::Ready { left, right, diff } = &mut self.state {
             *diff = diff::diff(&left.text, &right.text, context.lines(&left.text, &right.text));
-            *rows = Vec::new();
-            for (i, h) in diff.hunks.iter().enumerate() {
-                if i > 0 {
-                    rows.push(Row::Gap);
-                }
-                rows.extend(h.lines.iter().cloned().map(Row::Line));
-            }
         }
     }
 }
@@ -271,7 +260,7 @@ impl Compares {
                 let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else { return };
                 match result {
                     Ok((left, right)) => {
-                        w.state = State::Ready { left, right, diff: Diff::default(), rows: Vec::new() };
+                        w.state = State::Ready { left, right, diff: Diff::default() };
                         w.rebuild();
                     }
                     Err(e) => w.state = State::Failed(e),
@@ -296,6 +285,9 @@ impl Compares {
                 .open(&mut open)
                 .default_size([900.0, 560.0])
                 .resizable(true)
+                .fit_to_screen(ctx)
+                // One opened after another does not hide it.
+                .default_pos(crate::dlg::window_place(ctx) + egui::Vec2::splat(24.0) * ((w.id - 1) % 5) as f32)
                 .show(ctx, |ui| {
                     if window_ui(ui, w) {
                         reload = Some(w.id);
@@ -323,9 +315,18 @@ impl Compares {
             .collect();
         let mut result = None;
         egui::Modal::new("compare-pick".into()).show(ctx, |ui| {
-            ui.set_min_width(520.0);
+            crate::dlg::fit_modal(ui);
+            ui.set_min_width(crate::dlg::at_most(ui, 520.0));
             ui.heading("Compare with…");
-            ui.monospace(p.left.label());
+            match sessions.iter().find(|s| s.id == p.session) {
+                Some(s) => {
+                    crate::identity::Who::of(&s.profile).line(ui);
+                    ui.monospace(&p.path);
+                }
+                None => {
+                    ui.monospace(p.left.label());
+                }
+            }
             ui.add_space(6.0);
 
             ui.radio_value(&mut p.mode, Mode::Server, "A file on a server");
@@ -357,9 +358,14 @@ impl Compares {
             ui.add_enabled_ui(p.mode == Mode::Local, |ui| {
                 ui.indent("local", |ui| {
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut p.local).desired_width(400.0));
-                        if ui.button("Browse…").clicked()
-                            && let Some(f) = rfd::FileDialog::new().set_title("Compare with").pick_file()
+                        ui.add(
+                            egui::TextEdit::singleline(&mut p.local).desired_width(crate::dlg::field_width(ui, 400.0)),
+                        );
+                        if (ui.button("Browse…").clicked() || crate::dialogs::ready("compare-with"))
+                            && let Some(f) = crate::dialogs::FileDialog::new()
+                                .id("compare-with")
+                                .set_title("Compare with")
+                                .pick_file()
                         {
                             p.local = f.display().to_string();
                         }
@@ -367,7 +373,7 @@ impl Compares {
                 });
             });
 
-            ui.radio_value(&mut p.mode, Mode::Backup, "A local backup of it");
+            ui.radio_value(&mut p.mode, Mode::Backup, "An earlier version (a backup on this computer)");
             ui.add_enabled_ui(p.mode == Mode::Backup, |ui| {
                 ui.indent("backup", |ui| {
                     if p.backups.is_empty() {
@@ -375,8 +381,13 @@ impl Compares {
                     }
                     egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
                         for (i, b) in p.backups.iter().enumerate() {
-                            let name = b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            ui.radio_value(&mut p.backup, i, RichText::new(name).monospace());
+                            let name = match edit::backup_time(b) {
+                                Some(t) => {
+                                    format!("{} ({})", malasdoh_core::journal::format_time(t), crate::dlg::ago(t))
+                                }
+                                None => b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                            };
+                            ui.radio_value(&mut p.backup, i, name).on_hover_text(b.display().to_string());
                         }
                     });
                 });
@@ -400,7 +411,7 @@ impl Compares {
                 Mode::Backup => p.backups.get(p.backup).cloned().map(Side::Local),
             };
             ui.horizontal(|ui| {
-                if ui.add_enabled(right.is_some(), egui::Button::new("Compare")).clicked()
+                if ui.add_enabled(right.is_some(), crate::look::primary(ui, "Compare")).clicked()
                     || (right.is_some() && crate::dlg::enter(ui, false))
                 {
                     result = Some(right.clone());
@@ -435,14 +446,18 @@ fn window_ui(ui: &mut egui::Ui, w: &mut Window) -> bool {
     let mut reload = false;
     let sem = crate::look::sem(ui.ctx());
     let (remove, add) = (sem.bad, sem.good);
-    egui::Grid::new(("compare-sides", w.id)).num_columns(2).show(ui, |ui| {
-        for (sign, color, side) in [("-", remove, &w.left), ("+", add, &w.right)] {
-            ui.label(RichText::new(sign).color(color).strong());
-            ui.add(egui::Label::new(RichText::new(side.short_label()).monospace()).truncate())
-                .on_hover_text(side.label());
-            ui.end_row();
-        }
-    });
+    // The differences name both sides themselves.
+    let named = matches!(&w.state, State::Ready { diff, .. } if !diff.is_empty());
+    if !named {
+        egui::Grid::new(("compare-sides", w.id)).num_columns(2).show(ui, |ui| {
+            for (sign, color, side) in [("-", remove, &w.left), ("+", add, &w.right)] {
+                ui.label(RichText::new(sign).monospace().color(color).strong());
+                ui.add(egui::Label::new(RichText::new(side.short_label()).monospace()).truncate())
+                    .on_hover_text(side.label());
+                ui.end_row();
+            }
+        });
+    }
     let mut swap = false;
     let mut rebuild = false;
     ui.horizontal(|ui| {
@@ -461,12 +476,9 @@ fn window_ui(ui: &mut egui::Ui, w: &mut Window) -> bool {
         }
         if let State::Ready { left, right, diff, .. } = &w.state
             && !diff.is_empty()
+            && ui.button("Copy as patch").clicked()
         {
-            ui.label(RichText::new(format!("+{}", diff.added)).color(add));
-            ui.label(RichText::new(format!("-{}", diff.removed)).color(remove));
-            if ui.button("Copy as patch").clicked() {
-                ui.ctx().copy_text(diff::unified_labeled(&left.text, &right.text, &w.left.label(), &w.right.label()));
-            }
+            ui.ctx().copy_text(diff::unified_labeled(&left.text, &right.text, &w.left.label(), &w.right.label()));
         }
     });
     if swap {
@@ -490,7 +502,7 @@ fn window_ui(ui: &mut egui::Ui, w: &mut Window) -> bool {
         State::Failed(e) => {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
-        State::Ready { left, right, diff, rows } => {
+        State::Ready { left, right, diff } => {
             if diff.is_empty() {
                 if left.bytes == right.bytes {
                     ui.label("The files are identical.");
@@ -498,46 +510,12 @@ fn window_ui(ui: &mut egui::Ui, w: &mut Window) -> bool {
                     ui.label("The text is the same; the files differ only in line endings, a byte-order mark or the final newline.");
                 }
             } else {
-                rows_ui(ui, rows, w.id);
+                let h = ui.available_height() - 60.0;
+                let names = [w.left.short_label(), w.right.short_label()];
+                let id = egui::Id::new(("compare-diff", w.id));
+                crate::diffview::show(ui, diff, id, h.max(120.0), [&names[0], &names[1]]);
             }
         }
     }
     reload
-}
-
-fn rows_ui(ui: &mut egui::Ui, rows: &[Row], id: u64) {
-    let sem = crate::look::sem(ui.ctx());
-    let (add_bg, del_bg) = (sem.add_bg, sem.del_bg);
-    let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-    let weak = ui.visuals().weak_text_color();
-    egui::ScrollArea::both().id_salt(("compare-rows", id)).auto_shrink([false, false]).show_rows(
-        ui,
-        row_h,
-        rows.len(),
-        |ui, range| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for row in &rows[range] {
-                match row {
-                    Row::Gap => {
-                        ui.label(RichText::new("    ···").monospace().color(weak));
-                    }
-                    Row::Line(l) => {
-                        let (sign, bg) = match l.kind {
-                            LineKind::Context => (' ', Color32::TRANSPARENT),
-                            LineKind::Added => ('+', add_bg),
-                            LineKind::Removed => ('-', del_bg),
-                        };
-                        let num = |n: Option<usize>| n.map(|n| format!("{n:>5}")).unwrap_or_else(|| "     ".into());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{} {}", num(l.old_no), num(l.new_no))).monospace().color(weak),
-                            );
-                            ui.label(RichText::new(format!("{sign} {}", l.text)).monospace().background_color(bg));
-                        });
-                    }
-                }
-            }
-        },
-    );
 }

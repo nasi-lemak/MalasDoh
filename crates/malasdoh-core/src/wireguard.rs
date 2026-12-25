@@ -360,12 +360,8 @@ pub struct WgStore {
 }
 
 impl WgStore {
-    pub fn load(path: std::path::PathBuf) -> Self {
-        let tunnels = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| toml::from_str::<StoreFile>(&t).ok())
-            .map(|f| f.tunnels)
-            .unwrap_or_default();
+    pub fn load(path: std::path::PathBuf, problems: &mut Vec<crate::store::Unreadable>) -> Self {
+        let tunnels = crate::store::read_list(&path, "tunnel", crate::store::Quote::No, problems);
         Self { path, tunnels }
     }
 

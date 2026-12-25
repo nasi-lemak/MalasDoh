@@ -800,12 +800,8 @@ struct File {
 }
 
 impl TeleportStore {
-    pub fn load(path: PathBuf) -> Self {
-        let clusters = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| toml::from_str::<File>(&t).ok())
-            .map(|f| f.clusters)
-            .unwrap_or_default();
+    pub fn load(path: PathBuf, problems: &mut Vec<crate::store::Unreadable>) -> Self {
+        let clusters = crate::store::read_list(&path, "cluster", crate::store::Quote::Yes, problems);
         Self { path, clusters }
     }
 

@@ -65,6 +65,15 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// How much is done (0..=1): by bytes, or by files when they are all empty.
+    pub fn fraction(&self) -> f32 {
+        let part = |done: &AtomicU64, total: &AtomicU64| match total.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some((done.load(Ordering::Relaxed) as f64 / n as f64).min(1.0) as f32),
+        };
+        part(&self.done_bytes, &self.total_bytes).or_else(|| part(&self.done_files, &self.total_files)).unwrap_or(0.0)
+    }
+
     pub(crate) fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             bail!(crate::ssh::Cancelled);
@@ -661,6 +670,18 @@ pub fn human_size(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_counts_files_when_they_are_empty() {
+        let p = Progress::default();
+        assert_eq!(p.fraction(), 0.0);
+        p.total_files.store(4, Ordering::Relaxed);
+        p.done_files.store(1, Ordering::Relaxed);
+        assert_eq!(p.fraction(), 0.25);
+        p.total_bytes.store(10, Ordering::Relaxed);
+        p.done_bytes.store(5, Ordering::Relaxed);
+        assert_eq!(p.fraction(), 0.5);
+    }
 
     #[test]
     fn path_helpers() {

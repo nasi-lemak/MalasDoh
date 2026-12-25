@@ -48,6 +48,21 @@ enum Dialog {
     },
 }
 
+/// Move `paths` to the bin; what went wrong, if anything.
+#[cfg(feature = "desktop")]
+fn to_bin(paths: &[PathBuf]) -> Vec<String> {
+    match trash::delete_all(paths) {
+        Ok(()) => Vec::new(),
+        Err(e) => vec![format!("Cannot move to the {BIN}: {e}")],
+    }
+}
+
+/// No bin here: the dialog then offers to delete for good.
+#[cfg(not(feature = "desktop"))]
+fn to_bin(_paths: &[PathBuf]) -> Vec<String> {
+    vec![format!("There is no {BIN} on this system")]
+}
+
 /// Where deleted files go, in this system's words.
 #[cfg(windows)]
 const BIN: &str = "Recycle Bin";
@@ -94,11 +109,26 @@ fn without_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
+/// Where browsing starts: the home folder, or on a phone the app's own
+/// documents folder (all it may see).
 fn home() -> PathBuf {
-    malasdoh_core::paths::expand_tilde("~")
+    crate::dialogs::documents().unwrap_or_else(|| malasdoh_core::paths::expand_tilde("~"))
 }
 
 impl LocalBrowser {
+    /// The list has the keyboard.
+    pub fn has_keyboard(&self) -> bool {
+        self.sel.focused
+    }
+
+    pub fn take_keyboard(&mut self) {
+        self.sel.focused = true;
+    }
+
+    pub fn drop_keyboard(&mut self) {
+        self.sel.focused = false;
+    }
+
     pub fn new(start: Option<PathBuf>) -> Self {
         let path = start.filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut b = Self {
@@ -248,10 +278,7 @@ impl LocalBrowser {
                     })
                     .collect()
             } else {
-                match trash::delete_all(&paths) {
-                    Ok(()) => Vec::new(),
-                    Err(e) => vec![format!("Cannot move to the {BIN}: {e}")],
-                }
+                to_bin(&paths)
             };
             *slot.lock().unwrap() = Some(errors);
         });
@@ -284,7 +311,10 @@ impl LocalBrowser {
         match &mut self.dialog {
             Dialog::None => {}
             Dialog::Rename { from, name } => {
-                if let Some(ok) = crate::browser::name_dialog(ctx, "Rename", name) {
+                if let Some(ok) = crate::browser::name_dialog(ctx, None, "Rename", "Rename", name, |n| {
+                    let same = from.file_name().is_some_and(|f| f.to_string_lossy() == n.trim());
+                    if n.trim().is_empty() || same { Err(String::new()) } else { check_name(n.trim()) }
+                }) {
                     if ok {
                         rename = Some((from.clone(), name.clone()));
                     }
@@ -292,7 +322,11 @@ impl LocalBrowser {
                 }
             }
             Dialog::NewFolder(name) => {
-                if let Some(ok) = crate::browser::name_dialog(ctx, "New folder", name) {
+                if let Some(ok) =
+                    crate::browser::name_dialog(ctx, None, "New folder on this computer", "Create", name, |n| {
+                        if n.trim().is_empty() { Err(String::new()) } else { check_name(n.trim()) }
+                    })
+                {
                     if ok {
                         new_folder = Some(name.clone());
                     }
@@ -301,7 +335,8 @@ impl LocalBrowser {
             }
             Dialog::Delete { paths, error } => {
                 egui::Modal::new("local-delete".into()).show(ctx, |ui| {
-                    ui.set_max_width(520.0);
+                    crate::dlg::fit_modal(ui);
+                    ui.set_max_width(crate::dlg::at_most(ui, 520.0));
                     ui.heading(if error.is_some() {
                         "Delete for good?".to_string()
                     } else {
@@ -389,8 +424,18 @@ impl LocalBrowser {
     pub fn ui(&mut self, ui: &mut egui::Ui, session: crate::bridge::SessionId) -> Vec<LocalAction> {
         let mut actions = Vec::new();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("This computer").strong());
+            let here = if crate::share::available() { "This device" } else { "This computer" };
+            ui.label(RichText::new(here).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Phones: one file selected can go to another app.
+                if crate::share::available()
+                    && let [one] = self.sel.selected.as_slice()
+                    && one.is_file()
+                    && ui.button("Share…").on_hover_text("Send it to another app").clicked()
+                    && let Err(e) = crate::share::share(one)
+                {
+                    self.error = Some(format!("Could not share {}: {e}", one.display()));
+                }
                 if !self.sel.selected.is_empty()
                     && ui.button("Upload ⏵").on_hover_text("Upload the selected items to the server folder").clicked()
                 {
@@ -427,14 +472,16 @@ impl LocalBrowser {
                     }
                 }
             });
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .id(egui::Id::new(("local-path", session)))
-                    .desired_width(f32::INFINITY),
-            );
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let to = malasdoh_core::paths::expand_tilde(self.input.trim());
-                self.navigate(to);
+            let id = egui::Id::new(("local-path", session));
+            let r = crate::browser::path_field(ui, id, &mut self.input, "");
+            if r.lost_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let to = malasdoh_core::paths::expand_tilde(self.input.trim());
+                    self.navigate(to);
+                } else {
+                    // Left without Enter: the box says where the list is.
+                    self.input = self.path.display().to_string();
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -464,7 +511,16 @@ impl LocalBrowser {
                     && (filter.is_empty() || e.name.to_lowercase().contains(&filter))
             })
             .collect();
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        // As in the server's list: only what is in view stays selected, so
+        // Upload and Delete never reach files the filter hides.
+        if !self.sel.selected.is_empty() {
+            let shown: std::collections::HashSet<&Path> =
+                visible.iter().map(|&i| self.entries[i].path.as_path()).collect();
+            self.sel.retain(|p| shown.contains(p.as_path()));
+        }
+        // Rows a finger can hit on a touch screen.
+        let pad = if crate::look::is_touch(ui.ctx()) { 18.0 } else { 4.0 };
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + pad;
         let mut open_dir = None;
         // The list's keys (once it was clicked): Ctrl+A, arrows, Enter on a folder, Backspace.
         let order: Vec<PathBuf> = visible.iter().map(|&i| self.entries[i].path.clone()).collect();
@@ -506,13 +562,9 @@ impl LocalBrowser {
             }
             _ => {}
         }
-        let mut area = egui::ScrollArea::vertical().id_salt(("local", session)).auto_shrink([false, false]);
-        if let Some(i) = scroll_to
-            && let Some(y) = crate::listsel::scroll_for(i, row_h, self.list_view.0, self.list_view.1)
-        {
-            area = area.vertical_scroll_offset(y);
-        }
-        let pane = area.show_rows(ui, row_h, visible.len(), |ui, range| {
+        let area = egui::ScrollArea::vertical().id_salt(("local", session)).auto_shrink([false, false]);
+        let mut view = self.list_view;
+        let pane = crate::listsel::rows(ui, area, (row_h, visible.len()), scroll_to, &mut view, |ui, range| {
             for &i in &visible[range] {
                 let e = &self.entries[i];
                 let selected = self.sel.contains(&e.path);
@@ -525,7 +577,7 @@ impl LocalBrowser {
                 }
                 let inner = rect.shrink2(egui::vec2(6.0, 0.0));
                 let body = egui::TextStyle::Body.resolve(ui.style());
-                let weak = ui.visuals().weak_text_color();
+                let weak = crate::look::row_weak(ui.visuals(), selected);
                 let mut right = inner.right();
                 if !e.is_dir {
                     let r = ui.painter().text(
@@ -551,7 +603,8 @@ impl LocalBrowser {
                     let (ctrl, shift) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
                     self.sel.click(&order, &e.path, ctrl, shift);
                 }
-                if resp.double_clicked() && e.is_dir {
+                // A touch screen has no double click: a tap opens.
+                if (resp.double_clicked() || (resp.clicked() && crate::look::is_touch(ui.ctx()))) && e.is_dir {
                     open_dir = Some(e.path.clone());
                 }
                 if resp.drag_started() && !selected {
@@ -578,6 +631,13 @@ impl LocalBrowser {
                         actions.push(LocalAction::Upload(self.sel.selected.clone()));
                         ui.close();
                     }
+                    // Phones: hand the file to another app (mail, a viewer…).
+                    if !is_dir && n == 1 && crate::share::available() && ui.button("Share…").clicked() {
+                        if let Err(e) = crate::share::share(&path) {
+                            self.error = Some(format!("Could not share {}: {e}", path.display()));
+                        }
+                        ui.close();
+                    }
                     if ui.add(egui::Button::new("Copy path").shortcut_text("Ctrl+C")).clicked() {
                         let paths: Vec<String> = self.sel.selected.iter().map(|p| p.display().to_string()).collect();
                         ui.ctx().copy_text(paths.join("\n"));
@@ -596,17 +656,23 @@ impl LocalBrowser {
                 });
             }
         });
-        self.list_view = (pane.state.offset.y, pane.inner_rect.height());
-        self.sel.track_focus(ui, pane.inner_rect);
+        self.list_view = view;
+        if visible.is_empty() && self.error.is_none() {
+            let hidden = self.entries.iter().filter(|e| Self::hidden(&e.name, &e.path)).count();
+            let of = (self.entries.len(), hidden);
+            crate::browser::empty_list(ui, pane, of, false, &mut self.filter, &mut self.show_hidden);
+        }
+        self.sel.track_focus(ui, pane);
+        self.sel.mark_focus(ui, pane);
         if let Some(d) = open_dir {
             self.navigate(d);
         }
         self.dialog_ui(ui.ctx());
         self.poll_delete(ui.ctx());
         // Remote items dropped onto this pane download here.
-        let drop = ui.interact(pane.inner_rect, egui::Id::new(("local-drop", session)), Sense::hover());
+        let drop = ui.interact(pane, egui::Id::new(("local-drop", session)), Sense::hover());
         if drop.dnd_hover_payload::<RemoteDrag>().is_some() {
-            ui.painter().rect_stroke(pane.inner_rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(pane, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
         }
         if let Some(p) = drop.dnd_release_payload::<RemoteDrag>()
             && p.session == session

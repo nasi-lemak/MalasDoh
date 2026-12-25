@@ -67,6 +67,43 @@ pub enum SaveError {
     RollbackFailed { rule: String, error: String, backup: Option<PathBuf> },
     #[error("the file on the server does not match what was written (a local backup was kept at {})", .backup.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "—".into()))]
     VerifyFailed { backup: Option<PathBuf> },
+    /// The save was cut short after writing began (the connection dropped, the
+    /// disk filled up): the server has the new version, part of it, or the
+    /// original, and only looking again ([`RemoteIo::settle`]) can tell.
+    #[error("{stage}: {error}")]
+    Unconfirmed { stage: Stage, error: String, backup: Option<PathBuf> },
+}
+
+/// How far an unconfirmed save got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Writing,
+    /// Written; not read back.
+    ReadingBack,
+    /// Written, and read back as sent; its config check did not finish.
+    Checking,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Stage::Writing => "interrupted while the file was being written",
+            Stage::ReadingBack => "the file was written, but could not be read back to verify it",
+            Stage::Checking => "the file was written and verified, but its check did not finish",
+        })
+    }
+}
+
+/// What an unconfirmed save turned out to have left on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled {
+    /// The new version, whole.
+    Written,
+    /// The version from before the save.
+    Original,
+    /// Something else: part of the new version, or someone else's edit.
+    Other(Vec<u8>),
+    Missing,
 }
 
 #[derive(Debug, Error)]
@@ -89,6 +126,12 @@ pub struct EditSession {
 }
 
 impl EditSession {
+    /// `path` with the contents it was opened with.
+    pub fn new(path: &str, bytes: &[u8]) -> Result<Self> {
+        let (text, format) = text::decode(bytes).with_context(|| format!("cannot edit {path}"))?;
+        Ok(Self { path: path.to_string(), format, base_text: text, base_hash: sha256(bytes), size: bytes.len() as u64 })
+    }
+
     /// Treat `current` (the server's bytes now) as what was opened, e.g. after
     /// merging the user's edits onto someone else's newer version. Fails if it
     /// is not editable text.
@@ -269,14 +312,7 @@ impl RemoteIo {
     /// Open a file for editing.
     pub async fn open(&self, path: &str) -> Result<EditSession> {
         let bytes = self.read_bytes(path).await?.with_context(|| format!("{path} does not exist"))?;
-        let (text, format) = text::decode(&bytes).with_context(|| format!("cannot edit {path}"))?;
-        Ok(EditSession {
-            path: path.to_string(),
-            format,
-            base_text: text,
-            base_hash: sha256(&bytes),
-            size: bytes.len() as u64,
-        })
+        EditSession::new(path, &bytes)
     }
 
     /// What is on the server now, compared with what was opened.
@@ -295,6 +331,7 @@ impl RemoteIo {
             RemoteState::Unchanged => text::encode(&s.base_text, &s.format),
             RemoteState::Changed(current) if opts.force => current,
             RemoteState::Changed(current) => return Err(SaveError::Conflict { current }.into()),
+            RemoteState::Deleted if opts.force => return self.save_again(s, new_text, new_bytes, opts).await,
             RemoteState::Deleted => return Err(SaveError::Deleted.into()),
         };
 
@@ -310,15 +347,45 @@ impl RemoteIo {
             outcome = Some(self.check_before(r, &s.path, &new_bytes).await?);
         }
 
-        self.write_bytes(&s.path, &new_bytes).await?;
+        let unconfirmed = |stage, e: anyhow::Error| SaveError::Unconfirmed {
+            stage,
+            error: format!("{e:#}"),
+            backup: local_backup.clone(),
+        };
+        if let Err(e) = self.write_bytes(&s.path, &new_bytes).await {
+            // The file is overwritten in place, so what is there now decides
+            // whether anything happened.
+            match self.read_bytes(&s.path).await {
+                // Refused before anything was written.
+                Ok(Some(now)) if now == original => return Err(e),
+                Ok(Some(now)) if now == new_bytes => {}
+                Ok(_) => {
+                    let back = async {
+                        self.write_bytes(&s.path, &original).await?;
+                        anyhow::Ok(self.read_bytes(&s.path).await? == Some(original.clone()))
+                    };
+                    return Err(match back.await {
+                        Ok(true) => e.context("writing failed part way, and the original was put back"),
+                        _ => unconfirmed(Stage::Writing, e).into(),
+                    });
+                }
+                Err(_) => return Err(unconfirmed(Stage::Writing, e).into()),
+            }
+        }
 
-        let written = self.read_bytes(&s.path).await?.unwrap_or_default();
+        let written = match self.read_bytes(&s.path).await {
+            Ok(b) => b.unwrap_or_default(),
+            Err(e) => return Err(unconfirmed(Stage::ReadingBack, e).into()),
+        };
         if sha256(&written) != sha256(&new_bytes) {
             return Err(SaveError::VerifyFailed { backup: local_backup }.into());
         }
 
         if let Some(r) = rule.filter(|r| r.when == CheckWhen::AfterWrite) {
-            let out = self.run(&command_for(&r.check, &s.path)).await?;
+            let out = match self.check_after(r, &s.path).await {
+                Ok(out) => out,
+                Err(e) => return Err(unconfirmed(Stage::Checking, e).into()),
+            };
             match classify(&out) {
                 Ok(o) => outcome = Some(o),
                 Err(output) => {
@@ -353,8 +420,11 @@ impl RemoteIo {
                 let reload = if r.reload.trim().is_empty() || matches!(outcome, CheckOutcome::Unavailable { .. }) {
                     None
                 } else {
-                    let out = self.run(&command_for(&r.reload, &s.path)).await?;
-                    Some((out.success(), combined(&out)))
+                    // The file is saved and checked by now, whatever this says.
+                    Some(match self.run(&command_for(&r.reload, &s.path)).await {
+                        Ok(out) => (out.success(), combined(&out)),
+                        Err(e) => (false, format!("{e:#}")),
+                    })
                 };
                 let note = match &outcome {
                     CheckOutcome::Passed { output } | CheckOutcome::Unavailable { output }
@@ -375,6 +445,114 @@ impl RemoteIo {
         let previous =
             text::decode(&original).map(|(t, _)| t).unwrap_or_else(|_| String::from_utf8_lossy(&original).into());
         Ok(SaveReport { bytes: new_bytes.len(), local_backup, remote_backup, check, previous })
+    }
+
+    /// Run the check on the file just written. A connection lost meanwhile
+    /// is an error, not a failed check.
+    async fn check_after(&self, r: &ValidationRule, path: &str) -> Result<crate::ssh::ExecOutput> {
+        let out = self.run(&command_for(&r.check, path)).await?;
+        if out.status.is_none() && self.conn.is_closed() {
+            bail!("the connection was lost");
+        }
+        Ok(out)
+    }
+
+    /// Write a file that was deleted since it was opened, as a new one (its
+    /// owner and permissions went with it).
+    async fn save_again(
+        &self,
+        s: &mut EditSession,
+        new_text: &str,
+        new_bytes: Vec<u8>,
+        opts: &SaveOptions,
+    ) -> Result<SaveReport> {
+        let rule = opts.validation.as_ref();
+        let before = rule.filter(|r| r.when == CheckWhen::BeforeWrite);
+        let outcome = match before {
+            Some(r) => Some(self.check_before(r, &s.path, &new_bytes).await?),
+            None => None,
+        };
+        self.create_new(&s.path, &new_bytes, 0o644).await?;
+        let unconfirmed =
+            |stage, e: anyhow::Error| SaveError::Unconfirmed { stage, error: format!("{e:#}"), backup: None };
+        match self.read_bytes(&s.path).await {
+            Ok(Some(b)) if b == new_bytes => {}
+            Ok(_) => return Err(SaveError::VerifyFailed { backup: None }.into()),
+            Err(e) => return Err(unconfirmed(Stage::ReadingBack, e).into()),
+        }
+        let after = rule.filter(|r| r.when == CheckWhen::AfterWrite);
+        let outcome = match after {
+            None => outcome,
+            Some(r) => match self.check_after(r, &s.path).await {
+                Err(e) => return Err(unconfirmed(Stage::Checking, e).into()),
+                Ok(out) => match classify(&out) {
+                    Ok(o) => Some(o),
+                    // As it was before: no file.
+                    Err(output) => {
+                        let gone = self.run(&format!("rm -f -- {}", shell_quote(&s.path))).await;
+                        if !gone.as_ref().is_ok_and(|o| o.success()) {
+                            let error = gone.map(|o| o.stderr_text()).unwrap_or_else(|e| format!("{e:#}"));
+                            return Err(SaveError::RollbackFailed { rule: r.name.clone(), error, backup: None }.into());
+                        }
+                        return Err(
+                            SaveError::ValidationFailed { rule: r.name.clone(), output, rolled_back: true }.into()
+                        );
+                    }
+                },
+            },
+        };
+        let check = rule.zip(outcome).map(|(r, outcome)| CheckReport {
+            rule: r.name.clone(),
+            outcome,
+            reload: None,
+            note: (!r.reload.trim().is_empty()).then(|| "The file is new, so nothing was reloaded.".into()),
+        });
+        let _ = s.rebase(&new_bytes);
+        s.base_text = new_text.to_string();
+        Ok(SaveReport {
+            bytes: new_bytes.len(),
+            local_backup: None,
+            remote_backup: None,
+            check,
+            previous: String::new(),
+        })
+    }
+
+    /// Write `original` (a backup's bytes) back over whatever the file holds
+    /// now, after a save that went wrong, and check it is there. What it
+    /// replaces is kept in `backups` first. The session is then based on it.
+    pub async fn put_back(&self, s: &mut EditSession, original: &[u8], backups: &Path) -> Result<Option<PathBuf>> {
+        let now = self.read_bytes(&s.path).await?;
+        let kept = match &now {
+            Some(b) if b != original => Some(write_local_backup(backups, &s.path, b)?),
+            _ => None,
+        };
+        match &now {
+            None => self.create_new(&s.path, original, 0o644).await?,
+            Some(b) if b == original => {}
+            Some(_) => self.write_bytes(&s.path, original).await?,
+        }
+        if self.read_bytes(&s.path).await?.as_deref() != Some(original) {
+            bail!("{} was written, but reading it back did not match", s.path);
+        }
+        s.rebase(original)?;
+        Ok(kept)
+    }
+
+    /// After [`SaveError::Unconfirmed`]: what is on the server now? `text` is
+    /// what was being saved. When it is there whole, the session's base
+    /// becomes it, as after a save.
+    pub async fn settle(&self, s: &mut EditSession, text: &str) -> Result<Settled> {
+        let new_bytes = text::encode(text, &s.format);
+        Ok(match self.read_bytes(&s.path).await? {
+            None => Settled::Missing,
+            Some(b) if b == new_bytes => {
+                s.rebase(&b)?;
+                Settled::Written
+            }
+            Some(b) if sha256(&b) == s.base_hash => Settled::Original,
+            Some(b) => Settled::Other(b),
+        })
     }
 
     /// Run a shell command on the server, through sudo when editing as root.
@@ -492,6 +670,14 @@ pub fn write_local_backup(host_dir: &Path, remote_path: &str, original: &[u8]) -
     Ok(path)
 }
 
+/// When a backup was made (seconds since the epoch), from its name.
+pub fn backup_time(backup: &Path) -> Option<i64> {
+    let name = backup.file_name()?.to_str()?;
+    let stamp = name.rsplit('.').next()?.split('-').take(2).collect::<Vec<_>>().join("-");
+    let fmt = time::macros::format_description!("[year][month][day]-[hour][minute][second]Z");
+    Some(time::PrimitiveDateTime::parse(&stamp, &fmt).ok()?.assume_utc().unix_timestamp())
+}
+
 /// Local backups of a file, newest first.
 pub fn list_local_backups(host_dir: &Path, remote_path: &str) -> Vec<PathBuf> {
     let dir = backup_dir_for(host_dir, remote_path);
@@ -530,6 +716,10 @@ mod tests {
         let b = write_local_backup(dir.path(), "/etc/hosts", b"two").unwrap();
         write_local_backup(dir.path(), "/etc/hostname", b"other").unwrap();
         assert_eq!(list_local_backups(dir.path(), "/etc/hosts"), vec![b.clone(), a]);
+        let age = time::OffsetDateTime::now_utc().unix_timestamp() - backup_time(&b).unwrap();
+        assert!((0..60).contains(&age), "{age}");
+        assert_eq!(backup_time(Path::new("/b/x.conf.20261225-053650Z-1")), Some(1_798_177_010));
+        assert_eq!(backup_time(Path::new("/b/x.conf")), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

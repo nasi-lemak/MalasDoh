@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use malasdoh_core::edit::{Access, RemoteIo, RemoteState, SaveError, SaveOptions};
+use malasdoh_core::edit::{Access, RemoteIo, RemoteState, SaveError, SaveOptions, Settled, Stage};
 use malasdoh_core::known_hosts::KnownHosts;
 use malasdoh_core::profile::{AuthMethod, Profile};
 use malasdoh_core::secrets::{MemoryStore, SecretKey, SecretStore};
@@ -367,6 +367,54 @@ async fn safe_edit_round_trip() {
     std::fs::remove_file(&path).unwrap();
     let err = io.save(&mut s, "x\n", &opts).await.unwrap_err();
     assert!(matches!(err.downcast_ref::<SaveError>(), Some(SaveError::Deleted)), "{err:#}");
+    assert!(!Path::new(&path).exists(), "a plain save does not bring it back");
+
+    // Unless the user says so.
+    io.save(&mut s, "x\n", &SaveOptions { force: true, ..opts }).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"x\r\n");
+    assert_eq!(io.remote_state(&s).await.unwrap(), RemoteState::Unchanged);
+}
+
+/// The connection drops after the file was written: that is not "not saved",
+/// and looking again says what is there.
+#[tokio::test]
+async fn a_save_cut_short_is_reported_as_unconfirmed() {
+    let Some(env) = Env::new() else { return };
+    let conn = env.connect().await;
+    let work = env.scratch();
+    let io = RemoteIo { fs: conn.open_sftp().await.unwrap(), conn: conn.clone(), access: Access::Sftp };
+    let conf = format!("{work}/svc.conf");
+    std::fs::write(&conf, "good = 1\n").unwrap();
+    let mut s = io.open(&conf).await.unwrap();
+    let backups = tempfile::tempdir().unwrap();
+    // The check kills the server's side of the connection.
+    let opts = SaveOptions {
+        validation: Some(rule("kill -9 $PPID; sleep 5", CheckWhen::AfterWrite, "")),
+        local_backup_dir: Some(backups.path().into()),
+        ..Default::default()
+    };
+    let saved = io.save(&mut s, "good = 2\n", &opts).await;
+    let err = saved.as_ref().unwrap_err();
+    match err.downcast_ref::<SaveError>() {
+        Some(SaveError::Unconfirmed { stage: Stage::Checking, backup: Some(b), .. }) => {
+            assert_eq!(std::fs::read_to_string(b).unwrap(), "good = 1\n");
+        }
+        other => panic!("expected unconfirmed, got {other:?} / {err:#}"),
+    }
+    assert!(s.is_modified("good = 2\n"), "not taken for saved");
+
+    let conn = env.connect().await;
+    let io = RemoteIo { fs: conn.open_sftp().await.unwrap(), conn, access: Access::Sftp };
+    let mut before = s.clone();
+    assert_eq!(io.settle(&mut s, "good = 2\n").await.unwrap(), Settled::Written);
+    assert!(!s.is_modified("good = 2\n"));
+    // Part of the new version is neither.
+    std::fs::write(&conf, "goo").unwrap();
+    assert_eq!(io.settle(&mut before, "good = 2\n").await.unwrap(), Settled::Other(b"goo".to_vec()));
+    std::fs::write(&conf, "good = 1\n").unwrap();
+    assert_eq!(io.settle(&mut before, "good = 2\n").await.unwrap(), Settled::Original);
+    std::fs::remove_file(&conf).unwrap();
+    assert_eq!(io.settle(&mut before, "good = 2\n").await.unwrap(), Settled::Missing);
 }
 
 #[tokio::test]
@@ -708,6 +756,12 @@ async fn replacing_files_is_reviewed_and_backed_up() {
     assert_eq!(item("app.conf").replaces, Some(24), "the size of the copy it replaces");
     assert!(matches!(item("app.conf").action, Action::Upload { .. }));
     assert_eq!(item("stale.conf").replaces, Some(10));
+    // Stopped before it began: said as such, with nothing done.
+    let halted = Progress::default();
+    halted.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = sync::execute(&fs, &tree, &remote, &plan, &halted, &opts, Some(&checker), None).await.unwrap();
+    assert!(r.stopped && r.done == 0 && r.failed.is_empty());
+    assert!(Path::new(&format!("{remote}/stale.conf")).exists());
     let sync_backups = tempfile::tempdir().unwrap();
     let report = sync::execute(
         &fs,

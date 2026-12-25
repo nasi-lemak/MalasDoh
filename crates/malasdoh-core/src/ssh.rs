@@ -69,6 +69,9 @@ pub trait Prompter: Send + Sync + 'static {
     fn confirm_host_key(&self, prompt: HostKeyPrompt) -> impl Future<Output = bool> + Send;
     fn ask_secret(&self, prompt: SecretPrompt) -> impl Future<Output = Option<SecretAnswer>> + Send;
     fn keyboard_interactive(&self, prompt: KbdPrompt) -> impl Future<Output = Option<Vec<String>>> + Send;
+    /// The next questions are from `hop`, which is `target` itself or a jump
+    /// host on the way to it. Default: ignored.
+    fn reaching(&self, _hop: &Profile, _target: &Profile) {}
     /// Progress text ("Authenticating…"). Default: ignored.
     fn status(&self, _message: &str) {}
 }
@@ -92,7 +95,10 @@ pub struct ConnectContext<P> {
 impl<P> ConnectContext<P> {
     pub fn new(known_hosts: KnownHosts, secrets: Arc<dyn SecretStore>, prompter: Arc<P>) -> Self {
         let default_keys = user_ssh_dir()
-            .map(|d| ["id_ed25519", "id_ecdsa", "id_rsa"].iter().map(|n| d.join(n)).collect())
+            .map(|d| {
+                // OpenSSH 10.6 tries its post-quantum key last too.
+                ["id_ed25519", "id_ecdsa", "id_rsa", "id_mldsa44_ed25519"].iter().map(|n| d.join(n)).collect()
+            })
             .unwrap_or_default();
         Self {
             known_hosts,
@@ -286,7 +292,12 @@ fn config_for(
 ) -> Arc<client::Config> {
     // Offer key types we already trust for this host first, as OpenSSH does,
     // so a server with several host keys presents the one we can verify.
-    let mut keys: Vec<Algorithm> = Preferred::DEFAULT.key.to_vec();
+    // Otherwise the post-quantum ML-DSA-44 + Ed25519 key (OpenSSH 10.6) goes
+    // first: a server that has one proves who it is in a way a future quantum
+    // computer cannot forge. (OpenSSH itself lists it last.)
+    let mut keys: Vec<Algorithm> = std::iter::once(Algorithm::MlDsa44Ed25519)
+        .chain(Preferred::DEFAULT.key.iter().filter(|a| **a != Algorithm::MlDsa44Ed25519).cloned())
+        .collect();
     keys.sort_by_key(|a| !known.iter().any(|k| same_family(k, a)));
     Arc::new(client::Config {
         // Ask for host certificates only when a CA is trusted for this host;
@@ -340,6 +351,7 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
     for hop in &chain {
         let via =
             if hops.is_empty() { String::new() } else { format!(" via {}", chain[hops.len() - 1].display_name()) };
+        ctx.prompter.reaching(hop, &target);
         ctx.prompter.status(&format!("Connecting to {}{via}…", hop.destination()));
         let verdict = Arc::new(Mutex::new(None));
         // Each hop gets its own table; only the target's is ever filled.
@@ -405,6 +417,7 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
 /// A connection to `p.host:p.port` the way `p` is reached as a first hop:
 /// through its Proxy (WireGuard, SOCKS, HTTP, a command), or directly.
 pub async fn dial<P: Prompter>(p: &Profile, ctx: &ConnectContext<P>) -> Result<Box<dyn crate::proxy::Stream>> {
+    ctx.prompter.reaching(p, p);
     if p.proxy.is_none() {
         let tcp =
             tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((p.host.as_str(), p.port)))
@@ -1162,6 +1175,11 @@ mod tests {
         assert_eq!(cfg.preferred.compression[0], russh::compression::ZLIB_LEGACY);
         assert!(cfg.keepalive_interval.is_none());
         assert!(!cfg.preferred.host_key_certificates.is_empty());
+        assert_eq!(cfg.preferred.key[0], Algorithm::MlDsa44Ed25519);
+        assert_eq!(cfg.preferred.key[1], Algorithm::Ed25519);
+        // A host already known by its Ed25519 key keeps presenting that one.
+        let cfg = config_for(&[Algorithm::Ed25519], false, 30, false);
         assert_eq!(cfg.preferred.key[0], Algorithm::Ed25519);
+        assert_eq!(cfg.preferred.key[1], Algorithm::MlDsa44Ed25519);
     }
 }

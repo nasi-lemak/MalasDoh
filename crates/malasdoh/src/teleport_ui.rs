@@ -1,6 +1,7 @@
 //! The Teleport window: add a cluster, log in with a password and an
 //! authenticator code, find its servers and add them as connections.
 
+use crate::dlg::FitScreen as _;
 use std::collections::BTreeSet;
 
 use egui::RichText;
@@ -74,6 +75,8 @@ type DesktopRow = (Desktop, bool, bool);
 
 #[derive(Default)]
 pub struct TeleportWindow {
+    /// "Remove cluster…" was clicked for this one.
+    confirm_remove: Option<ClusterId>,
     pub open: bool,
     add: Option<AddForm>,
     selected: Option<ClusterId>,
@@ -98,7 +101,7 @@ pub struct TeleportWindow {
     loaded_password_for: Option<ClusterId>,
 }
 
-fn remaining(state: &CertState) -> String {
+pub fn remaining(state: &CertState) -> String {
     let secs = (state.valid_before - malasdoh_core::journal::now()).max(0);
     let (h, m) = (secs / 3600, (secs % 3600) / 60);
     if h > 0 { format!("{h} h {m} min") } else { format!("{m} min") }
@@ -192,8 +195,13 @@ impl TeleportWindow {
                         self.message = Some((
                             match (rows.len(), new) {
                                 (0, _) => "No servers you can log in to.".to_string(),
-                                (n, 0) => format!("{n} server(s); all are in your connection list already."),
-                                (n, new) => format!("{n} server(s), {new} not in your connection list yet (ticked)."),
+                                (n, 0) => {
+                                    format!("{}, all in your connection list already.", crate::dlg::count(n, "server"))
+                                }
+                                (n, new) => {
+                                    let n = crate::dlg::count(n, "server");
+                                    format!("{n}, {new} not in your connection list yet (ticked).")
+                                }
                             },
                             false,
                         ));
@@ -236,14 +244,31 @@ impl TeleportWindow {
         actions
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, store: &TeleportStore, shared: &Shared) -> Vec<TeleportAction> {
+    /// `used`: the connections that log in with each cluster, by name.
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        store: &TeleportStore,
+        shared: &Shared,
+        used: &dyn Fn(ClusterId) -> Vec<String>,
+    ) -> Vec<TeleportAction> {
         let mut actions = Vec::new();
         if !self.open {
             return actions;
         }
+        // The only one there is needs no choosing.
+        if self.selected.is_none()
+            && let [only] = store.clusters.as_slice()
+        {
+            self.selected = Some(only.id);
+        }
         let mut open = true;
-        let shown =
-            egui::Window::new("Teleport").open(&mut open).default_width(640.0).default_height(520.0).show(ctx, |ui| {
+        let shown = egui::Window::new("Teleport")
+            .open(&mut open)
+            .default_width(640.0)
+            .default_height(520.0)
+            .fit_to_screen(ctx)
+            .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
                         "Log in to a Teleport cluster with your password and authenticator code, then use its servers \
@@ -277,7 +302,7 @@ impl TeleportWindow {
                         actions.push(a);
                     }
                 } else if let Some(c) = self.selected.and_then(|id| store.get(id)).cloned() {
-                    self.cluster_ui(ui, &c, shared, &mut actions);
+                    self.cluster_ui(ui, &c, shared, &used(c.id), &mut actions);
                 } else if store.clusters.is_empty() {
                     ui.label("No clusters yet. Add yours with its web address (what you open in the browser).");
                 }
@@ -310,7 +335,11 @@ impl TeleportWindow {
         egui::Grid::new("tp-add").num_columns(2).show(ui, |ui| {
             ui.label("Address");
             if ui
-                .add(egui::TextEdit::singleline(&mut f.address).hint_text("teleport.example.com").desired_width(300.0))
+                .add(
+                    egui::TextEdit::singleline(&mut f.address)
+                        .hint_text("teleport.example.com")
+                        .desired_width(crate::dlg::field_width(ui, 300.0)),
+                )
                 .changed()
             {
                 f.checked = None;
@@ -403,7 +432,14 @@ impl TeleportWindow {
         }
     }
 
-    fn cluster_ui(&mut self, ui: &mut egui::Ui, c: &Cluster, shared: &Shared, actions: &mut Vec<TeleportAction>) {
+    fn cluster_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &Cluster,
+        shared: &Shared,
+        used: &[String],
+        actions: &mut Vec<TeleportAction>,
+    ) {
         let tdir = shared.paths.teleport_dir();
         let state = teleport::cert_state(&c.key_path(&tdir));
         let logged_in = state.as_ref().is_some_and(|s| s.is_valid());
@@ -582,7 +618,7 @@ impl TeleportWindow {
                         ui.selectable_value(&mut self.login_choice, l.clone(), l);
                     }
                 });
-                let label = format!("Add {} connection(s)", picked.len());
+                let label = format!("Add {}", crate::dlg::count(picked.len(), "connection"));
                 if ui.add_enabled(!picked.is_empty() && logged_in, egui::Button::new(label)).clicked() {
                     actions.push(TeleportAction::AddServers {
                         cluster: cid,
@@ -606,7 +642,10 @@ impl TeleportWindow {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(state.is_some(), egui::Button::new("Log out"))
-                .on_hover_text("Delete this computer's key and certificate for the cluster")
+                .on_hover_text(
+                    "Delete this computer's key and certificate for the cluster. Open connections stay open; new ones \
+                     ask you to log in.",
+                )
                 .clicked()
             {
                 actions.push(TeleportAction::LogOut(c.id));
@@ -618,11 +657,31 @@ impl TeleportWindow {
                     self.desktops = None;
                 }
             }
-            if ui.button("Remove cluster").on_hover_text("Its connections stay, but cannot log in").clicked() {
-                actions.push(TeleportAction::Remove(c.id));
-                self.selected = None;
+            if self.confirm_remove != Some(c.id) && ui.button("Remove cluster…").clicked() {
+                self.confirm_remove = Some(c.id);
             }
         });
+        if self.confirm_remove == Some(c.id) {
+            let what = if used.is_empty() {
+                "No connection uses it.".to_string()
+            } else {
+                format!(
+                    "These stay in the connection list, but cannot connect any more: {}.",
+                    crate::dlg::some_of(used, 8)
+                )
+            };
+            ui.colored_label(ui.visuals().warn_fg_color, format!("Remove {} and its login? {what}", c.label()));
+            ui.horizontal(|ui| {
+                if ui.button("Keep it").clicked() {
+                    self.confirm_remove = None;
+                }
+                if ui.add(crate::look::danger(ui, "Remove cluster")).clicked() {
+                    actions.push(TeleportAction::Remove(c.id));
+                    self.confirm_remove = None;
+                    self.selected = None;
+                }
+            });
+        }
     }
 
     /// The cluster's Windows desktops, to add as Remote Desktop connections.
@@ -668,7 +727,7 @@ impl TeleportWindow {
                     ui.selectable_value(&mut self.desktop_login, l.clone(), l);
                 }
             });
-            let label = format!("Add {} desktop(s)", picked.len());
+            let label = format!("Add {}", crate::dlg::count(picked.len(), "desktop"));
             if ui.add_enabled(!picked.is_empty() && logged_in, egui::Button::new(label)).clicked() {
                 actions.push(TeleportAction::AddDesktops {
                     cluster: cid,

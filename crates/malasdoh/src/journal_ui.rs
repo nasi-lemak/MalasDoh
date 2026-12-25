@@ -1,11 +1,22 @@
 //! The change journal window: every file saved from MalasDoh, searchable,
 //! with its patch.
 
+use crate::dlg::FitScreen as _;
 use egui::RichText;
 use malasdoh_core::journal::{self, Entry, Journal};
 
+use crate::bridge::SessionId;
 use crate::compare::Side;
 use crate::session::{ConnState, Session};
+
+/// What was asked for in the window.
+pub enum Asked {
+    /// A backup against the server's file now.
+    Compare(Side, Side),
+    /// Open this file of this session with a backup's contents, to review and
+    /// save.
+    Restore { session: SessionId, path: String, backup: std::path::PathBuf },
+}
 
 #[derive(Default)]
 pub struct JournalWindow {
@@ -38,32 +49,33 @@ impl JournalWindow {
         self.selected = None;
     }
 
-    /// Returns a comparison to open (a backup against the server's file now).
-    pub fn ui(&mut self, ctx: &egui::Context, journal: &Journal, sessions: &[Session]) -> Option<(Side, Side)> {
+    pub fn ui(&mut self, ctx: &egui::Context, journal: &Journal, sessions: &[Session]) -> Option<Asked> {
         if !self.open {
             return None;
         }
         let mut open = self.open;
-        let mut compare = None;
-        let shown = egui::Window::new("Change journal")
+        let mut asked = None;
+        let shown = egui::Window::new("Change history")
             .open(&mut open)
             .default_size([980.0, 600.0])
             .resizable(true)
-            .show(ctx, |ui| compare = self.body(ui, journal, sessions));
+            .fit_to_screen(ctx)
+            .show(ctx, |ui| asked = self.body(ui, journal, sessions));
         if crate::dlg::closes(ctx, &shown) {
             open = false;
         }
-        self.open = open;
-        compare
+        // The file is shown behind the window.
+        self.open = open && !matches!(asked, Some(Asked::Restore { .. }));
+        asked
     }
 
-    fn body(&mut self, ui: &mut egui::Ui, journal: &Journal, sessions: &[Session]) -> Option<(Side, Side)> {
-        let mut compare = None;
+    fn body(&mut self, ui: &mut egui::Ui, journal: &Journal, sessions: &[Session]) -> Option<Asked> {
+        let mut asked = None;
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("Search server, path or changed text")
-                    .desired_width(320.0),
+                    .desired_width(crate::dlg::field_width(ui, 320.0)),
             );
             if r.changed() {
                 self.selected = None;
@@ -152,24 +164,41 @@ impl JournalWindow {
             ui.label(journal::format_time(e.time));
         });
         if let Some(b) = &e.local_backup {
-            ui.horizontal(|ui| {
-                // The same server, connected now?
-                let live = sessions.iter().find(|s| {
+            let mut other = None;
+            ui.horizontal_wrapped(|ui| {
+                // The same server, connected now? By the connection's name
+                // first: two sites may use the same private address.
+                let same = |s: &&Session| {
                     s.state == ConnState::Connected
                         && s.profile.host == e.host
                         && s.profile.port == e.port
                         && s.profile.user == e.user
-                });
-                let r = ui.add_enabled(live.is_some(), egui::Button::new("Compare with the server now"));
-                let r = if live.is_none() {
-                    r.on_disabled_hover_text(format!("Connect to {} first", e.connection))
-                } else {
-                    r
                 };
+                let named = sessions.iter().filter(same).find(|s| s.profile.display_name() == e.connection);
+                let live = named.or_else(|| sessions.iter().find(same));
+                other = live.filter(|_| named.is_none()).map(|s| s.profile.display_name());
+                let to = live.map(|s| format!(" to {}", s.profile.display_name())).unwrap_or_default();
+                let on = live.map(|s| format!(" on {}", s.profile.display_name())).unwrap_or_default();
+                let first = format!("Connect to {} first", e.connection);
+                let r = ui
+                    .add_enabled(
+                        live.is_some(),
+                        egui::Button::new(format!("Restore the version before this save{to}…")),
+                    )
+                    .on_hover_text("Opens it in the editor. Nothing is written until you review and save it.")
+                    .on_disabled_hover_text(&first);
                 if r.clicked()
                     && let Some(s) = live
                 {
-                    compare = Some((Side::Local(b.clone()), Side::remote(s, &e.path)));
+                    asked = Some(Asked::Restore { session: s.id, path: e.path.clone(), backup: b.clone() });
+                }
+                let r = ui
+                    .add_enabled(live.is_some(), egui::Button::new(format!("Compare it with the file{on} now")))
+                    .on_disabled_hover_text(&first);
+                if r.clicked()
+                    && let Some(s) = live
+                {
+                    asked = Some(Asked::Compare(Side::Local(b.clone()), Side::remote(s, &e.path)));
                 }
                 if ui.button("Copy backup path").clicked() {
                     ui.ctx().copy_text(b.display().to_string());
@@ -177,6 +206,13 @@ impl JournalWindow {
                 ui.add(egui::Label::new(RichText::new(b.display().to_string()).monospace().weak()).truncate())
                     .on_hover_text("The file as it was before this save");
             });
+            if let Some(name) = other {
+                let was = &e.connection;
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("⚠ This was saved through “{was}”. “{name}” has the same address; check that it is the same server."),
+                );
+            }
         }
         if let Some(b) = &e.remote_backup {
             ui.horizontal(|ui| {
@@ -193,7 +229,7 @@ impl JournalWindow {
             }
         });
         patch_ui(ui, &e.patch);
-        compare
+        asked
     }
 }
 

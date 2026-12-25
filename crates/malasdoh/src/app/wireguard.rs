@@ -113,50 +113,107 @@ impl App {
 impl App {
     /// Right-click on a group: every connection in it through a WireGuard
     /// tunnel, or (`Proxy::None`) those using WireGuard back to direct.
-    /// Connections that start with a jump host, or log in with Teleport,
-    /// are left as they are: their first hop decides how they are reached.
+    /// Asks first when connections would lose the proxy they have.
     pub(super) fn set_group_proxy(&mut self, group: &str, proxy: Proxy) {
-        let (mut changed, mut replaced, mut skipped) = (0, Vec::new(), Vec::new());
+        let plan = plan_group(&self.profiles.profiles, group, &proxy);
+        if plan.replaced.is_empty() {
+            self.apply_group_proxy(proxy, plan);
+        } else {
+            self.group_proxy = Some((group.into(), proxy, plan));
+        }
+    }
+
+    pub(super) fn group_proxy_ui(&mut self, ctx: &egui::Context) {
+        let Some((group, proxy, plan)) = &self.group_proxy else { return };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new("group-proxy")).show(ctx, |ui| {
+            crate::dlg::fit_modal(ui);
+            ui.set_max_width(crate::dlg::at_most(ui, 480.0));
+            ui.heading(format!("Use {} for all of {group}?", proxy.label()));
+            ui.label(format!("{} will change.", crate::dlg::count(plan.change.len(), "connection")));
+            ui.label("These lose the proxy they are set to use now:");
+            for x in plan.replaced.iter().take(8) {
+                ui.label(format!("  • {x}"));
+            }
+            if plan.replaced.len() > 8 {
+                ui.label(format!("  and {} more", plan.replaced.len() - 8));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Change them all").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(yes) = answer
+            && let Some((_, proxy, plan)) = self.group_proxy.take()
+            && yes
+        {
+            self.apply_group_proxy(proxy, plan);
+        }
+    }
+
+    fn apply_group_proxy(&mut self, proxy: Proxy, plan: GroupPlan) {
         for p in &mut self.profiles.profiles {
-            if p.group.trim() != group {
-                continue;
-            }
-            let wg = matches!(p.proxy, Proxy::WireGuard { .. });
-            if proxy.is_none() && !wg {
-                continue;
-            }
-            if p.jump.is_some() || p.teleport.is_some() || p.rdp.as_ref().is_some_and(|r| r.via.is_some()) {
-                if !proxy.is_none() {
-                    skipped.push(p.display_name());
-                }
-                continue;
-            }
-            if p.proxy != proxy {
-                if !wg && !p.proxy.is_none() {
-                    replaced.push(p.display_name());
-                }
+            if plan.change.contains(&p.id) {
                 p.proxy = proxy.clone();
-                changed += 1;
             }
         }
-        if changed > 0 {
+        let changed = crate::dlg::count(plan.change.len(), "connection");
+        if !plan.change.is_empty() {
             self.save_profiles();
         }
         let mut msg = match &proxy {
-            Proxy::None => format!("{changed} connection(s) back to direct."),
-            p => format!("{changed} connection(s) now use {}.", p.label()),
+            Proxy::None => format!("{changed} back to direct."),
+            p => format!("{changed} set to use {}.", p.label()),
         };
-        if !replaced.is_empty() {
-            msg.push_str(&format!(" Replaced the proxy they had: {}.", replaced.join(", ")));
+        if !plan.skipped.is_empty() {
+            msg.push_str(&format!(
+                " Skipped (they start at a jump host or Teleport): {}.",
+                crate::dlg::some_of(&plan.skipped, 8)
+            ));
         }
-        if !skipped.is_empty() {
-            msg.push_str(&format!(" Skipped (they start at a jump host or Teleport): {}.", skipped.join(", ")));
-        }
-        if changed > 0 {
+        if !plan.change.is_empty() {
             msg.push_str(" Open ones change when they reconnect.");
         }
         self.notify(msg, false);
     }
+}
+
+/// What "for all" would do to a group.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct GroupPlan {
+    change: Vec<malasdoh_core::profile::ProfileId>,
+    /// "web-1 (SOCKS proxy …)": those that have another proxy now.
+    replaced: Vec<String>,
+    /// Connections that start with a jump host, or log in with Teleport,
+    /// are left as they are: their first hop decides how they are reached.
+    skipped: Vec<String>,
+}
+
+fn plan_group(profiles: &[malasdoh_core::profile::Profile], group: &str, proxy: &Proxy) -> GroupPlan {
+    let mut plan = GroupPlan::default();
+    for p in profiles.iter().filter(|p| p.group.trim() == group) {
+        let wg = matches!(p.proxy, Proxy::WireGuard { .. });
+        if proxy.is_none() && !wg {
+            continue;
+        }
+        if p.jump.is_some() || p.teleport.is_some() || p.rdp.as_ref().is_some_and(|r| r.via.is_some()) {
+            if !proxy.is_none() {
+                plan.skipped.push(p.display_name());
+            }
+            continue;
+        }
+        if p.proxy != *proxy {
+            if !wg && !p.proxy.is_none() {
+                plan.replaced.push(format!("{} ({})", p.display_name(), p.proxy.label()));
+            }
+            plan.change.push(p.id);
+        }
+    }
+    plan
 }
 
 impl App {
@@ -200,5 +257,43 @@ impl App {
             }
             Err(e) => self.wg_win.tell(format!("Not saved: {e:#}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use malasdoh_core::profile::Profile;
+
+    #[test]
+    fn a_group_change_says_whose_proxy_is_replaced() {
+        let p = |name: &str, group: &str, proxy: Proxy| Profile {
+            name: name.into(),
+            host: name.into(),
+            group: group.into(),
+            proxy,
+            ..Default::default()
+        };
+        let wg = |n: u128| Proxy::WireGuard { tunnel: uuid::Uuid::from_u128(n), name: format!("t{n}") };
+        let socks = Proxy::Socks5 { host: "p".into(), port: 1080, user: String::new() };
+        let mut behind = p("behind", "Prod", Proxy::None);
+        behind.jump = Some(malasdoh_core::profile::ProfileId(uuid::Uuid::from_u128(9)));
+        let all = vec![
+            p("plain", "Prod", Proxy::None),
+            p("socks", "Prod", socks),
+            p("same", "Prod", wg(1)),
+            p("old", "Prod", wg(2)),
+            p("other", "Lab", Proxy::None),
+            behind,
+        ];
+        let plan = plan_group(&all, "Prod", &wg(1));
+        assert_eq!(plan.change, [all[0].id, all[1].id, all[3].id]);
+        assert_eq!(plan.replaced.len(), 1);
+        assert!(plan.replaced[0].starts_with("socks ("));
+        assert_eq!(plan.skipped, ["behind"]);
+        // Back to direct: only those using WireGuard, and nothing to ask.
+        let plan = plan_group(&all, "Prod", &Proxy::None);
+        assert_eq!(plan.change, [all[2].id, all[3].id]);
+        assert!(plan.replaced.is_empty() && plan.skipped.is_empty());
     }
 }

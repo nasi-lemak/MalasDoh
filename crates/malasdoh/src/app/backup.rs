@@ -28,13 +28,17 @@ impl Default for ExportDialog {
     }
 }
 
+/// The import's file dialog, whose answer may come later (phones).
+pub(super) const IMPORT_ID: &str = "export-import";
+
 impl App {
     pub(super) fn start_export(&mut self) {
         self.export_dlg = Some(ExportDialog::default());
     }
 
     pub(super) fn start_import(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        if let Some(path) = crate::dialogs::FileDialog::new()
+            .id(IMPORT_ID)
             .set_title("Import a MalasDoh export")
             .add_filter("MalasDoh export", &["malasdoh"])
             .pick_file()
@@ -53,9 +57,13 @@ impl App {
         let mut go = false;
         let mut close = false;
         egui::Modal::new("export-dialog".into()).show(ctx, |ui| {
-            ui.set_max_width(460.0);
+            crate::dlg::fit_modal(ui);
+            ui.set_max_width(crate::dlg::at_most(ui, 460.0));
             ui.heading("Export connections");
-            ui.label(format!("{} saved connection(s), encrypted with a passphrase.", self.profiles.profiles.len()));
+            ui.label(format!(
+                "{}, encrypted with a passphrase.",
+                crate::dlg::count(self.profiles.profiles.len(), "saved connection")
+            ));
             ui.checkbox(&mut d.snippets, "Include snippets");
             ui.checkbox(&mut d.known_hosts, "Include the host keys you accepted");
             egui::Grid::new("export-pass").num_columns(2).show(ui, |ui| {
@@ -99,7 +107,8 @@ impl App {
                     .then(|| std::fs::read_to_string(self.shared.paths.known_hosts_file()).unwrap_or_default()),
             };
             let result = export::seal(&bundle, &d.pass).and_then(|text| {
-                let Some(path) = rfd::FileDialog::new()
+                let Some(path) = crate::dialogs::FileDialog::new()
+                    .id("export-save")
                     .set_title("Save the export")
                     .set_file_name("connections.malasdoh")
                     .save_file()
@@ -127,7 +136,8 @@ impl App {
         let mut go = false;
         let mut close = false;
         egui::Modal::new("import-dialog".into()).show(ctx, |ui| {
-            ui.set_max_width(460.0);
+            crate::dlg::fit_modal(ui);
+            ui.set_max_width(crate::dlg::at_most(ui, 460.0));
             ui.heading("Import connections");
             ui.monospace(d.path.display().to_string());
             ui.horizontal(|ui| {
@@ -172,7 +182,7 @@ impl App {
         let incoming: ProfileStore = toml::from_str(&b.profiles)?;
         let added = self.profiles.merge(incoming);
         self.save_profiles();
-        let mut msg = format!("Imported {added} connection(s)");
+        let mut msg = format!("Imported {}", crate::dlg::count(added, "connection"));
         if let Some(s) = b.snippets
             && let Ok(store) = toml::from_str::<SnippetStore>(&s)
         {
@@ -186,7 +196,7 @@ impl App {
             if n > 0 {
                 self.snippets.save(&self.shared.paths.config_dir.join("snippets.toml"))?;
             }
-            msg.push_str(&format!(", {n} snippet(s)"));
+            msg.push_str(&format!(", {}", crate::dlg::count(n, "snippet")));
         }
         if let Some(kh) = b.known_hosts {
             let path = self.shared.paths.known_hosts_file();
@@ -206,7 +216,7 @@ impl App {
             if n > 0 {
                 malasdoh_core::paths::write_atomic(&path, current.as_bytes())?;
             }
-            msg.push_str(&format!(", {n} host key(s)"));
+            msg.push_str(&format!(", {}", crate::dlg::count(n, "host key")));
         }
         msg.push('.');
         Ok(msg)

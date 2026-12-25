@@ -12,7 +12,7 @@ use malasdoh_core::secrets::{SecretKey, SecretStore};
 use malasdoh_core::ssh::Connection;
 use tokio::sync::oneshot;
 
-use crate::bridge::{EventKind, Events, Question, SessionId};
+use crate::bridge::{Asker, EventKind, Events, Question, SessionId};
 
 /// The password to use (`None`: sudo needs none), and a problem worth
 /// telling the user about (the keychain refused to save it).
@@ -69,8 +69,8 @@ pub async fn obtain(
     let mut retry = false;
     loop {
         let (reply, rx) = oneshot::channel();
-        events
-            .send(session, EventKind::Question(Question::Sudo { host: host.clone(), retry, note: note.take(), reply }));
+        let q = Question::Sudo { host: host.clone(), retry, note: note.take(), reply };
+        events.send(session, EventKind::Question(q, Some(Asker::of(profile, profile))));
         let Some(answer) = rx.await.ok().flatten() else { return Err("cancelled".into()) };
         if !accepts(conn, Some(&answer.password)).await? {
             retry = true;

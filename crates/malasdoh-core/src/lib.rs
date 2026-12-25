@@ -3,9 +3,11 @@
 //! async calls and answers its questions (host keys, passwords) via [`Prompter`].
 
 pub mod commands;
+pub mod destination;
 pub mod diff;
 pub mod drafts;
 pub mod edit;
+pub mod environment;
 pub mod export;
 pub mod forward;
 pub mod import;
@@ -24,6 +26,7 @@ pub mod sftp;
 pub mod shellfs;
 pub mod ssh;
 pub mod ssh_config;
+pub mod store;
 pub mod stored_keys;
 pub mod sync;
 pub mod teleport;

@@ -1,6 +1,7 @@
 //! Connection → WireGuard…: import a WireGuard configuration so connections
 //! can go through MalasDoh's own tunnel (no WireGuard install, no admin).
 
+use crate::dlg::FitScreen as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -166,8 +167,9 @@ impl WireGuardWindow {
                         Err(e) => ed.error = Some(format!("Not saved: {e:#}")),
                     }
                 }
-                if ui.button("Replace from a .conf file…").clicked()
-                    && let Some(f) = rfd::FileDialog::new()
+                if (ui.button("Replace from a .conf file…").clicked() || crate::dialogs::ready("wg-replace"))
+                    && let Some(f) = crate::dialogs::FileDialog::new()
+                        .id("wg-replace")
                         .add_filter("WireGuard", &["conf"])
                         .set_title("WireGuard configuration")
                         .pick_file()
@@ -196,15 +198,20 @@ impl WireGuardWindow {
         action
     }
 
-    /// `used`: how many connections use each configuration.
-    pub fn ui(&mut self, ctx: &egui::Context, store: &WgStore, used: &dyn Fn(uuid::Uuid) -> usize) -> Vec<WgAction> {
+    /// `used`: the connections that use each configuration, by name.
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        store: &WgStore,
+        used: &dyn Fn(uuid::Uuid) -> Vec<String>,
+    ) -> Vec<WgAction> {
         let mut out = Vec::new();
         if !self.open {
             return out;
         }
         let mut open = true;
         let running = wireguard::running();
-        let shown = egui::Window::new("WireGuard").open(&mut open).default_width(640.0).show(ctx, |ui| {
+        let shown = egui::Window::new("WireGuard").open(&mut open).default_width(640.0).fit_to_screen(ctx).show(ctx, |ui| {
             ui.label(
                 RichText::new(
                     "MalasDoh can reach servers through a WireGuard tunnel of its own: nothing to install, no admin \
@@ -248,11 +255,36 @@ impl WireGuardWindow {
                             }
                         }
                     }
-                    let n = used(e.id);
-                    ui.label(RichText::new(format!("used by {n} connection(s)")).weak());
-                    if self.confirm_remove == Some(e.id) {
-                        ui.colored_label(ui.visuals().warn_fg_color, "Remove it and its key?");
-                        if ui.small_button("Remove").clicked() {
+                    let names = used(e.id);
+                    let r = ui.label(
+                        RichText::new(format!("used by {}", crate::dlg::count(names.len(), "connection"))).weak(),
+                    );
+                    if !names.is_empty() {
+                        r.on_hover_text(crate::dlg::some_of(&names, 20));
+                    }
+                    if self.confirm_remove != Some(e.id) && ui.small_button("Remove…").clicked() {
+                        self.confirm_remove = Some(e.id);
+                    }
+                });
+                if self.confirm_remove == Some(e.id) {
+                    let names = used(e.id);
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        if names.is_empty() {
+                            "Remove this configuration and its private key? No connection uses it.".to_string()
+                        } else {
+                            format!(
+                                "Remove this configuration and its private key? These cannot connect until you choose \
+                                 another way for them: {}.",
+                                crate::dlg::some_of(&names, 8)
+                            )
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep it").clicked() {
+                            self.confirm_remove = None;
+                        }
+                        if ui.add(crate::look::danger(ui, "Remove with its key")).clicked() {
                             out.push(WgAction::Remove(e.id));
                             self.confirm_remove = None;
                             self.tests.remove(&e.id);
@@ -260,13 +292,8 @@ impl WireGuardWindow {
                                 self.next_step = None;
                             }
                         }
-                        if ui.small_button("Keep").clicked() {
-                            self.confirm_remove = None;
-                        }
-                    } else if ui.small_button("Remove…").clicked() {
-                        self.confirm_remove = Some(e.id);
-                    }
-                });
+                    });
+                }
                 ui.label(RichText::new(summary(e)).small());
                 if self.editing.as_ref().is_some_and(|x| x.id == e.id) {
                     let used_now = running.iter().any(|(id, _)| *id == e.id);
@@ -322,7 +349,7 @@ impl WireGuardWindow {
                     ui.add(
                         egui::TextEdit::singleline(target)
                             .hint_text("and a server through it, e.g. 10.0.0.5:22 (optional)")
-                            .desired_width(300.0),
+                            .desired_width(crate::dlg::field_width(ui, 300.0)),
                     );
                     if let Err(m) = parsed {
                         ui.colored_label(ui.visuals().error_fg_color, RichText::new(m).small());
@@ -338,9 +365,12 @@ impl WireGuardWindow {
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("e.g. office").desired_width(160.0));
-                if ui.button("Open a .conf file…").clicked()
-                    && let Some(f) =
-                        rfd::FileDialog::new().add_filter("WireGuard", &["conf"]).set_title("WireGuard configuration").pick_file()
+                if (ui.button("Open a .conf file…").clicked() || crate::dialogs::ready("wg-open"))
+                    && let Some(f) = crate::dialogs::FileDialog::new()
+                        .id("wg-open")
+                        .add_filter("WireGuard", &["conf"])
+                        .set_title("WireGuard configuration")
+                        .pick_file()
                 {
                     match std::fs::read_to_string(&f) {
                         Ok(t) => {

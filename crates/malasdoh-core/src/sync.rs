@@ -30,9 +30,9 @@ pub enum Direction {
 impl Direction {
     pub fn label(self) -> &'static str {
         match self {
-            Direction::Upload => "Local -> server",
-            Direction::Download => "Server -> local",
-            Direction::Both => "Both ways (newer wins)",
+            Direction::Upload => "This computer to the server",
+            Direction::Download => "The server to this computer",
+            Direction::Both => "Both ways (the newer copy wins)",
         }
     }
 }
@@ -261,9 +261,9 @@ pub async fn plan(
     for (rel, l) in &local {
         match remote.get(rel) {
             None if up => plan.items.push(if l.dir {
-                item(rel, Action::MkdirRemote, "only here")
+                item(rel, Action::MkdirRemote, "only on this computer")
             } else {
-                item(rel, Action::Upload { size: l.size }, "only here")
+                item(rel, Action::Upload { size: l.size }, "only on this computer")
             }),
             None if deletes => plan.items.push(item(rel, Action::DeleteLocal { dir: l.dir }, "not on the server")),
             None => {}
@@ -288,7 +288,7 @@ pub async fn plan(
                         item(
                             rel,
                             Action::Upload { size: l.size },
-                            if local_newer { "newer here" } else { "different here" },
+                            if local_newer { "newer on this computer" } else { "different on this computer" },
                         ),
                         r.size,
                     )),
@@ -300,9 +300,9 @@ pub async fn plan(
                         ),
                         l.size,
                     )),
-                    Direction::Both if local_newer => {
-                        plan.items.push(over(item(rel, Action::Upload { size: l.size }, "newer here"), r.size))
-                    }
+                    Direction::Both if local_newer => plan
+                        .items
+                        .push(over(item(rel, Action::Upload { size: l.size }, "newer on this computer"), r.size)),
                     Direction::Both if r.mtime > l.mtime => plan
                         .items
                         .push(over(item(rel, Action::Download { size: r.size }, "newer on the server"), l.size)),
@@ -323,7 +323,7 @@ pub async fn plan(
                 item(rel, Action::Download { size: r.size }, "only on the server")
             });
         } else if deletes {
-            let it = item(rel, Action::DeleteRemote { dir: r.dir }, "not here");
+            let it = item(rel, Action::DeleteRemote { dir: r.dir }, "not on this computer");
             plan.items.push(if r.dir { it } else { over(it, r.size) });
         }
     }
@@ -343,6 +343,8 @@ pub async fn plan(
 
 #[derive(Debug, Clone, Default)]
 pub struct SyncReport {
+    /// Cancelled before the end: the rest says what was done until then.
+    pub stopped: bool,
     pub done: usize,
     pub failed: Vec<(String, String)>,
     /// Copies whose checksums were compared and matched.
@@ -374,6 +376,26 @@ pub async fn execute(
     backups: Option<&Path>,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
+    match carry_out(fs, local_root, remote_root, plan, progress, topts, checker, backups, &mut report).await {
+        Ok(()) => {}
+        Err(e) if e.is::<crate::ssh::Cancelled>() => report.stopped = true,
+        Err(e) => return Err(e),
+    }
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn carry_out(
+    fs: &RemoteFs,
+    local_root: &Path,
+    remote_root: &str,
+    plan: &Plan,
+    progress: &Progress,
+    topts: &TransferOptions,
+    checker: Option<&Checker>,
+    backups: Option<&Path>,
+    report: &mut SyncReport,
+) -> Result<()> {
     let local_path = |rel: &str| -> PathBuf { rel.split('/').fold(local_root.to_path_buf(), |p, c| p.join(c)) };
     let mut blocked = std::collections::HashSet::new();
     if let Some(host_dir) = backups {
@@ -413,7 +435,7 @@ pub async fn execute(
             Action::MkdirRemote => fs.mkdir(&join(remote_root, &it.rel)).await,
             _ => std::fs::create_dir_all(local_path(&it.rel)).map_err(Into::into),
         };
-        record(&mut report, &it.rel, r)?;
+        record(report, &it.rel, r)?;
     }
 
     let limit = topts.limit();
@@ -438,10 +460,7 @@ pub async fn execute(
             }
         }
         let mut job = transfer::job_of(way, files);
-        match transfer::run(fs, &mut job, topts, progress, limit.clone(), checker).await? {
-            Ended::Finished => {}
-            Ended::Paused | Ended::Cancelled => return Err(crate::ssh::Cancelled.into()),
-        }
+        let ended = transfer::run(fs, &mut job, topts, progress, limit.clone(), checker).await?;
         let rel = |f: &transfer::FileTask| {
             f.remote.strip_prefix(remote_root).unwrap_or(&f.remote).trim_start_matches('/').to_string()
         };
@@ -455,6 +474,9 @@ pub async fn execute(
         report.verified += job.verified();
         if report.unverified.is_none() {
             report.unverified = job.unverified.clone();
+        }
+        if ended != Ended::Finished {
+            return Err(crate::ssh::Cancelled.into());
         }
     }
 
@@ -471,7 +493,7 @@ pub async fn execute(
             Action::DeleteLocal { dir: true } => std::fs::remove_dir_all(&local).map_err(Into::into),
             _ => std::fs::remove_file(&local).map_err(Into::into),
         };
-        record(&mut report, &it.rel, r)?;
+        record(report, &it.rel, r)?;
     }
-    Ok(report)
+    Ok(())
 }

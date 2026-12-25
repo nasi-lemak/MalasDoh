@@ -159,7 +159,7 @@ impl App {
             }
         }
         self.save_profiles();
-        self.notify(format!("{added} Teleport server(s) added to the connection list."), false);
+        self.notify(format!("{} added to the connection list.", crate::dlg::count(added, "Teleport server")), false);
     }
 
     /// Sessions that stopped for this login try again now that it is done.

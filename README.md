@@ -30,7 +30,20 @@ remote-editing loop, where they are weakest:
 
 ## Features
 
-- **Connections**: saved profiles with groups and search; jump hosts
+- **Which server is this?** Each connection has a bar with its name, address,
+  route and environment (Production, Staging…, set on the connection or taken
+  from its group's name). The same line starts every dialog that changes a
+  server, and the button names it: "Save to web-1". Production saves take
+  Ctrl+Enter rather than Enter, and deleting there always asks.
+- **One search for everything**: Ctrl+Shift+P finds any command, open tab or
+  file, and connection.
+- **Quick to connect**: type `user@host:port` (or paste an `ssh` command) in
+  the search box and press Enter; it joins your list once it connects. The
+  start page has the connections you used last. Opening one that is already
+  open goes to its tab, and a failed one says what to check, with Edit and
+  Try again beside it.
+- **Connections**: saved profiles with groups and search (names, addresses,
+  users, groups and notes); jump hosts
   (ProxyJump) with chains; import from `~/.ssh/config`; duplicate; copy as an
   `ssh` command.
 - **Teleport** (Connection → Teleport…): add your cluster by its web address,
@@ -93,8 +106,19 @@ remote-editing loop, where they are weakest:
   its SHA256 fingerprint for you to confirm. A *changed* or `@revoked` key is
   refused outright and never offered as "accept anyway". Host certificates
   signed by a `@cert-authority` you trust are accepted without a prompt.
-- **SSH keys** (Tools → SSH keys): make an Ed25519 key (with a passphrase if
-  you like), put any key on a server like `ssh-copy-id` does (owner-only
+- **Post-quantum**: the key exchange is `mlkem768x25519-sha256` (ML-KEM and
+  X25519 together) whenever the server offers it (OpenSSH 9.9 and newer), so
+  traffic recorded today cannot be decrypted by a quantum computer later.
+  Signatures can be post-quantum too, with OpenSSH 10.6's
+  `ssh-mldsa44-ed25519` (ML-DSA-44 and Ed25519 together, both checked): as
+  your key (`~/.ssh/id_mldsa44_ed25519` is tried like the others, or make one
+  in Tools → SSH keys), as a server's host key (preferred for hosts not yet
+  known, so an existing host keeps the key you trust), and as the CA of user
+  or host certificates, for any key type. A certificate signed by a CA type
+  MalasDoh does not know is still passed on to the server to judge.
+- **SSH keys** (Tools → SSH keys): make an Ed25519 key, or a post-quantum
+  ML-DSA-44 + Ed25519 one for OpenSSH 10.6 servers (with a passphrase if you
+  like), put any key on a server like `ssh-copy-id` does (owner-only
   permissions, never added twice), then switch the connection to log in with
   it. **Paste a key…** keeps a private key without a file (from a password
   manager such as Proton Pass, say): OpenSSH, PEM or PuTTY format, checked
@@ -115,22 +139,28 @@ remote-editing loop, where they are weakest:
   terminals per connection. Ctrl+C copies when text is selected and interrupts
   otherwise. Search the scrollback (Ctrl+Shift+F), and log a terminal to a
   plain-text file. Its colours follow the app theme (or any other terminal
-  palette), and you can use your own monospace font file. Right click
-  copies a selection or pastes, middle click pastes, copy-on-select if you
-  like; pasting several lines into a shell asks first. Ctrl+click opens
-  links. Programs that use the mouse (htop, mc, vim) get it; Shift+drag still
-  selects.
+  palette), and you can use your own monospace font file. Right click opens a
+  menu (Copy, Paste, Find, Copy everything, Log to a file) and middle click
+  pastes. For PuTTY's way, Settings → General → Terminal has copy-on-select
+  and a right click that copies the selection or pastes at once; an
+  installation from before 0.2 keeps that until you change it. Pasting several
+  lines into a shell asks first, whichever way you paste. Ctrl+click opens
+  links. Programs that use the mouse (htop, mc, vim) get the clicks, the right
+  one too; hold Shift to select or to open the menu.
 - **Split**: two panes side by side, any mix of terminals, files and logs.
+  Maximise (Ctrl+Shift+M) gives one the whole window, and back.
 - **Type into several terminals** (Tools): what you type goes to the servers
   you tick, under a red bar so it is never on by accident.
 - **Agent forwarding** per connection (`ssh -A`), off by default, never to
   jump hosts; agent requests from servers without it are refused.
 - **File browser**: navigate, filter, hidden files, upload (button or drag and
   drop from the desktop) and download (files or whole folders, with progress and
-  cancel), new file/folder, rename, delete, chmod, copy path, "cd here in
-  terminal". Nothing is overwritten without asking first. Selecting works as
+  cancel), new file/folder, rename, delete, chmod, copy path, open a
+  terminal there. What you can do with the selected files is in a row above
+  the list as well as on the right-click menu. Nothing is overwritten without asking first. Selecting works as
   in Explorer, in both the server's list and your computer's: Ctrl+click,
-  Shift+click for a range, Ctrl+A for all; once you have clicked in a list,
+  Shift+click for a range, Ctrl+A for all; once you have clicked in a list
+  (or gone there with Ctrl+Shift+E),
   ↑/↓, Home/End and Page Up/Down move (Shift extends), typing a name's first
   letters jumps to it, Enter opens, Delete deletes (after the usual
   question), F2 renames, Ctrl+C copies the paths, Ctrl+Shift+N makes a
@@ -140,12 +170,12 @@ remote-editing loop, where they are weakest:
   or date; bookmark folders per connection; change owner (`chown`, with sudo)
   and create symlinks; pack a selection into `.tar.gz`/`.tar.xz`/`.zip` and
   unpack archives into a new folder (never over existing files).
-- **Browse as root**: the "root" button in the file browser switches it to
+- **Browse as root** (More → Browse as root…) switches the file browser to
   SFTP through sudo (the server's own `sftp-server`), so folders like
   `/etc/ssl/private` or `/root` can be listed, transferred and edited. A red
-  badge shows it is on; files opened then are edited as root, with checks
+  "AS ROOT" badge with Stop beside it shows it is on; files opened then are edited as root, with checks
   run as root too.
-- **Apply a patch** (`+ New → Apply a patch…`): paste or open a `diff -u` /
+- **Apply a patch** (More → Apply a patch…): paste or open a `diff -u` /
   `git diff`, choose the folder it is relative to (and `-p`-style strip), and
   Check: every file is read and every change must match exactly (it may have
   moved, but no fuzz). You see each file's diff; nothing is written unless all
@@ -157,8 +187,8 @@ remote-editing loop, where they are weakest:
 - **Follow a log** (`tail -F`, also as root): new lines stream in, with a
   filter, pause, errors and warnings coloured, and it keeps going across log
   rotation. Closing the tab stops `tail` on the server.
-- **Two panes**: "Local files" puts this computer's folders next to the
-  server's, WinSCP style; drag either way, or use the Upload button. Its
+- **Two panes**: "This computer" puts this computer's folders next to the
+  server's, WinSCP style; drag either way, or use Upload and Download. Its
   right-click menu (or F2 and Delete) renames and deletes your own files:
   Delete moves them to the Recycle Bin (the Trash on Linux and macOS), or
   for good if you choose so; a rename never replaces another file.
@@ -174,19 +204,22 @@ remote-editing loop, where they are weakest:
 - **Keyboard**: F1 (or Tools → Keyboard shortcuts) lists every key.
   Ctrl+Tab and Ctrl+Shift+Tab switch connections, Ctrl+PgUp/PgDn switch
   terminal and file tabs, Ctrl+Shift+T opens a terminal and Ctrl+Shift+W
-  closes the tab. Ctrl+K (or Ctrl+Shift+P) jumps to the connection search:
-  type part of a name and Enter connects, or ↓ goes into the list, where the
-  arrows, letters, Enter, F2 (edit) and Delete work. Ctrl+N is a new
+  closes the tab, as a middle click does, asking about unsaved changes.
+  Ctrl+Shift+P lists every command. Ctrl+Shift+K (or Ctrl+K outside a
+  terminal) jumps to the connection search, Ctrl+Shift+E to the files: type part of a
+  name (or `user@host`) and Enter connects, or ↓ goes into the list, where
+  the arrows, letters, Enter, F2 (edit) and Delete work. Ctrl+N is a new
   connection. Plain Ctrl+letter keys stay with the terminal while you type
   in it (Ctrl+K and Ctrl+N mean something to the shell); the Ctrl+Shift
   ones work everywhere.
-  In dialogs Enter presses the main button (OK, Save, Rename, Delete…) and
-  Esc cancels; in a box where Enter starts a new line (pasting a key,
+  In dialogs Enter presses the main button (OK, Save, Rename…), except where
+  it deletes or overwrites, and saving to production takes Ctrl+Enter. Esc
+  cancels; in a box where Enter starts a new line (pasting a key,
   editing a WireGuard configuration) it is Ctrl+Enter. The host key
   question has no Enter on purpose: you choose with the mouse. Esc also
   closes the window you are using (SSH keys, Teleport, Find files…).
   The transfer list takes Delete (cancel) and Space (pause or continue) on
-  the rows you click, the host list of "Run on many hosts" takes Space and
+  the rows you click, the server list of "Run on many servers" takes Space and
   Ctrl+A, and Find files results open with Enter.
 - **Copy between servers**: send files or folders from one connected server to
   another (they pass through a private temporary folder on your computer, so the
@@ -194,10 +227,11 @@ remote-editing loop, where they are weakest:
 - **Compare files**: a file against the same (or any) path on another server, a
   file on your computer, or one of its backups; or two selected files. Context
   of 3 or 10 lines or the whole file, swap sides, copy as a patch.
-- **Change journal** (Tools → Change journal): every file you save, when, on
+- **Change history** (Tools → Change history…): every file you save, when, on
   which server, what changed (as a patch), and how the config check went,
   including saves that were rolled back. Search it by server, path or changed
-  text, and compare any save's backup with the server's file now. "Change
+  text, compare any save's backup with the server's file now, or restore the
+  version before it (it opens for review first). "Change
   history…" on a file shows just that file.
 - **Transfer queue**: each upload or download is one row with files done,
   speed and time left. Several files are copied at once (4 by default, set in
@@ -220,7 +254,7 @@ remote-editing loop, where they are weakest:
   shows the changes of a text file side by side. Untick any file to keep it
   as it is. Before an upload replaces a file on the server, its copy is
   backed up with the editor's backups (up to 20 MB each; Backups… on the
-  file shows them), and text files go into the change journal with what
+  file shows them), and text files go into the change history with what
   changed. Folder sync does the same: Show changes on a row that overwrites
   a file, and backups of server files before they are replaced or deleted.
 - **WireGuard, built in** (Connection → WireGuard…), like wireproxy: import
@@ -266,9 +300,10 @@ remote-editing loop, where they are weakest:
   own editor (VS Code, Notepad++, vim…): each save there is uploaded with the
   same checks.
 - **Snippets**: saved commands in folders with `{{placeholders}}` asked for on
-  use; insert into the terminal, run, or send to many hosts.
-- **Run on many hosts**: pick hosts or whole groups, run a command in parallel,
-  and compare exit codes and output side by side; retry the failures.
+  use; insert into the terminal, run, or send to many servers.
+- **Run on many servers**: pick servers or whole groups, run a command in parallel,
+  and compare exit codes and output side by side; retry the failures. It asks
+  first when a production server is among them, as saving to many does.
 - **Edit a file on many servers** (Tools menu, or "Edit on many servers…" on a
   file): load the file from one server, change it, and Preview shows what that
   does to each server's own copy. "Apply my change" carries only the lines you
@@ -293,11 +328,20 @@ remote-editing loop, where they are weakest:
   `wal_keep_segments` in 13+ or `promote_trigger_file` in 16+, with what to
   use instead; click one to go to it. For a check that also reloads, set the
   rule's reload to `builtin:postgresql-reload` in Settings → Checks.
-- **Lasting terminals** (the ⏷ next to + Terminal): the shell runs in tmux
-  (or screen) on the server, so `pg_upgrade`, a dump or a release upgrade
-  keeps going when the connection drops. The tab goes back into it on
-  reconnect, and after restarting MalasDoh; closed tabs can be reattached
-  from the same menu. Type `exit` in it to end it.
+- **Lasting terminals**: the shell runs in tmux (or screen) on the server,
+  so `pg_upgrade`, a dump or a release upgrade keeps going when the
+  connection drops. The tab goes back into it on reconnect, and after
+  restarting MalasDoh, at the window's size. Turn on "Terminals keep running
+  if the connection drops" in a connection's settings to make every terminal
+  there lasting, or open one at a time from the ⏷ next to + Terminal. It is
+  off by default: some servers have neither tmux nor screen (MalasDoh then
+  opens an ordinary terminal and says so), and a forgotten tmux keeps running
+  until ended. When a drop ends ordinary terminals, MalasDoh offers once to
+  make that connection's terminals last. Inside tmux, the mouse wheel or a
+  swipe scrolls tmux's history, and what you select is copied to your
+  clipboard (OSC 52); hold Shift to select with MalasDoh instead. The ⏷ menu
+  lists the server's lasting terminals: go back to a closed one, or End it
+  (and whatever runs in it). Typing `exit` in one ends it too.
 - **Resilience**: a dropped connection is detected; open files keep your
   unsaved edits, and Reconnect picks up where you were. Unsaved edits are
   also written to disk every few seconds, so after a crash, a power cut or
@@ -343,6 +387,10 @@ cargo build --release
 Linux needs the usual desktop libraries at run time (X11 or Wayland, OpenGL,
 `libxkbcommon`); every desktop distribution has them.
 
+Phones and tablets, all early: [Android](docs/android.md),
+[iPhone and iPad](docs/ios.md), [HarmonyOS](docs/harmonyos.md) (PCs and
+tablets).
+
 ## Where things are kept
 
 | What | Where |
@@ -366,7 +414,14 @@ them.
   Profiles, `known_hosts`, SSH connect/auth (on [`russh`](https://github.com/warp-tech/russh),
   pure Rust), SFTP and the shell fallback, port forwarding, folder sync, config
   checks, the safe-edit logic, diff and three-way merge. No GUI code.
-- `crates/malasdoh`: the [egui](https://github.com/emilk/egui) desktop app.
+- `crates/malasdoh`: the [egui](https://github.com/emilk/egui) app, as a
+  library and the desktop program.
+- `crates/malasdoh-ohos` and `ohos/`: the HarmonyOS native module and the
+  DevEco Studio project that loads it.
+- `crates/malasdoh-android` and `android/`: the Android native library and
+  the APK's manifest, icon and build script.
+- `crates/malasdoh-ios` and `ios/`: the iOS program and the app bundle's
+  Info.plist, icons and build script.
 
 ## Tests
 

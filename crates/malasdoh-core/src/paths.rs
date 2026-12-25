@@ -92,6 +92,24 @@ impl AppPaths {
     pub fn edit_cache_dir(&self) -> PathBuf {
         self.data_dir.join("edit")
     }
+
+    /// Whether MalasDoh has been used here before: it has kept something of
+    /// the user's. `settings.toml` alone does not
+    /// tell, as versions before 0.2 only wrote it when a setting was changed.
+    pub fn used_before(&self) -> bool {
+        let files = [
+            self.settings_file(),
+            self.profiles_file(),
+            self.known_hosts_file(),
+            self.journal_file(),
+            self.wireguard_file(),
+            self.ssh_keys_file(),
+            self.teleport_file(),
+            self.config_dir.join("snippets.toml"),
+            self.config_dir.join("session.toml"),
+        ];
+        files.iter().any(|f| f.exists())
+    }
 }
 
 /// The user's `~/.ssh` directory, if there is a home directory.

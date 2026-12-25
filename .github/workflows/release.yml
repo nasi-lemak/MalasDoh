@@ -135,6 +135,78 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: gh release upload "$GITHUB_REF_NAME" malasdoh-*-macos-universal.dmg --clobber
 
+  # iPhone and iPad: signed for the App Store and uploaded to App Store
+  # Connect, where it shows up in TestFlight; submitting it for review is
+  # done there, by hand. Needs the secrets docs/ios.md lists; without them
+  # this job only says so. Run by hand, it builds and signs but does not
+  # upload. Not a dependency of publish: the release does not wait for it.
+  ios:
+    runs-on: macos-latest
+    env:
+      P12: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
+      P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+      PROFILE: ${{ secrets.IOS_APPSTORE_PROFILE_BASE64 }}
+      ASC_KEY_ID: ${{ secrets.APPSTORE_CONNECT_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
+      ASC_KEY: ${{ secrets.APPSTORE_CONNECT_KEY }}
+      MALASDOH_IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      # Each upload needs a higher build number than the last.
+      MALASDOH_IOS_BUILD: ${{ github.run_number }}
+    steps:
+      - name: Is signing set up?
+        id: ready
+        run: |
+          if [ -n "$P12" ] && [ -n "$PROFILE" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No App Store secrets, so no iOS upload; docs/ios.md says how to add them."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.ready.outputs.ok
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.ready.outputs.ok
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        if: steps.ready.outputs.ok
+      - name: Signing identity and profile, in a keychain of their own
+        if: steps.ready.outputs.ok
+        run: |
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          pw=$(uuidgen)
+          security create-keychain -p "$pw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$pw" "$kc"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/distribution.p12"
+          security import "$RUNNER_TEMP/distribution.p12" -P "$P12_PASSWORD" -f pkcs12 -k "$kc" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/distribution.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$pw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$kc" | awk '/(Apple|iPhone) Distribution/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "The certificate holds no Apple Distribution identity:"
+            security find-identity -v -p codesigning "$kc"
+            exit 1
+          fi
+          printf '%s' "$PROFILE" | base64 --decode > "$RUNNER_TEMP/appstore.mobileprovision"
+          echo "MALASDOH_IOS_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "MALASDOH_IOS_PROFILE=$RUNNER_TEMP/appstore.mobileprovision" >> "$GITHUB_ENV"
+      - name: Build and sign
+        if: steps.ready.outputs.ok
+        run: ios/build-app.sh --appstore
+      - name: Upload to App Store Connect (TestFlight)
+        if: steps.ready.outputs.ok && startsWith(github.ref, 'refs/tags/')
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s\n' "$ASC_KEY" > ~/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8
+          xcrun altool --upload-app --type ios --file target/ios/MalasDoh-*.ipa \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+      - name: Remove the keychain and the key
+        if: always() && steps.ready.outputs.ok
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -rf ~/.appstoreconnect "$RUNNER_TEMP/appstore.mobileprovision"
+
   publish:
     needs: [linux, windows, macos]
     if: startsWith(github.ref, 'refs/tags/')

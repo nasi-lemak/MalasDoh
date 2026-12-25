@@ -30,6 +30,8 @@ pub enum Outcome {
     /// Written, but reading it back did not match: the server's contents are
     /// unknown.
     VerifyFailed,
+    /// Cut short after writing began: the server's contents are unknown.
+    Unconfirmed,
     /// Replaced by an upload (the old version is in its backup).
     Uploaded,
 }
@@ -37,7 +39,7 @@ pub enum Outcome {
 impl Outcome {
     /// The server may not be in a known-good state.
     pub fn is_alarming(self) -> bool {
-        matches!(self, Outcome::RollbackFailed | Outcome::VerifyFailed)
+        matches!(self, Outcome::RollbackFailed | Outcome::VerifyFailed | Outcome::Unconfirmed)
     }
 
     /// Anything but a plain save or upload.
@@ -51,6 +53,7 @@ impl Outcome {
             Outcome::RolledBack => "rolled back",
             Outcome::RollbackFailed => "check failed, ROLLBACK FAILED",
             Outcome::VerifyFailed => "written, read-back DID NOT MATCH",
+            Outcome::Unconfirmed => "written, NOT CONFIRMED",
             Outcome::Uploaded => "replaced by an upload",
         }
     }
@@ -165,6 +168,9 @@ pub fn entry_for(
             .with_change(after, text),
             Some(SaveError::VerifyFailed { backup }) => {
                 Entry { outcome: Outcome::VerifyFailed, local_backup: backup.clone(), ..base }.with_change(after, text)
+            }
+            Some(SaveError::Unconfirmed { backup, .. }) => {
+                Entry { outcome: Outcome::Unconfirmed, local_backup: backup.clone(), ..base }.with_change(after, text)
             }
             _ => return None,
         },

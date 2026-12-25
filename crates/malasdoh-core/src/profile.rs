@@ -74,6 +74,10 @@ pub struct Profile {
     pub name: String,
     /// Free-form folder, e.g. "Production / Web". Empty means ungrouped.
     pub group: String,
+    /// What the server is for ("Production"), shown wherever something is
+    /// about to happen on it. `None`: from the group's name; empty: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -149,6 +153,7 @@ impl Default for Profile {
             id: ProfileId::new(),
             name: String::new(),
             group: String::new(),
+            environment: None,
             host: String::new(),
             port: 22,
             user: String::new(),

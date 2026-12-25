@@ -715,7 +715,7 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
         job.unverified = Some("checksums need a shell on the server".into());
         return;
     };
-    progress.set_current(&format!("Comparing checksums of {} file(s)…", idx.len()));
+    progress.set_current(&format!("Comparing checksums of {} files…", idx.len()));
     let paths: Vec<String> = idx.iter().map(|&i| job.files[i].remote.clone()).collect();
     let remote = match checker.sha256(&paths).await {
         Ok(h) => h,
@@ -746,6 +746,9 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
         }
     }
     if unreadable > 0 {
-        job.unverified = Some(format!("{unreadable} file(s) could not be read on the server to compare"));
+        job.unverified = Some(match unreadable {
+            1 => "1 file could not be read on the server to compare".into(),
+            n => format!("{n} files could not be read on the server to compare"),
+        });
     }
 }

@@ -141,10 +141,13 @@ impl PatchWindow {
                 let was = (self.base.clone(), self.strip, self.sudo);
                 ui.add_enabled_ui(!self.busy, |ui| ui.horizontal(|ui| {
                     ui.label("Paths are relative to");
-                    ui.add(egui::TextEdit::singleline(&mut self.base).desired_width(220.0));
-                    ui.label("strip");
+                    let id = egui::Id::new(("patch-base", who.address.as_str()));
+                    crate::browser::path_field(ui, id, &mut self.base, "/folder/on/the/server");
+                }));
+                ui.add_enabled_ui(!self.busy, |ui| ui.horizontal(|ui| {
+                    ui.label("Leading folders to drop");
                     ui.add(egui::DragValue::new(&mut self.strip).range(0..=6))
-                        .on_hover_text("Leading folders to drop from the paths in the patch (like patch -p). a/ and b/ are dropped already.");
+                        .on_hover_text("From the paths in the patch (like patch -p). a/ and b/ are dropped already.");
                     ui.checkbox(&mut self.sudo, "As root (sudo)");
                 }));
                 // It was checked against other files than these.
@@ -173,7 +176,10 @@ impl PatchWindow {
                         _ => 0,
                     };
                     let all_ok = matches!(&self.checked, Some(Ok(v)) if v.iter().all(|f| !matches!(f.status, Status::Failed(_))));
-                    let label = format!("Apply to {} on {}", crate::dlg::count(ready, "file"), who.name);
+                    let label = match ready {
+                        0 => format!("Apply on {}", who.name),
+                        n => format!("Apply to {} on {}", crate::dlg::count(n, "file"), who.name),
+                    };
                     let b = ui.add_enabled(!self.busy && ready > 0 && all_ok && self.applied.is_empty(), crate::look::primary(ui, label));
                     let b = if !all_ok && ready > 0 {
                         b.on_disabled_hover_text("Some files do not match; nothing is applied until all do")
@@ -217,7 +223,11 @@ impl PatchWindow {
                     for (i, f) in files.iter().enumerate() {
                         ui.horizontal(|ui| {
                             let (text, color) = match &f.status {
-                                Status::Ready { added, removed, .. } => (format!("ready  +{added} -{removed}"), ok),
+                                // Once tried, what came of it is said instead.
+                                Status::Ready { added, removed, .. } => {
+                                    let tried = self.applied.iter().any(|(p, _)| *p == f.remote);
+                                    (format!("{}+{added} −{removed}", if tried { "" } else { "ready  " }), ok)
+                                }
                                 Status::New { text } => {
                                     let n = text.lines().count();
                                     (format!("new file, {n} line{}", if n == 1 { "" } else { "s" }), ok)

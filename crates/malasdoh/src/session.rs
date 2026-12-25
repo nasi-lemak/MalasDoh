@@ -2019,6 +2019,7 @@ impl Session {
         }
         .and_then(|t| t.term.cwd.clone());
         let who = Who::of(&self.profile);
+        self.browser.local_dir = self.local.as_ref().map(|l| l.path.display().to_string());
         for a in self.browser.ui(ui, &who, settings.confirm_delete) {
             self.browser_action(a, shared, settings);
         }
@@ -2842,7 +2843,9 @@ impl Session {
         }
         let mut answer = None;
         egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
-            ui.label(RichText::new("The connection dropped, and its terminals ended with it").strong());
+            let kept = self.terms.iter().any(|t| t.lasting.is_some());
+            let what = if kept { "the terminals that do not last" } else { "its terminals" };
+            ui.label(RichText::new(format!("The connection dropped, and {what} ended with it")).strong());
             ui.label(
                 "Terminals that last run in tmux on the server: what runs in them keeps going while the \
                  connection is down, and they come back when it reconnects.",

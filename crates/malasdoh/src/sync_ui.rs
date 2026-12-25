@@ -246,9 +246,7 @@ impl SyncWindow {
                         }
                     }
                     Phase::Running(p) => {
-                        let total = p.total_bytes.load(Ordering::Relaxed).max(1);
-                        let done = p.done_bytes.load(Ordering::Relaxed);
-                        ui.add(egui::ProgressBar::new(done as f32 / total as f32).show_percentage());
+                        ui.add(egui::ProgressBar::new(p.fraction()).show_percentage());
                         ui.label(p.current.lock().unwrap().clone());
                         if ui.button("Stop").on_hover_text("What is already copied or deleted stays so").clicked() {
                             p.cancel.store(true, Ordering::Relaxed);

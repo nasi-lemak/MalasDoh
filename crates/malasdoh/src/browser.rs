@@ -157,6 +157,8 @@ pub struct Browser {
     sort: SortBy,
     descending: bool,
     /// This connection's saved folders.
+    /// The folder of this computer shown beside this one.
+    pub local_dir: Option<String>,
     pub bookmarks: Vec<String>,
     /// Select this entry once its folder is listed ("show in browser").
     pub reveal: Option<String>,
@@ -166,6 +168,38 @@ pub struct Browser {
     pub root_pending: bool,
     /// The folder the terminal shown says it is in, if it does.
     pub terminal_dir: Option<String>,
+}
+
+/// Why a file list is empty, and what to do about it. `of`: how many items the
+/// folder has, and how many of them are hidden files.
+pub fn empty_list(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    of: (usize, usize),
+    loading: bool,
+    filter: &mut String,
+    show_hidden: &mut bool,
+) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(12.0)), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(16.0);
+            if loading {
+                ui.label("Loading…");
+            } else if of.0 == 0 {
+                ui.label("This folder is empty.");
+            } else if !filter.is_empty() {
+                ui.label(format!("Nothing here matches \"{filter}\"."));
+                if ui.button("Clear the filter").clicked() {
+                    filter.clear();
+                }
+            } else {
+                ui.label(format!("Only {} here.", count(of.1, "hidden file")));
+                if ui.button("Show hidden files").clicked() {
+                    *show_hidden = true;
+                }
+            }
+        });
+    });
 }
 
 impl Browser {
@@ -325,7 +359,10 @@ impl Browser {
             }
         });
         if visible.is_empty() {
-            self.empty_ui(ui, pane);
+            let hidden = self.entries.iter().filter(|e| e.name.starts_with('.')).count();
+            let loading = self.path.is_empty() || (self.loading && self.entries.is_empty());
+            let of = (self.entries.len(), hidden);
+            empty_list(ui, pane, of, loading, &mut self.filter, &mut self.show_hidden);
         }
         self.list_view = view;
         self.sel.track_focus(ui, pane);
@@ -460,6 +497,14 @@ impl Browser {
         }
     }
 
+    /// Straight into this computer's folder when that is shown; asks otherwise.
+    fn download_button(&self, ui: &mut egui::Ui) -> bool {
+        match &self.local_dir {
+            Some(d) => ui.button("Download").on_hover_text(format!("Into {d}, shown for this computer")).clicked(),
+            None => ui.button("Download…").on_hover_text("Asks for a folder on this computer").clicked(),
+        }
+    }
+
     /// What can be done now: with the selected files, or else in the folder.
     /// Everything on the right-click menu can be reached from here.
     fn action_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -476,7 +521,7 @@ impl Browser {
                     actions.push(Action::Edit { path: first.path.clone(), sudo: self.root });
                 }
             }
-            if ui.button("Download…").clicked() {
+            if self.download_button(ui) {
                 actions.push(Action::Download(self.sel.selected.clone()));
             }
             if ui.button("Delete…").on_hover_text("Del").clicked() {
@@ -579,7 +624,10 @@ impl Browser {
                 return;
             }
             let r = egui::Rect::from_x_y_ranges(span, rect.y_range());
-            let resp = ui.interact(r, egui::Id::new(("sort", self.session, name.split(' ').next())), Sense::click());
+            // The arrow comes before what may not fit.
+            let (what, more) =
+                name.split_once(' ').map_or((name.as_str(), String::new()), |(w, m)| (w, format!(" {m}")));
+            let resp = ui.interact(r, egui::Id::new(("sort", self.session, what)), Sense::click());
             let arrow = match (self.sort == by, self.descending) {
                 (true, false) => " ⏶",
                 (true, true) => " ⏷",
@@ -588,56 +636,31 @@ impl Browser {
             let v = ui.visuals();
             let color = if resp.hovered() { v.strong_text_color() } else { v.weak_text_color() };
             let font = egui::FontId::proportional(11.5);
-            ui.painter_at(r).text(align.pos_in_rect(&r), align, format!("{name}{arrow}"), font, color);
-            if resp.on_hover_text("Sort by this").clicked() {
+            ui.painter_at(r).text(align.pos_in_rect(&r), align, format!("{what}{arrow}{more}"), font, color);
+            let tip = match by == SortBy::Size && name != "Size" {
+                true => "The size of the selected files. Click to sort by size",
+                false => "Sort by this",
+            };
+            if resp.on_hover_text(tip).clicked() {
                 self.descending = self.sort == by && !self.descending;
                 self.sort = by;
             }
         };
         let total = self.entries.len();
         let of = if shown == total { count(total, "item") } else { format!("{shown} of {}", count(total, "item")) };
-        let of = match self.sel.selected.len() {
-            _ if self.loading => "loading…".to_string(),
-            0 => of,
+        let (of, size) = match self.sel.selected.len() {
+            _ if self.loading => ("loading…".to_string(), 0),
+            0 => (of, 0),
             n => {
-                let size: u64 = self
-                    .entries
-                    .iter()
-                    .filter(|e| !e.is_dir_like() && self.sel.contains(&e.path))
-                    .map(|e| e.size)
-                    .sum();
-                let size = if size > 0 { format!(", {}", human_size(size)) } else { String::new() };
-                format!("{n} of {shown} selected{size}")
+                let picked = self.entries.iter().filter(|e| !e.is_dir_like() && self.sel.contains(&e.path));
+                (format!("{n} selected"), picked.map(|e| e.size).sum())
             }
         };
+        // Above the sizes, that of what is selected.
+        let size = if size > 0 { human_size(size) } else { "Size".into() };
         head(SortBy::Name, format!("Name ({of})"), x.name, egui::Align2::LEFT_CENTER);
-        head(SortBy::Size, "Size".into(), x.size, egui::Align2::RIGHT_CENTER);
+        head(SortBy::Size, size, x.size, egui::Align2::RIGHT_CENTER);
         head(SortBy::Modified, "Changed".into(), x.time, egui::Align2::RIGHT_CENTER);
-    }
-
-    /// Why the list is empty, and what to do about it.
-    fn empty_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let hidden = self.entries.iter().filter(|e| e.name.starts_with('.')).count();
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(12.0)), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(16.0);
-                if self.path.is_empty() || (self.loading && self.entries.is_empty()) {
-                    ui.label("Loading…");
-                } else if self.entries.is_empty() {
-                    ui.label("This folder is empty.");
-                } else if !self.filter.is_empty() {
-                    ui.label(format!("Nothing here matches \"{}\".", self.filter));
-                    if ui.button("Clear the filter").clicked() {
-                        self.filter.clear();
-                    }
-                } else {
-                    ui.label(format!("Only {} here.", count(hidden, "hidden file")));
-                    if ui.button("Show hidden files").clicked() {
-                        self.show_hidden = true;
-                    }
-                }
-            });
-        });
     }
 
     /// Back (or Forward, with `forward`) through the folders visited.
@@ -677,7 +700,7 @@ impl Browser {
         let inner = rect.shrink2(egui::vec2(6.0, 0.0));
         let body = egui::TextStyle::Body.resolve(ui.style());
         let small = egui::TextStyle::Monospace.resolve(ui.style());
-        let weak = ui.visuals().weak_text_color();
+        let weak = crate::look::row_weak(ui.visuals(), selected);
         let painter = ui.painter_at(rect);
         let x = cols.edges(inner);
         let cell = |span: egui::Rangef, text: String, font: &egui::FontId| {
@@ -817,7 +840,7 @@ impl Browser {
                 actions.push(Action::Compare(self.sel.selected.clone()));
                 ui.close();
             }
-            if ui.button("Download…").clicked() {
+            if self.download_button(ui) {
                 actions.push(Action::Download(self.sel.selected.clone()));
                 ui.close();
             }

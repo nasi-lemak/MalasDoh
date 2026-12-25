@@ -360,7 +360,7 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
             ui.add(egui::Label::new(format!("{}: choose what it replaces", t.label)).truncate());
         }
         State::Running | State::Stopping => {
-            let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+            let frac = p.fraction();
             ui.add(egui::ProgressBar::new(frac).desired_width(110.0).show_percentage());
             if !t.external {
                 if ui.small_button("⏸").on_hover_text("Pause (keeps what is copied so far)").clicked() {
@@ -375,7 +375,7 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
             ui.add(egui::Label::new(&t.label).truncate());
         }
         State::Paused | State::Interrupted => {
-            let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+            let frac = p.fraction();
             let word = if t.state == State::Paused { "paused" } else { "waiting" };
             ui.add(
                 egui::ProgressBar::new(frac).desired_width(110.0).text(format!("{word} · {}%", (frac * 100.0).round())),

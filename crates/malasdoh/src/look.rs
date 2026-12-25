@@ -110,6 +110,14 @@ pub fn on(bg: Color32) -> Color32 {
     if contrast(bg, Color32::WHITE) >= contrast(bg, Color32::BLACK) { Color32::WHITE } else { Color32::BLACK }
 }
 
+/// Secondary text in a list row: readable on the selection's colour too.
+pub fn row_weak(v: &egui::Visuals, selected: bool) -> Color32 {
+    match selected {
+        true => at_contrast(v.weak_text_color(), v.strong_text_color(), v.selection.bg_fill, 4.5),
+        false => v.weak_text_color(),
+    }
+}
+
 /// `c` moved towards `text` until it stands out from `bg` by `ratio`.
 fn at_contrast(c: Color32, text: Color32, bg: Color32, ratio: f32) -> Color32 {
     (0..=10).map(|i| mix(c, text, i as f32 / 10.0)).find(|c| contrast(*c, bg) >= ratio).unwrap_or(text)

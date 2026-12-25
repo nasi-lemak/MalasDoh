@@ -566,7 +566,7 @@ impl LocalBrowser {
                 }
                 let inner = rect.shrink2(egui::vec2(6.0, 0.0));
                 let body = egui::TextStyle::Body.resolve(ui.style());
-                let weak = ui.visuals().weak_text_color();
+                let weak = crate::look::row_weak(ui.visuals(), selected);
                 let mut right = inner.right();
                 if !e.is_dir {
                     let r = ui.painter().text(
@@ -646,6 +646,11 @@ impl LocalBrowser {
             }
         });
         self.list_view = view;
+        if visible.is_empty() && self.error.is_none() {
+            let hidden = self.entries.iter().filter(|e| Self::hidden(&e.name, &e.path)).count();
+            let of = (self.entries.len(), hidden);
+            crate::browser::empty_list(ui, pane, of, false, &mut self.filter, &mut self.show_hidden);
+        }
         self.sel.track_focus(ui, pane);
         self.sel.mark_focus(ui, pane);
         if let Some(d) = open_dir {

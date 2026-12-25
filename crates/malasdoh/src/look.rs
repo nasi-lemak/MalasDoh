@@ -252,17 +252,23 @@ pub fn dot(color: Color32, size: f32) -> egui::RichText {
     egui::RichText::new("●").color(color).font(egui::FontId::monospace(size))
 }
 
-/// The label of a connection's tab or row: its status dot, if it is open,
-/// then its name.
-pub fn status_label(ui: &egui::Ui, status: Option<Color32>, name: &str, selected: bool) -> egui::text::LayoutJob {
+/// The label of a connection's tab or row: the mark of its state, if it is
+/// open, then its name. The mark's shape says the state too, not only its
+/// colour.
+pub fn status_label(
+    ui: &egui::Ui,
+    status: Option<(&'static str, Color32)>,
+    name: &str,
+    selected: bool,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let body = egui::TextStyle::Button.resolve(ui.style());
-    if let Some(color) = status {
+    if let Some((mark, color)) = status {
         let format = egui::TextFormat {
             valign: egui::Align::Center,
             ..egui::TextFormat::simple(egui::FontId::monospace(body.size - 2.0), color)
         };
-        job.append("● ", 0.0, format);
+        job.append(&format!("{mark} "), 0.0, format);
     }
     let text = if selected { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
     job.append(name, 0.0, egui::TextFormat::simple(body, text));

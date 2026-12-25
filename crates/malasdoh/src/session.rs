@@ -284,6 +284,10 @@ pub struct TermPane {
     pub lasting: Option<String>,
     /// Typed into since it opened.
     pub used: bool,
+    /// "Terminal 2": stays the same when others close.
+    number: usize,
+    /// A name given by hand.
+    pub name: Option<String>,
 }
 
 impl TermPane {
@@ -291,9 +295,24 @@ impl TermPane {
     pub fn is_live(&self) -> bool {
         self.tx.is_some()
     }
+
+    /// Its name, or its number and the folder it is in.
+    pub fn title(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
+        let folder = self.term.cwd.as_deref().map(|d| match malasdoh_core::sftp::file_name(d) {
+            "" => "/",
+            name => name,
+        });
+        match folder {
+            Some(f) => format!("Terminal {} · {f}", self.number),
+            None => format!("Terminal {}", self.number),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pane {
     Term(u64),
     Editor(u64),
@@ -410,6 +429,8 @@ pub struct Session {
     /// Your own file access, kept while browsing as root.
     fs_user: Option<RemoteFs>,
     pub patch: crate::patch_ui::PatchWindow,
+    /// The terminal being given a name, and the name so far.
+    pub renaming: Option<(Pane, String)>,
     /// The folder the next new terminal starts in.
     start_dir: Option<String>,
     /// Folder listings asked for so far: only the last one's answer counts,
@@ -480,6 +501,7 @@ impl Session {
             close_after_save: None,
             fs_user: None,
             patch: Default::default(),
+            renaming: None,
             start_dir: None,
             listing: 0,
             moving: false,
@@ -491,13 +513,61 @@ impl Session {
         self.next_id
     }
 
-    pub fn status_color(&self, ctx: &egui::Context) -> egui::Color32 {
+    /// The mark for its state: a different shape and colour for each.
+    pub fn status_mark(&self, ctx: &egui::Context) -> (&'static str, egui::Color32) {
         let sem = crate::look::sem(ctx);
         match self.state {
-            ConnState::Connected => sem.online,
-            ConnState::Connecting(_) => sem.warn,
-            _ => sem.bad,
+            ConnState::Connected => ("●", sem.online),
+            ConnState::Connecting(_) => ("◌", sem.warn),
+            ConnState::Failed { .. } => ("✖", sem.bad),
+            ConnState::Disconnected => ("○", sem.bad),
         }
+    }
+
+    /// What is between this computer and the server: the first hop's proxy,
+    /// then the jump hosts. `None`: nothing.
+    pub fn route(&self) -> Option<String> {
+        let (_, hops) = self.chain.split_last()?;
+        let proxy = &self.chain[0].proxy;
+        let mut way: Vec<String> = Vec::new();
+        if !proxy.is_none() {
+            way.push(match proxy {
+                malasdoh_core::proxy::Proxy::Command { .. } => "a proxy command".into(),
+                p => p.label(),
+            });
+        }
+        way.extend(hops.iter().map(|p| p.display_name()));
+        (!way.is_empty()).then(|| way.join(", then "))
+    }
+
+    /// What closing the connection now would stop, in words.
+    pub fn work(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .browser
+            .transfers
+            .items
+            .iter()
+            .filter(|t| t.is_unfinished())
+            .map(|t| if t.is_active() { t.label.clone() } else { format!("{} (waiting)", t.label) })
+            .collect();
+        if self.sync.running() {
+            v.push("Syncing folders".into());
+        }
+        if self.patch.busy {
+            v.push("Applying a patch".into());
+        }
+        v.extend(self.editors.iter().filter_map(|e| match &e.state {
+            crate::editor::State::Busy(what) => {
+                Some(format!("{}: {what}", malasdoh_core::sftp::file_name(&e.session.path)))
+            }
+            _ => None,
+        }));
+        v
+    }
+
+    /// Open files with changes that are not on the server.
+    pub fn unsaved(&self) -> Vec<String> {
+        self.editors.iter().filter(|e| e.is_modified()).map(|e| e.session.path.clone()).collect()
     }
 
     pub fn has_unsaved(&self) -> bool {
@@ -682,7 +752,8 @@ impl Session {
         let Some(tx) = self.start_shell(id, lasting.as_deref(), fresh, dir, shared) else { return };
         let mut term = Terminal::new(settings.terminal_font_size);
         term.take_focus = true;
-        self.terms.push(TermPane { id, term, tx: Some(tx), lasting, used: false });
+        let number = (1..).find(|n| self.terms.iter().all(|t| t.number != *n)).unwrap_or(1);
+        self.terms.push(TermPane { id, term, tx: Some(tx), lasting, used: false, number, name: None });
         self.active = Some(Pane::Term(id));
     }
 
@@ -2566,14 +2637,69 @@ impl Session {
         }
     }
 
-    /// Draw the active pane (terminal or editor).
-    /// Every pane, with a short label, in tab order.
+    /// Every pane, with its label, in tab order. Files of the same name say
+    /// which folder they are in.
     pub fn panes(&self) -> Vec<(Pane, String)> {
-        let mut v: Vec<(Pane, String)> =
-            self.terms.iter().enumerate().map(|(n, t)| (Pane::Term(t.id), format!("Terminal {}", n + 1))).collect();
+        let mut v: Vec<(Pane, String)> = self.terms.iter().map(|t| (Pane::Term(t.id), t.title())).collect();
         v.extend(self.logs.iter().map(|l| (Pane::Log(l.id), l.title())));
-        v.extend(self.editors.iter().map(|e| (Pane::Editor(e.id), e.title())));
+        let name = |p: &str| malasdoh_core::sftp::file_name(p).to_string();
+        v.extend(self.editors.iter().map(|e| {
+            let path = &e.session.path;
+            let twin = self.editors.iter().any(|o| o.id != e.id && name(&o.session.path) == name(path));
+            let folder = name(&malasdoh_core::sftp::parent(path));
+            let title = if twin && !folder.is_empty() { format!("{folder}/{}", e.title()) } else { e.title() };
+            (Pane::Editor(e.id), title)
+        }));
         v
+    }
+
+    /// What a pane's tab says when pointed at.
+    pub fn pane_hint(&self, pane: Pane) -> String {
+        match pane {
+            Pane::Term(id) => match self.terms.iter().find(|t| t.id == id) {
+                Some(t) => {
+                    let mut s = t.term.cwd.clone().map(|d| format!("In {d}\n")).unwrap_or_default();
+                    s.push_str(&match &t.lasting {
+                        Some(name) => format!(
+                            "Lasting ({name}): it keeps running on the server if the connection drops, and comes back \
+                             on reconnect. In tmux, scroll back with Ctrl+B then [ (q to leave)."
+                        ),
+                        None => "Ends if the connection drops.".into(),
+                    });
+                    s
+                }
+                None => String::new(),
+            },
+            Pane::Log(id) => self.logs.iter().find(|l| l.id == id).map(|l| l.path.clone()).unwrap_or_default(),
+            Pane::Editor(id) => {
+                self.editors.iter().find(|e| e.id == id).map(|e| e.session.path.clone()).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Show `pane` in front. One already shown on the split side trades places.
+    pub fn show_pane(&mut self, pane: Pane) {
+        if self.split == Some(pane) {
+            self.split = self.active;
+        }
+        self.active = Some(pane);
+        self.compact_view = CompactView::Panes;
+        self.focus_active();
+    }
+
+    /// Move the tab at `from` to `to`, among those of `kind`.
+    pub fn move_pane(&mut self, kind: Pane, from: usize, to: usize) {
+        fn shift<T>(v: &mut Vec<T>, from: usize, to: usize) {
+            if from < v.len() && to < v.len() {
+                let x = v.remove(from);
+                v.insert(to, x);
+            }
+        }
+        match kind {
+            Pane::Term(_) => shift(&mut self.terms, from, to),
+            Pane::Log(_) => shift(&mut self.logs, from, to),
+            Pane::Editor(_) => shift(&mut self.editors, from, to),
+        }
     }
 
     /// Show a second pane beside the active one, or stop. With only one pane,
@@ -2681,37 +2807,43 @@ impl Session {
         }
         match (self.active, self.split) {
             (Some(left), Some(right)) => {
-                ui.columns(2, |cols| {
-                    // A header on both sides, so the two panes line up.
-                    let name = panes.iter().find(|(p, _)| *p == left).map(|(_, n)| n.clone()).unwrap_or_default();
-                    cols[0].horizontal(|ui| {
-                        ui.add_enabled(false, egui::Button::new(name));
-                    });
-                    self.render_pane(Some(left), &mut cols[0], shared, settings);
-                    let mut pick = None;
-                    let mut close = false;
-                    cols[1].horizontal(|ui| {
-                        let name = panes.iter().find(|(p, _)| *p == right).map(|(_, n)| n.clone()).unwrap_or_default();
-                        egui::ComboBox::from_id_salt(("split-pick", self.id)).selected_text(name).show_ui(ui, |ui| {
-                            for (p, n) in panes.iter().filter(|(p, _)| *p != left) {
-                                if ui.selectable_label(*p == right, n).clicked() {
-                                    pick = Some(*p);
-                                }
+                let mut pick = None;
+                let mut close = false;
+                let half = ui.available_width() / 2.0;
+                egui::Panel::right(egui::Id::new("split-side"))
+                    .resizable(true)
+                    .default_size(half)
+                    .size_range(160.0..=(2.0 * half - 160.0).max(161.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let name = panes.iter().find(|(p, _)| *p == right).map(|(_, n)| n.clone());
+                            egui::ComboBox::from_id_salt(("split-pick", self.id))
+                                .selected_text(name.unwrap_or_default())
+                                .show_ui(ui, |ui| {
+                                    for (p, n) in panes.iter().filter(|(p, _)| *p != left) {
+                                        if ui.selectable_label(*p == right, n).clicked() {
+                                            pick = Some(*p);
+                                        }
+                                    }
+                                });
+                            if ui.small_button("✖").on_hover_text("Back to one pane").clicked() {
+                                close = true;
                             }
                         });
-                        if ui.small_button("✖").on_hover_text("Back to one pane").clicked() {
-                            close = true;
-                        }
+                        self.render_pane(Some(right), ui, shared, settings);
                     });
-                    if let Some(p) = pick {
-                        self.split = Some(p);
-                    }
-                    if close {
-                        self.split = None;
-                    } else {
-                        self.render_pane(Some(right), &mut cols[1], shared, settings);
-                    }
+                // A header on this side too, so the two line up.
+                let name = panes.iter().find(|(p, _)| *p == left).map(|(_, n)| n.clone()).unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.set_min_height(ui.spacing().interact_size.y);
+                    ui.label(RichText::new(name).weak());
                 });
+                self.render_pane(Some(left), ui, shared, settings);
+                if pick.is_some() {
+                    self.split = pick;
+                } else if close {
+                    self.split = None;
+                }
             }
             (active, _) => self.render_pane(active, ui, shared, settings),
         }
@@ -2727,6 +2859,7 @@ impl Session {
                     theme: crate::look::terminal_theme(ui.ctx()),
                     copy_on_select: settings.copy_on_select,
                     confirm_paste: settings.confirm_paste,
+                    right_click_menu: settings.right_click_menu,
                     touch: crate::look::is_touch(ui.ctx()),
                     // A hardware keyboard has the keys the row would add; but
                     // an on-screen keyboard showing is typed on.
@@ -2783,7 +2916,17 @@ impl Session {
                 }
             }
             None => {
-                ui.centered_and_justified(|ui| ui.label("Open a terminal or double-click a file to edit it."));
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.3);
+                    ui.label(RichText::new("Nothing open").strong());
+                    ui.label("Double-click a file in the list to edit it, or work in a terminal.");
+                    ui.add_space(6.0);
+                    if self.state == ConnState::Connected
+                        && ui.add(crate::look::primary(ui, "New terminal")).on_hover_text("Ctrl+Shift+T").clicked()
+                    {
+                        self.open_terminal(shared, settings);
+                    }
+                });
             }
         }
     }

@@ -180,6 +180,17 @@ impl Default for Profile {
 }
 
 impl Profile {
+    /// How it logs in, and with what, for showing: never a secret.
+    pub fn sign_in(&self) -> String {
+        match &self.auth {
+            AuthMethod::Auto => "SSH agent, then your key files, then a password".into(),
+            AuthMethod::Agent => "a key in the SSH agent".into(),
+            AuthMethod::Key { path } => format!("the key file {path}"),
+            AuthMethod::Stored { name, .. } => format!("the stored key {name}"),
+            AuthMethod::Password => "a password".into(),
+        }
+    }
+
     pub fn display_name(&self) -> String {
         if !self.name.trim().is_empty() { self.name.trim().to_string() } else { self.destination() }
     }

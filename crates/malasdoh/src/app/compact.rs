@@ -63,19 +63,12 @@ pub(super) fn bar(
 
 /// Terminals, then logs, then open files, with their titles.
 fn pane_list(s: &Session) -> Vec<(Pane, String)> {
-    let mut v = Vec::new();
-    for (n, t) in s.terms.iter().enumerate() {
-        let icon = if t.lasting.is_some() { "⟳" } else { "⌨" };
-        v.push((Pane::Term(t.id), format!("{icon} Terminal {}", n + 1)));
-    }
-    for l in &s.logs {
-        v.push((Pane::Log(l.id), l.title()));
-    }
-    for e in &s.editors {
-        let dot = if e.is_modified() { " •" } else { "" };
-        v.push((Pane::Editor(e.id), format!("📝 {}{dot}", e.title())));
-    }
-    v
+    let icon = |p: &Pane| match p {
+        Pane::Term(_) => "⌨",
+        Pane::Log(_) => "📄",
+        Pane::Editor(_) => "📝",
+    };
+    s.panes().into_iter().map(|(p, name)| (p, format!("{} {name}", icon(&p)))).collect()
 }
 
 #[allow(clippy::too_many_arguments)]

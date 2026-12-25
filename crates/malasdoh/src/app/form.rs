@@ -1,5 +1,5 @@
-//! The connection form: what every connection needs first, the rest under
-//! "More options" (open when something there is set).
+//! The connection form: what every connection needs first, the rest in
+//! sections that say what is set in them while closed.
 
 use egui::RichText;
 use malasdoh_core::destination;
@@ -12,26 +12,34 @@ pub(super) struct ProfileForm {
     profile: Profile,
     port: String,
     is_new: bool,
-    error: Option<String>,
+    /// What is wrong, beside the field it is about.
+    error: Option<(Field, String)>,
+    /// Whether the keychain has a password and a sudo password for it; looked
+    /// up in the background.
+    saved: Saved,
     forget_password: bool,
     forget_sudo: bool,
     /// Just opened: the field the cursor goes to (on a phone, with the
     /// keyboard).
     focus: Option<Field>,
-    /// Open or close "More options" next frame: it starts open if something
-    /// in it is set.
-    more: Option<bool>,
     /// What a pasted ssh command said that was not taken over.
     left_out: Vec<String>,
     /// Opened from a connection that failed: saving tries it again.
     retry: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Field {
     Name,
     Host,
+    Port,
+    Auth,
+    /// None in particular.
+    Form,
 }
+
+/// `(password, sudo password)`: which the keychain has.
+type Saved = std::sync::Arc<std::sync::OnceLock<(bool, bool)>>;
 
 /// What a button (or Enter) asked for.
 #[derive(Clone, Copy, PartialEq)]
@@ -50,21 +58,81 @@ pub(super) fn local_user() -> String {
     std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default()
 }
 
-/// Is something set that the form keeps under "More options"?
-fn has_more(p: &Profile) -> bool {
-    let d = Profile::default();
-    p.jump.is_some()
-        || !p.start_dir.is_empty()
-        || !p.startup_command.is_empty()
-        || p.follow_terminal
-        || p.lasting_terminals
-        || p.remote_backup
-        || !p.proxy.is_none()
-        || p.keepalive_secs != d.keepalive_secs
-        || p.compression
-        || p.forward_agent
-        || !p.notes.is_empty()
-        || !p.forwards.is_empty()
+/// The parts most connections leave alone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    SignIn,
+    Network,
+    Terminal,
+    Files,
+    Notes,
+}
+
+impl Section {
+    const ALL: [Section; 5] = [Section::SignIn, Section::Network, Section::Terminal, Section::Files, Section::Notes];
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::SignIn => "Signing in",
+            Section::Network => "Network and routing",
+            Section::Terminal => "Terminal",
+            Section::Files => "Files and editing",
+            Section::Notes => "Notes",
+        }
+    }
+
+    /// What is set in it, for its closed header; empty: nothing.
+    fn summary(self, p: &Profile, others: &[(ProfileId, String)]) -> String {
+        let d = Profile::default();
+        let mut v: Vec<String> = Vec::new();
+        let mut add = |on: bool, what: &str| {
+            if on {
+                v.push(what.into());
+            }
+        };
+        match self {
+            Section::SignIn => {
+                add(p.sudo_uses_login_password, "password used for sudo");
+                add(p.forward_agent, "agent forwarded");
+            }
+            Section::Network => {
+                let jump = p.jump.and_then(|j| others.iter().find(|(id, _)| *id == j)).map(|(_, n)| n.as_str());
+                add(jump.is_some(), &format!("through {}", jump.unwrap_or_default()));
+                add(!p.proxy.is_none(), &proxy_name(&p.proxy));
+                add(!p.forwards.is_empty(), &crate::dlg::count(p.forwards.len(), "forward"));
+                add(p.keepalive_secs != d.keepalive_secs, "keepalive changed");
+                add(p.compression, "compressed");
+            }
+            Section::Terminal => {
+                add(!p.startup_command.trim().is_empty(), "startup command");
+                add(p.lasting_terminals, "keeps running if the connection drops");
+            }
+            Section::Files => {
+                add(!p.start_dir.trim().is_empty(), &format!("starts in {}", p.start_dir.trim()));
+                add(p.follow_terminal, "follows the terminal");
+                add(p.remote_backup, ".bak copies");
+            }
+            Section::Notes => add(!p.notes.trim().is_empty(), p.notes.lines().next().unwrap_or_default()),
+        }
+        super::bar::shorten(&v.join(", "), 60)
+    }
+
+    /// Whether this kind of connection has it.
+    fn applies(self, p: &Profile) -> bool {
+        match (self, &p.rdp) {
+            (_, None) | (Section::Notes, _) => true,
+            // A Remote Desktop route through a server needs no proxy of its own.
+            (Section::Network, Some(r)) => r.via.is_none() && p.teleport.is_none(),
+            _ => false,
+        }
+    }
+}
+
+fn proxy_name(p: &malasdoh_core::proxy::Proxy) -> String {
+    match p {
+        malasdoh_core::proxy::Proxy::Command { .. } => "proxy command".into(),
+        p => p.label(),
+    }
 }
 
 impl ProfileForm {
@@ -72,7 +140,7 @@ impl ProfileForm {
         Self {
             port: profile.port.to_string(),
             focus: Some(if profile.host.is_empty() { Field::Host } else { Field::Name }),
-            more: Some(has_more(&profile)),
+            saved: Saved::default(),
             profile,
             is_new,
             error: None,
@@ -107,21 +175,21 @@ impl ProfileForm {
         if let Some(port) = d.port {
             self.port = port.to_string();
         }
-        if has_more(&self.profile) {
-            self.more = Some(true);
-        }
         self.left_out = d.ignored;
     }
 
     /// Check the fields and take them over; what is wrong otherwise.
-    fn finish(&mut self) -> Result<Profile, String> {
+    fn finish(&mut self) -> Result<Profile, (Field, String)> {
         self.spread_host();
         self.profile.port = match self.port.trim().parse::<u16>() {
             Ok(p) if p > 0 => p,
-            _ => return Err("Port must be a number between 1 and 65535.".into()),
+            _ => return Err((Field::Port, PORT_RANGE.into())),
         };
         if matches!(&self.profile.auth, AuthMethod::Stored { id, .. } if id.is_nil()) {
-            return Err("Choose which stored key to log in with.".into());
+            return Err((Field::Auth, "Choose which stored key to log in with.".into()));
+        }
+        if self.profile.host.trim().is_empty() {
+            return Err((Field::Host, "The server's name or address is needed.".into()));
         }
         let mut p = self.profile.clone();
         p.host = p.host.trim().to_string();
@@ -132,6 +200,8 @@ impl ProfileForm {
         Ok(p)
     }
 }
+
+const PORT_RANGE: &str = "A number between 1 and 65535.";
 
 /// `what` as a sentence: "host is required" becomes "Host is required."
 fn sentence(what: &str) -> String {
@@ -145,6 +215,19 @@ impl App {
         let stored: Vec<(uuid::Uuid, String)> = self.key_store.keys.iter().map(|k| (k.id, k.name.clone())).collect();
         let tunnels: Vec<(uuid::Uuid, String)> = self.wg_store.tunnels.iter().map(|t| (t.id, t.name.clone())).collect();
         let Some(form) = &mut self.form else { return };
+        let id = form.profile.id;
+        if !form.is_new && std::sync::Arc::strong_count(&form.saved) == 1 && form.saved.get().is_none() {
+            let (secrets, saved, ctx) = (self.shared.secrets.clone(), form.saved.clone(), ctx.clone());
+            self.shared.rt.spawn_blocking(move || {
+                let has = |k: SecretKey| secrets.get(&k).is_some();
+                let _ = saved.set((has(SecretKey::Password(id)), has(SecretKey::SudoPassword(id))));
+                ctx.request_repaint();
+            });
+        }
+        let is_open =
+            self.sessions.iter().any(|s| s.profile.id == id && s.state != crate::session::ConnState::Disconnected);
+        let through: Vec<String> =
+            self.profiles.profiles.iter().filter(|p| p.jump == Some(id)).map(|p| p.display_name()).collect();
         let mut result: Option<Done> = None;
         // SSH connections only: what a jump host or a Remote Desktop route can be.
         let others: Vec<(ProfileId, String)> = self
@@ -183,19 +266,45 @@ impl App {
                 fields(ui, "profile-grid", &mut |ui| {
                     form.essentials_ui(ui, &stored, &others, &groups);
                 });
-                let more = egui::CollapsingHeader::new("More options").id_salt(("profile-more", form.profile.id));
-                more.open(form.more.take()).show(ui, |ui| {
-                    fields(ui, "profile-more", &mut |ui| form.more_ui(ui, &others, &tunnels));
-                    form.forwards_ui(ui);
-                });
+                for section in Section::ALL {
+                    if !section.applies(&form.profile) {
+                        continue;
+                    }
+                    let set = section.summary(&form.profile, &others);
+                    let mut title = egui::text::LayoutJob::default();
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let v = ui.visuals();
+                    title.append(section.title(), 0.0, egui::TextFormat::simple(font.clone(), v.text_color()));
+                    if !set.is_empty() {
+                        title.append(&set, 10.0, egui::TextFormat::simple(font, v.weak_text_color()));
+                    }
+                    egui::CollapsingHeader::new(title).id_salt(("profile", id, section.title())).show(ui, |ui| {
+                        fields(ui, section.title(), &mut |ui| form.section_ui(ui, section, &others, &tunnels));
+                        if section == Section::Network {
+                            form.forwards_ui(ui);
+                        }
+                    });
+                }
             });
+            if is_open || !through.is_empty() {
+                let mut notes = Vec::new();
+                if is_open {
+                    notes.push("It is open now: a new address, login or route is used when it reconnects.".to_string());
+                }
+                if !through.is_empty() {
+                    let names: Vec<&str> = through.iter().map(String::as_str).collect();
+                    let list = crate::identity::several(&names, 3);
+                    notes.push(format!("{list} go through this one, so changes here reach them too."));
+                }
+                ui.label(RichText::new(notes.join(" ")).weak());
+            }
             if !form.left_out.is_empty() {
                 ui.label(
                     RichText::new(format!("Not taken over from the command: {}", form.left_out.join(", ")))
                         .color(ui.visuals().warn_fg_color),
                 );
             }
-            if let Some(e) = &form.error {
+            if let Some((Field::Form, e)) = &form.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
             ui.add_space(4.0);
@@ -233,18 +342,22 @@ impl App {
         let profile = match form.finish() {
             Ok(p) => p,
             Err(e) => {
+                form.focus = Some(e.0);
                 form.error = Some(e);
                 return;
             }
         };
         if let Err(e) = self.profiles.upsert(profile.clone()) {
-            form.error = Some(sentence(&format!("{e:#}")));
+            form.error = Some((Field::Form, sentence(&format!("{e:#}"))));
             return;
         }
         let (forget, forget_sudo) = (form.forget_password, form.forget_sudo);
         // Open connections take the kind of terminal at once.
         for s in self.sessions.iter_mut().filter(|s| s.profile.id == profile.id) {
             s.profile.name = profile.name.clone();
+            s.profile.group = profile.group.clone();
+            s.profile.environment = profile.environment.clone();
+            s.profile.notes = profile.notes.clone();
             s.profile.lasting_terminals = profile.lasting_terminals;
             s.profile.lasting_offered = profile.lasting_offered;
             if profile.lasting_terminals {
@@ -284,6 +397,9 @@ impl ProfileForm {
     ) {
         let form = self;
         let focus = form.focus.take();
+        let wrong = |error: &Option<(Field, String)>, field: Field| {
+            error.as_ref().filter(|(f, _)| *f == field).map(|(_, e)| e.clone())
+        };
         {
             let p = &mut form.profile;
             ui.label("Type");
@@ -316,11 +432,13 @@ impl ProfileForm {
         let pasted = r.changed() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
         if r.changed() {
             form.left_out.clear();
+            form.error = None;
         }
         if pasted || r.lost_focus() {
             form.spread_host();
         }
         ui.end_row();
+        error_row(ui, wrong(&form.error, Field::Host));
         let p = &mut form.profile;
         ui.label(if p.rdp.is_some() { "Windows user" } else { "User" });
         let me = local_user();
@@ -333,8 +451,17 @@ impl ProfileForm {
         }));
         ui.end_row();
         ui.label("Port");
-        ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(60.0));
+        let r = ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(60.0));
+        if focus == Some(Field::Port) {
+            r.request_focus();
+        }
+        if r.changed() {
+            form.error = None;
+        }
         ui.end_row();
+        // As soon as it is wrong, not only on Save.
+        let bad = !form.port.trim().is_empty() && !form.port.trim().parse::<u16>().is_ok_and(|n| n > 0);
+        error_row(ui, wrong(&form.error, Field::Port).or(bad.then(|| PORT_RANGE.into())));
         if let Some(rd) = &mut p.rdp {
             ui.label("Through");
             ui.vertical(|ui| {
@@ -411,7 +538,7 @@ impl ProfileForm {
                     AuthMethod::Stored { id, name } => {
                         if stored.is_empty() {
                             ui.label(
-                                RichText::new("No stored keys yet: paste one in Tools → SSH keys.")
+                                RichText::new("No stored keys yet: paste one in Tools > SSH keys.")
                                     .small()
                                     .color(ui.visuals().warn_fg_color),
                             );
@@ -437,23 +564,12 @@ impl ProfileForm {
                     }
                     _ => {}
                 }
-                if matches!(p.auth, AuthMethod::Password | AuthMethod::Auto) {
-                    ui.checkbox(&mut p.sudo_uses_login_password, "Use the saved password for sudo too").on_hover_text(
-                        "Tried before asking for the sudo password. Leave off if they differ: \
-                                 a wrong sudo password is logged on the server.",
-                    );
-                }
-                if !form.is_new {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut form.forget_password, "Forget saved password");
-                        ui.checkbox(&mut form.forget_sudo, "Forget saved sudo password");
-                    });
-                }
             });
             ui.end_row();
+            error_row(ui, wrong(&form.error, Field::Auth));
         }
         ui.label("Name");
-        let shown = if p.host.trim().is_empty() { "what the list shows".into() } else { p.destination() };
+        let shown = if p.host.trim().is_empty() { "optional: what the list shows".into() } else { p.destination() };
         let r = ui.add(egui::TextEdit::singleline(&mut p.name).hint_text(shown));
         if focus == Some(Field::Name) {
             r.request_focus();
@@ -461,7 +577,9 @@ impl ProfileForm {
         ui.end_row();
         ui.label("Group");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut p.group).hint_text("Production").desired_width(200.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut p.group).hint_text("optional, e.g. Production").desired_width(200.0),
+            );
             egui::ComboBox::from_id_salt("groups").selected_text("…").width(30.0).show_ui(ui, |ui| {
                 for g in groups.iter().filter(|g| !g.is_empty()) {
                     if ui.selectable_label(false, g).clicked() {
@@ -471,75 +589,133 @@ impl ProfileForm {
             });
         });
         ui.end_row();
+        ui.label("Environment");
+        environment_ui(ui, p);
+        ui.end_row();
     }
 
-    /// What most connections leave alone.
-    fn more_ui(&mut self, ui: &mut egui::Ui, others: &[(ProfileId, String)], tunnels: &[(uuid::Uuid, String)]) {
+    fn section_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        section: Section,
+        others: &[(ProfileId, String)],
+        tunnels: &[(uuid::Uuid, String)],
+    ) {
+        let saved = self.saved.get().copied();
         let p = &mut self.profile;
-        if p.rdp.is_none() {
-            ui.label("Jump host");
-            let current = p
-                .jump
-                .and_then(|j| others.iter().find(|(id, _)| *id == j))
-                .map(|(_, n)| n.clone())
-                .unwrap_or_else(|| "None (direct)".into());
-            egui::ComboBox::from_id_salt("jump").selected_text(current).show_ui(ui, |ui| {
-                ui.selectable_value(&mut p.jump, None, "None (direct)");
-                for (id, name) in others {
-                    ui.selectable_value(&mut p.jump, Some(*id), name);
+        match section {
+            Section::SignIn => {
+                if !self.is_new {
+                    ui.label("Saved");
+                    ui.vertical(|ui| {
+                        let Some((password, sudo)) = saved else {
+                            ui.label(RichText::new("Looking in the system keychain…").weak());
+                            return;
+                        };
+                        if !password && !sudo {
+                            ui.label(RichText::new("No passwords: they are asked for when needed.").weak());
+                        }
+                        if password {
+                            ui.checkbox(&mut self.forget_password, "Forget the saved login password");
+                        }
+                        if sudo {
+                            ui.checkbox(&mut self.forget_sudo, "Forget the saved sudo password");
+                        }
+                    });
+                    ui.end_row();
                 }
-            });
-            ui.end_row();
-            ui.label("Start folder");
-            ui.add(egui::TextEdit::singleline(&mut p.start_dir).hint_text("home directory"));
-            ui.end_row();
-            ui.label("Startup command");
-            ui.add(egui::TextEdit::singleline(&mut p.startup_command).hint_text("e.g. sudo -i, or cd /var/www"))
-                .on_hover_text("Typed into each new terminal after login");
-            ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut p.follow_terminal, "File browser follows the terminal's folder").on_hover_text(
-                    "After each command the browser moves to the terminal's current folder (bash and zsh, or shells that report it themselves)",
+                if matches!(p.auth, AuthMethod::Password | AuthMethod::Auto) {
+                    ui.label("sudo");
+                    ui.checkbox(&mut p.sudo_uses_login_password, "Try the saved login password for sudo")
+                        .on_hover_text(
+                            "Before asking for the sudo password. Leave off if they differ: a wrong sudo password is \
+                         logged on the server.",
+                        );
+                    ui.end_row();
+                }
+                ui.label("Agent");
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut p.forward_agent, "Forward my SSH agent (ssh -A)").on_hover_text(
+                        "Lets programs on this server use your keys, e.g. git pull. Only for servers you trust.",
+                    );
+                    if p.forward_agent {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "While you are connected, anyone with root there can use your keys.",
+                        );
+                    }
+                });
+                ui.end_row();
+            }
+            Section::Network => {
+                if p.rdp.is_none() {
+                    ui.label("Jump host");
+                    let current = p
+                        .jump
+                        .and_then(|j| others.iter().find(|(id, _)| *id == j))
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| "None (direct)".into());
+                    egui::ComboBox::from_id_salt("jump").selected_text(current).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.jump, None, "None (direct)");
+                        for (id, name) in others {
+                            ui.selectable_value(&mut p.jump, Some(*id), name);
+                        }
+                    });
+                    ui.end_row();
+                }
+                ui.label("Proxy");
+                proxy_editor(ui, &mut p.proxy, tunnels);
+                ui.end_row();
+                if p.rdp.is_none() {
+                    ui.label("Keepalive");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut p.keepalive_secs).range(0..=3600).suffix(" s"));
+                        ui.label(RichText::new("0 = off. Keeps idle sessions open through firewalls.").weak());
+                    });
+                    ui.end_row();
+                    ui.label("Compression");
+                    ui.checkbox(&mut p.compression, "Compress the connection (ssh -C)").on_hover_text(
+                        "Helps with text and logs over a slow link. Costs CPU on both ends and does nothing \
+                         for files that are already compressed (images, archives).",
+                    );
+                    ui.end_row();
+                }
+            }
+            Section::Terminal => {
+                ui.label("Startup command");
+                ui.add(egui::TextEdit::singleline(&mut p.startup_command).hint_text("e.g. sudo -i, or cd /var/www"))
+                    .on_hover_text("Typed into each new terminal after login");
+                ui.end_row();
+                ui.label("Lasting");
+                ui.checkbox(&mut p.lasting_terminals, "Terminals keep running if the connection drops").on_hover_text(
+                    "Terminals run in tmux (or screen) on the server: what runs in them keeps going while the \
+                     connection is down, and they come back when it reconnects, even after restarting MalasDoh. \
+                     Closing a tab leaves its terminal running; end it from the terminal menu, or type exit. Where \
+                     the server has neither tmux nor screen, terminals are ordinary ones.",
                 );
-            ui.end_row();
-            ui.label("");
-            ui.checkbox(&mut p.lasting_terminals, "Terminals keep running if the connection drops").on_hover_text(
-                    "Terminals run in tmux (or screen) on the server: what runs in them keeps going while the connection is down, and they come back when it reconnects, even after restarting MalasDoh. Closing a tab leaves its terminal running; end it from the terminal menu, or type exit. Where the server has neither tmux nor screen, terminals are ordinary ones.",
+                ui.end_row();
+            }
+            Section::Files => {
+                ui.label("Start folder");
+                ui.add(egui::TextEdit::singleline(&mut p.start_dir).hint_text("home directory"));
+                ui.end_row();
+                ui.label("Follow");
+                ui.checkbox(&mut p.follow_terminal, "The file list follows the terminal's folder").on_hover_text(
+                    "After each command the list moves to the terminal's folder (bash and zsh, or shells that \
+                     report it themselves)",
                 );
-            ui.end_row();
-            ui.label("Backups");
-            ui.checkbox(&mut p.remote_backup, "Also keep a .bak copy next to edited files on the server");
-            ui.end_row();
+                ui.end_row();
+                ui.label("Backups");
+                ui.checkbox(&mut p.remote_backup, "Also keep a .bak copy next to edited files on the server")
+                    .on_hover_text("Besides the backups MalasDoh always keeps on this computer");
+                ui.end_row();
+            }
+            Section::Notes => {
+                ui.label("Notes");
+                ui.add(egui::TextEdit::multiline(&mut p.notes).id(egui::Id::new("profile-notes")).desired_rows(2));
+                ui.end_row();
+            }
         }
-        // A Remote Desktop route through a server needs no proxy of its own.
-        if p.rdp.as_ref().is_none_or(|r| r.via.is_none() && p.teleport.is_none()) {
-            ui.label("Proxy");
-            proxy_editor(ui, &mut p.proxy, tunnels);
-            ui.end_row();
-        }
-        if p.rdp.is_none() {
-            ui.label("Keepalive");
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut p.keepalive_secs).range(0..=3600).suffix(" s"));
-                ui.label(RichText::new("0 = off. Keeps idle sessions open through firewalls.").weak());
-            });
-            ui.end_row();
-            ui.label("Compression");
-            ui.checkbox(&mut p.compression, "Compress the connection (ssh -C)").on_hover_text(
-                "Helps with text and logs over a slow link. Costs CPU on both ends and does nothing \
-                     for files that are already compressed (images, archives).",
-            );
-            ui.end_row();
-            ui.label("Agent");
-            ui.checkbox(&mut p.forward_agent, "Forward my SSH agent (ssh -A)").on_hover_text(
-                "Lets programs on this server use your keys, e.g. git pull. Only for servers you trust: \
-                     while you are connected, anyone with root there can use your keys too.",
-            );
-            ui.end_row();
-        }
-        ui.label("Notes");
-        ui.add(egui::TextEdit::multiline(&mut p.notes).id(egui::Id::new("profile-notes")).desired_rows(2));
-        ui.end_row();
     }
 
     fn forwards_ui(&mut self, ui: &mut egui::Ui) {
@@ -571,6 +747,54 @@ impl ProfileForm {
                 }
             },
         );
+    }
+}
+
+/// What is wrong with the field above.
+fn error_row(ui: &mut egui::Ui, error: Option<String>) {
+    if let Some(e) = error {
+        ui.label("");
+        ui.colored_label(ui.visuals().error_fg_color, e);
+        ui.end_row();
+    }
+}
+
+/// What the server is for: from its group, or set here.
+fn environment_ui(ui: &mut egui::Ui, p: &mut Profile) {
+    use malasdoh_core::environment::{Environment, LABELS};
+    ui.horizontal(|ui| {
+        let from_group = match Environment::of_group(&p.group) {
+            Some(e) => format!("{} (from the group)", e.label),
+            None => "Not set".into(),
+        };
+        let own = p.environment.as_deref().is_some_and(|e| !e.is_empty() && !LABELS.contains(&e));
+        let current = match p.environment.as_deref() {
+            None => from_group.clone(),
+            Some("") => "None".into(),
+            Some(_) if own => "Another label".into(),
+            Some(e) => e.into(),
+        };
+        egui::ComboBox::from_id_salt("environment").selected_text(current).width(180.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut p.environment, None, from_group);
+            for l in LABELS {
+                ui.selectable_value(&mut p.environment, Some(l.to_string()), *l);
+            }
+            if ui.selectable_label(own, "Another label…").clicked() && !own {
+                p.environment = Some("Custom".into());
+            }
+            ui.selectable_value(&mut p.environment, Some(String::new()), "None");
+        });
+        if own && let Some(label) = &mut p.environment {
+            ui.add(egui::TextEdit::singleline(label).desired_width(110.0));
+        }
+        if let Some(e) = p.environment() {
+            crate::identity::small_badge(ui, &e);
+        }
+    });
+    if p.is_production() {
+        ui.end_row();
+        ui.label("");
+        ui.label(RichText::new("Saving there takes Ctrl+Enter or a click, and deleting always asks.").weak().small());
     }
 }
 
@@ -663,11 +887,11 @@ mod tests {
     #[test]
     fn a_pasted_command_fills_the_fields() {
         let mut f = ProfileForm::new(Profile::default(), true);
-        assert!(f.more == Some(false) && f.focus == Some(Field::Host));
+        assert!(f.focus == Some(Field::Host));
         f.profile.host = "ssh -A -J bastion -p 2222 root@web".into();
         f.spread_host();
         assert_eq!((f.profile.host.as_str(), f.profile.user.as_str(), f.port.as_str()), ("web", "root", "2222"));
-        assert!(f.more == Some(true), "agent forwarding is under More options");
+        assert_eq!(Section::SignIn.summary(&f.profile, &[]), "agent forwarded");
         assert_eq!(f.left_out, ["-J bastion"]);
         // Done once: a second look at the plain host changes nothing.
         f.spread_host();
@@ -681,15 +905,32 @@ mod tests {
         let p = f.finish().unwrap();
         assert_eq!((p.host.as_str(), p.user.as_str(), p.port), ("web", "root", 2222));
         f.port = "0".into();
-        assert!(f.finish().is_err());
+        assert_eq!(f.finish().unwrap_err().0, Field::Port);
+        f.port = "22".into();
+        f.profile.host = "  ".into();
+        assert_eq!(f.finish().unwrap_err().0, Field::Host);
     }
 
     #[test]
-    fn more_options_open_when_one_is_set() {
-        let p = Profile { host: "web".into(), user: "root".into(), name: "web".into(), ..Default::default() };
-        assert!(!has_more(&p));
-        assert!(has_more(&Profile { notes: "x".into(), ..p.clone() }));
-        assert!(has_more(&Profile { keepalive_secs: 0, ..p }));
+    fn closed_sections_say_what_is_set_in_them() {
+        let bastion = ProfileId::new();
+        let others = [(bastion, "bastion".to_string())];
+        let p = Profile { host: "web".into(), ..Default::default() };
+        assert!(Section::ALL.iter().all(|s| s.summary(&p, &others).is_empty()));
+        let p = Profile {
+            jump: Some(bastion),
+            proxy: malasdoh_core::proxy::Proxy::Command { command: "nc --password hunter2 %h".into() },
+            keepalive_secs: 0,
+            start_dir: "/srv".into(),
+            ..p
+        };
+        let net = Section::Network.summary(&p, &others);
+        assert_eq!(net, "through bastion, proxy command, keepalive changed");
+        assert_eq!(Section::Files.summary(&p, &others), "starts in /srv");
+        // A Remote Desktop has no terminal or files.
+        let rdp = Profile { rdp: Some(Default::default()), ..Default::default() };
+        let has: Vec<_> = Section::ALL.into_iter().filter(|s| s.applies(&rdp)).collect();
+        assert_eq!(has, [Section::Network, Section::Notes]);
     }
 
     #[test]

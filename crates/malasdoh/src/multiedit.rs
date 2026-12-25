@@ -208,6 +208,10 @@ impl MultiEdit {
         }
     }
 
+    pub fn saving(&self) -> bool {
+        self.saving
+    }
+
     fn busy(&self) -> bool {
         self.loading || self.saving || self.hosts.iter().any(|h| matches!(h.check, Check::Waiting))
     }

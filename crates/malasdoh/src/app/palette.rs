@@ -1,0 +1,432 @@
+//! Everything the menus do, each with its name and keys in one place; and
+//! the command search (Ctrl+Shift+P) over those, the open tabs and files,
+//! the saved connections and the snippets.
+
+use egui::{Key, Modifiers, RichText};
+use malasdoh_core::profile::{Profile, ProfileId};
+
+use super::form::ProfileForm;
+use super::{App, tabs};
+use crate::bridge::SessionId;
+use crate::session::{ConnState, Pane};
+use crate::snippets::Use;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Cmd {
+    NewConnection,
+    FindConnection,
+    Commands,
+    ImportSshConfig,
+    ImportPutty,
+    ImportWinScp,
+    Export,
+    Import,
+    Teleport,
+    WireGuard,
+    Settings,
+    Quit,
+    Connections,
+    Files,
+    LocalFiles,
+    Split,
+    Maximise,
+    LargerText,
+    SmallerText,
+    NewTerminal,
+    CloseTab,
+    Forwards,
+    Reconnect,
+    Disconnect,
+    CloseConnection,
+    EditConnection,
+    FindFiles,
+    Sync,
+    Patch,
+    Root,
+    RunOnMany,
+    EditOnMany,
+    TypeIntoMany,
+    Snippets,
+    Keys,
+    Journal,
+    Help,
+    // Not in a menu: one per thing it goes to.
+    Open(ProfileId),
+    ShowTab(SessionId),
+    ShowPane(SessionId, Pane),
+    Snippet(usize),
+}
+
+/// Name, keys, and what it does if the name leaves that open.
+type Info = (&'static str, &'static str, &'static str);
+
+impl Cmd {
+    fn info(self) -> Info {
+        match self {
+            Cmd::NewConnection => ("New connection…", "Ctrl+N", ""),
+            Cmd::FindConnection => ("Find a connection…", "Ctrl+K", ""),
+            Cmd::Commands => ("All commands…", "Ctrl+Shift+P", "Search commands, open tabs and files, and connections"),
+            Cmd::ImportSshConfig => ("Import from ~/.ssh/config", "", ""),
+            Cmd::ImportPutty => ("Import from PuTTY", "", ""),
+            Cmd::ImportWinScp => ("Import from WinSCP", "", "Its registry settings or WinSCP.ini"),
+            Cmd::Export => ("Export connections…", "", "To one file, encrypted with a passphrase"),
+            Cmd::Import => ("Import a MalasDoh export…", "", ""),
+            Cmd::Teleport => ("Teleport…", "", "Log in to a Teleport cluster and use its servers"),
+            Cmd::WireGuard => {
+                ("WireGuard…", "", "Reach servers through a WireGuard tunnel of MalasDoh's own (no install, no admin)")
+            }
+            Cmd::Settings => ("Settings…", "", ""),
+            Cmd::Quit => ("Quit", "", ""),
+            Cmd::Connections => ("Connection list", "", "Show or hide it"),
+            Cmd::Files => ("Server's files", "", "Show or hide the file list"),
+            Cmd::LocalFiles => ("This computer's files", "", "Show or hide them beside the server's"),
+            Cmd::Split => ("Split", "", "Two terminals or files side by side"),
+            Cmd::Maximise => ("Maximise", "Ctrl+Shift+M", "Only the terminal or file, and back"),
+            Cmd::LargerText => ("Larger terminal and editor text", "", ""),
+            Cmd::SmallerText => ("Smaller terminal and editor text", "", ""),
+            Cmd::NewTerminal => ("New terminal", "Ctrl+Shift+T", ""),
+            Cmd::CloseTab => ("Close this terminal or file", "Ctrl+Shift+W", ""),
+            Cmd::Forwards => ("Port forwards…", "", "-L, -R and SOCKS"),
+            Cmd::Reconnect => ("Reconnect", "", ""),
+            Cmd::Disconnect => ("Disconnect", "", ""),
+            Cmd::CloseConnection => ("Close this connection", "", ""),
+            Cmd::EditConnection => ("Edit this connection…", "", ""),
+            Cmd::FindFiles => ("Find files on the server…", "", "By name or contents"),
+            Cmd::Sync => ("Sync with a folder on this computer…", "", ""),
+            Cmd::Patch => ("Apply a patch…", "", ""),
+            Cmd::Root => ("Browse files as root…", "", "With sudo; again to stop"),
+            Cmd::RunOnMany => ("Run a command on many servers…", "", ""),
+            Cmd::EditOnMany => {
+                ("Edit a file on many servers…", "", "Change it once, see what it does on each server, then save")
+            }
+            Cmd::TypeIntoMany => {
+                ("Type into several terminals…", "", "What you type in one also goes to the servers you tick")
+            }
+            Cmd::Snippets => ("Edit snippets…", "", "Commands you use often"),
+            Cmd::Keys => ("SSH keys…", "", "Make a key, and put it on a server (like ssh-copy-id)"),
+            Cmd::Journal => ("Change history…", "", "Every file saved from MalasDoh, with what changed"),
+            Cmd::Help => ("Keyboard shortcuts…", "F1", ""),
+            Cmd::Open(_) | Cmd::ShowTab(_) | Cmd::ShowPane(..) | Cmd::Snippet(_) => ("", "", ""),
+        }
+    }
+}
+
+/// Every command with a fixed name, in the order of an empty search.
+const ALL: &[Cmd] = &[
+    Cmd::NewTerminal,
+    Cmd::Maximise,
+    Cmd::Split,
+    Cmd::Files,
+    Cmd::LocalFiles,
+    Cmd::Connections,
+    Cmd::FindFiles,
+    Cmd::Sync,
+    Cmd::Patch,
+    Cmd::Root,
+    Cmd::Forwards,
+    Cmd::CloseTab,
+    Cmd::EditConnection,
+    Cmd::Reconnect,
+    Cmd::Disconnect,
+    Cmd::CloseConnection,
+    Cmd::NewConnection,
+    Cmd::RunOnMany,
+    Cmd::EditOnMany,
+    Cmd::TypeIntoMany,
+    Cmd::Snippets,
+    Cmd::Keys,
+    Cmd::Journal,
+    Cmd::LargerText,
+    Cmd::SmallerText,
+    Cmd::ImportSshConfig,
+    Cmd::ImportPutty,
+    Cmd::ImportWinScp,
+    Cmd::Import,
+    Cmd::Export,
+    Cmd::Teleport,
+    Cmd::WireGuard,
+    Cmd::Settings,
+    Cmd::Help,
+    Cmd::Quit,
+];
+
+/// The search box, while it is open.
+#[derive(Default)]
+pub(super) struct Palette {
+    text: String,
+    at: usize,
+}
+
+struct Item {
+    cmd: Cmd,
+    name: String,
+    /// On the right: its keys, or what kind of thing it is.
+    side: String,
+}
+
+/// How well `name` answers `text`: every word has to be in it; lower is
+/// better, with names that start with the text first.
+fn rank(name: &str, side: &str, text: &str) -> Option<usize> {
+    let (name, text) = (name.to_lowercase(), text.trim().to_lowercase());
+    let all = format!("{name} {}", side.to_lowercase());
+    if !text.split_whitespace().all(|w| all.contains(w)) {
+        return None;
+    }
+    Some(if name.starts_with(&text) {
+        0
+    } else if name.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && w.starts_with(&text)) {
+        1
+    } else if name.contains(&text) {
+        2
+    } else {
+        3
+    })
+}
+
+impl App {
+    /// A menu row for `cmd`.
+    pub(super) fn item(&mut self, ui: &mut egui::Ui, cmd: Cmd) {
+        let (name, keys, hint) = cmd.info();
+        let r = ui.add_enabled(self.can(cmd), egui::Button::new(name).shortcut_text(keys));
+        let r = if hint.is_empty() { r } else { r.on_hover_text(hint) };
+        if r.clicked() {
+            self.run(ui.ctx(), cmd);
+            ui.close();
+        }
+    }
+
+    /// Whether it makes sense now.
+    fn can(&self, cmd: Cmd) -> bool {
+        let s = self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id));
+        let up = s.is_some_and(|s| s.state == ConnState::Connected);
+        match cmd {
+            Cmd::NewTerminal | Cmd::FindFiles | Cmd::Sync | Cmd::Patch | Cmd::Root | Cmd::Disconnect => up,
+            Cmd::Split | Cmd::CloseTab => s.is_some_and(|s| s.active.is_some()),
+            Cmd::Maximise | Cmd::Files | Cmd::LocalFiles => s.is_some() && !self.compact,
+            Cmd::Forwards | Cmd::CloseConnection | Cmd::EditConnection => s.is_some(),
+            Cmd::Reconnect => s.is_some_and(|s| matches!(s.state, ConnState::Failed { .. } | ConnState::Disconnected)),
+            Cmd::TypeIntoMany => self.sessions.iter().filter(|s| s.state == ConnState::Connected).count() > 1,
+            _ => true,
+        }
+    }
+
+    pub(super) fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        let (shared, settings) = (self.shared.clone(), self.settings.clone());
+        let active = self.active;
+        let session = active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id));
+        use crate::browser::Action as A;
+        match cmd {
+            Cmd::NewConnection => self.form = Some(ProfileForm::new(Profile::default(), true)),
+            Cmd::FindConnection => {
+                self.layout.maximised = false;
+                self.layout.show_connections = true;
+                let end = self.filter.chars().count();
+                crate::shortcut::focus_select(ctx, egui::Id::new(super::shortcuts::SEARCH_ID), end);
+            }
+            Cmd::Commands => self.palette = Some(Palette::default()),
+            Cmd::ImportSshConfig => self.import_ssh_config(),
+            Cmd::ImportPutty => self.add_imported(malasdoh_core::import::putty(), "PuTTY"),
+            Cmd::ImportWinScp => self.add_imported(malasdoh_core::import::winscp(), "WinSCP"),
+            Cmd::Export => self.start_export(),
+            Cmd::Import => self.start_import(),
+            Cmd::Teleport => self.teleport_win.open = true,
+            Cmd::WireGuard => self.wg_win.open = true,
+            Cmd::Settings => self.show_settings = true,
+            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::Connections => {
+                self.layout.show_connections = self.layout.maximised || !self.layout.show_connections;
+                self.layout.maximised = false;
+            }
+            Cmd::Files => {
+                self.layout.show_files = self.layout.maximised || !self.layout.show_files;
+                self.layout.maximised = false;
+            }
+            Cmd::LocalFiles => {
+                let Some(s) = session else { return };
+                match s.local.take() {
+                    Some(l) if !self.layout.maximised => self.last_local_dir = Some(l.path),
+                    Some(l) => s.local = Some(l),
+                    None => s.local = Some(crate::local::LocalBrowser::new(self.last_local_dir.clone())),
+                }
+                self.layout.maximised = false;
+            }
+            Cmd::Split => session.into_iter().for_each(|s| s.toggle_split(&shared, &settings)),
+            Cmd::Maximise => {
+                self.layout.maximised = !self.layout.maximised;
+                session.into_iter().for_each(|s| s.focus_active());
+            }
+            Cmd::LargerText | Cmd::SmallerText => {
+                let step = if cmd == Cmd::LargerText { 1.0 } else { -1.0 };
+                for size in [&mut self.settings.terminal_font_size, &mut self.settings.editor_font_size] {
+                    *size = (*size + step).clamp(8.0, 32.0);
+                }
+                if let Err(e) = self.settings.save(&self.shared.paths.settings_file()) {
+                    self.notify(format!("Could not save settings: {e:#}"), true);
+                }
+            }
+            Cmd::NewTerminal => session.into_iter().for_each(|s| s.open_terminal(&shared, &settings)),
+            Cmd::CloseTab => session.into_iter().for_each(|s| s.close_active()),
+            Cmd::Forwards => session.into_iter().for_each(|s| s.forwards.open = !s.forwards.open),
+            Cmd::FindFiles => session.into_iter().for_each(|s| s.browser_action(A::OpenFind, &shared, &settings)),
+            Cmd::Sync => session.into_iter().for_each(|s| s.browser_action(A::OpenSync, &shared, &settings)),
+            Cmd::Patch => session.into_iter().for_each(|s| s.browser_action(A::OpenPatch, &shared, &settings)),
+            Cmd::Root => session.into_iter().for_each(|s| s.toggle_root(&shared)),
+            Cmd::Reconnect => active.into_iter().for_each(|id| self.tab_act(tabs::Act::Reconnect(id))),
+            Cmd::Disconnect => active.into_iter().for_each(|id| self.tab_act(tabs::Act::Disconnect(id))),
+            Cmd::CloseConnection => active.into_iter().for_each(|id| self.tab_act(tabs::Act::Close(id))),
+            Cmd::EditConnection => active.into_iter().for_each(|id| self.tab_act(tabs::Act::Edit(id))),
+            Cmd::RunOnMany => self.multi.open = true,
+            Cmd::EditOnMany => self.multi_edit.open = true,
+            // Only the one in front: the others are for you to add.
+            Cmd::TypeIntoMany => self.broadcast = Some(active.into_iter().collect()),
+            Cmd::Snippets => self.show_snippets = true,
+            Cmd::Keys => self.keys_win.show(self.active),
+            Cmd::Journal => self.journal_win.show(&self.journal, None),
+            Cmd::Help => self.show_keys_help = true,
+            Cmd::Open(id) => self.open(id),
+            Cmd::ShowTab(id) => self.tab_act(tabs::Act::Show(id)),
+            Cmd::ShowPane(id, pane) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                    s.show_pane(pane);
+                }
+                self.tab_act(tabs::Act::Show(id));
+            }
+            Cmd::Snippet(i) => {
+                if let Some(sn) = self.snippets.snippets.get(i).cloned() {
+                    let profile = session.map(|s| s.profile.id);
+                    self.use_snippet(active, profile, sn, Use::Insert, Vec::new());
+                }
+            }
+        }
+    }
+
+    /// What `text` finds, best first.
+    fn found(&self, text: &str) -> Vec<Item> {
+        let mut all: Vec<(usize, Item)> = Vec::new();
+        let mut add = |cmd: Cmd, name: String, side: String, more: &str| {
+            if let Some(r) = rank(&name, &format!("{side} {more}"), text) {
+                all.push((r, Item { cmd, name, side }));
+            }
+        };
+        for s in &self.sessions {
+            let on = s.profile.display_name();
+            if self.active != Some(s.id) {
+                add(Cmd::ShowTab(s.id), on.clone(), "open connection".into(), &s.profile.destination());
+            }
+            for (pane, name) in s.panes() {
+                if self.active != Some(s.id) || s.active != Some(pane) {
+                    add(Cmd::ShowPane(s.id, pane), name, format!("open on {on}"), "");
+                }
+            }
+        }
+        for &c in ALL.iter().filter(|c| self.can(**c)) {
+            let (name, keys, hint) = c.info();
+            add(c, name.into(), keys.into(), hint);
+        }
+        // With nothing typed, a long list of these would bury the rest.
+        if !text.trim().is_empty() {
+            for p in &self.profiles.profiles {
+                if !self.sessions.iter().any(|s| s.profile.id == p.id) {
+                    let env = p.environment().map(|e| format!("{} · ", e.label)).unwrap_or_default();
+                    let more = format!("connect {} {}", p.group, p.notes);
+                    add(Cmd::Open(p.id), p.display_name(), format!("{env}{}", p.destination()), &more);
+                }
+            }
+            if self.active.is_some() {
+                for (i, s) in self.snippets.snippets.iter().enumerate() {
+                    add(Cmd::Snippet(i), format!("Type snippet: {}", s.name), String::new(), &s.command);
+                }
+            }
+        }
+        all.sort_by_key(|(r, _)| *r);
+        all.into_iter().map(|(_, i)| i).collect()
+    }
+
+    pub(super) fn palette_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.palette.take() else { return };
+        let found = self.found(&p.text);
+        let mut chosen = None;
+        let mut close = false;
+        let width = (ctx.content_rect().width() - 32.0).min(600.0);
+        let area = egui::Modal::default_area(egui::Id::new("commands"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0));
+        let shown = egui::Modal::new(egui::Id::new("commands")).area(area).show(ctx, |ui| {
+            ui.set_width(width);
+            let step = ui.input_mut(|i| {
+                let down = i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as isize;
+                down - i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize
+            });
+            let enter = crate::dlg::enter(ui, false);
+            close = crate::dlg::escape(ui);
+            let id = ui.id().with("text");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut p.text)
+                    .id(id)
+                    .hint_text("A command, an open file, or a connection")
+                    .desired_width(f32::INFINITY),
+            );
+            r.request_focus();
+            if r.changed() {
+                p.at = 0;
+            }
+            let last = found.len().saturating_sub(1);
+            p.at = p.at.min(last).saturating_add_signed(step).min(last);
+            ui.add_space(4.0);
+            if found.is_empty() {
+                ui.label(RichText::new("Nothing matches.").weak());
+            }
+            egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    for (i, it) in found.iter().enumerate() {
+                        let b = egui::Button::selectable(i == p.at, &it.name)
+                            .right_text(RichText::new(&it.side).weak())
+                            .truncate();
+                        let r = ui.add(b);
+                        if i == p.at && step != 0 {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() || (enter && i == p.at) {
+                            chosen = Some(it.cmd);
+                        }
+                    }
+                });
+            });
+        });
+        match chosen {
+            Some(cmd) => self.run(ctx, cmd),
+            None if close || shown.should_close() => {}
+            None => self.palette = Some(p),
+        }
+        if self.palette.is_none() && !matches!(chosen, Some(Cmd::FindConnection)) {
+            // Back to the terminal or file, which had the keyboard before.
+            if let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
+                s.focus_active();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_start_with_the_text_come_first() {
+        let r = |name: &str, text: &str| rank(name, "", text);
+        assert_eq!(r("Split", "sp"), Some(0));
+        assert_eq!(r("Edit snippets…", "sn"), Some(1));
+        assert_eq!(r("Edit snippets…", "nipp"), Some(2));
+        assert_eq!(r("Edit a file on many servers…", "many edit"), Some(3));
+        assert_eq!(r("Split", "splat"), None);
+        assert_eq!(rank("web-1", "Production · root@10.0.0.1", "prod web"), Some(3));
+    }
+
+    #[test]
+    fn every_command_has_a_name_of_its_own() {
+        let mut names: Vec<&str> = ALL.iter().map(|c| c.info().0).collect();
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert!(names.len() == n && !names.contains(&""));
+    }
+}

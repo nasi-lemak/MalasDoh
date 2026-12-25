@@ -15,6 +15,8 @@ pub struct TermOptions {
     pub copy_on_select: bool,
     /// Ask before pasting several lines into a shell, where each would run.
     pub confirm_paste: bool,
+    /// Right click opens a menu, rather than copying or pasting at once.
+    pub right_click_menu: bool,
     /// A touch screen: a swipe scrolls, a long press selects, and the
     /// on-screen keyboard is asked for while the terminal has focus.
     pub touch: bool,
@@ -617,7 +619,7 @@ impl Terminal {
             }
             // Right click copies a selection, or pastes when there is none
             // (PuTTY style); middle click pastes.
-            if response.secondary_clicked() {
+            if response.secondary_clicked() && !opts.right_click_menu {
                 match self.selected_text() {
                     Some(t) => {
                         ui.ctx().copy_text(t);
@@ -669,6 +671,12 @@ impl Terminal {
             }
         }
 
+        // The menu, instead of copying and pasting straight away (Settings).
+        // Programs that use the mouse get the click, unless Shift is held.
+        if opts.right_click_menu && !touch && !reporting {
+            response.context_menu(|ui| self.menu_ui(ui, &mut out));
+        }
+
         // Keys typed into a dialog or menu must not also reach the shell.
         let blocked = ui.ctx().memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx());
         if focused && !blocked {
@@ -678,6 +686,11 @@ impl Terminal {
 
         let top = self.top_line();
         self.paint(ui, rect, &font, cell_w, cell_h, focused, top);
+        if focused && !opts.compact {
+            // What is typed goes here.
+            let line = Stroke::new(1.0, crate::look::sem(ui.ctx()).accent);
+            ui.painter().rect_stroke(outer, 0.0, line, egui::StrokeKind::Inside);
+        }
         if let Some((row, a, b, _)) = link {
             let y = rect.top() + (row as f32 + 1.0) * cell_h - 1.0;
             let x = |c: usize| rect.left() + c as f32 * cell_w;
@@ -749,6 +762,39 @@ impl Terminal {
         }
     }
 
+    /// What can be done with the terminal's text.
+    fn menu_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) {
+        let selected = self.selected_text();
+        let copy = egui::Button::new("Copy").shortcut_text("Ctrl+Shift+C");
+        if ui.add_enabled(selected.is_some(), copy).clicked()
+            && let Some(t) = selected
+        {
+            ui.ctx().copy_text(t);
+            self.selection = None;
+            ui.close();
+        }
+        if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+Shift+V")).clicked() {
+            // Asked for once the menu is gone: the terminal has the keyboard again.
+            self.take_focus = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            ui.close();
+        }
+        ui.separator();
+        if ui.add(egui::Button::new("Find…").shortcut_text("Ctrl+Shift+F")).clicked() {
+            self.open_search();
+            ui.close();
+        }
+        if ui.button("Copy everything").on_hover_text("All the lines still kept, with the scrollback").clicked() {
+            let (lines, _) = self.all_lines();
+            ui.ctx().copy_text(lines.join("\n").trim_end().to_string());
+            ui.close();
+        }
+        if self.log.is_none() && ui.button("Log to a file").clicked() {
+            out.start_log = true;
+            ui.close();
+        }
+    }
+
     fn paste_confirm_ui(&mut self, ctx: &egui::Context, id: egui::Id, out: &mut TerminalOutput) {
         let Some(text) = &self.pending_paste else { return };
         let lines: Vec<&str> = text.lines().collect();
@@ -764,7 +810,8 @@ impl Terminal {
                 }
             });
             ui.horizontal(|ui| {
-                if ui.button("Paste").clicked() {
+                let label = format!("Paste {} lines", lines.len());
+                if ui.add(crate::look::primary(ui, label)).clicked() {
                     result = Some(true);
                 }
                 if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {

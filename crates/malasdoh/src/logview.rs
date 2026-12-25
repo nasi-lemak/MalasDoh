@@ -48,7 +48,7 @@ impl LogView {
     }
 
     pub fn title(&self) -> String {
-        format!("📄 {}", malasdoh_core::sftp::file_name(&self.path))
+        malasdoh_core::sftp::file_name(&self.path).to_string()
     }
 
     pub fn push(&mut self, data: &[u8]) {

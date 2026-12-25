@@ -6,10 +6,13 @@ use crate::listsel::KeyAction;
 
 mod appearance;
 mod backup;
+mod bar;
 mod compact;
 mod form;
 mod keys;
 mod lasting;
+mod layout;
+mod palette;
 mod rdp;
 mod shortcuts;
 mod tabs;
@@ -30,6 +33,7 @@ use malasdoh_core::{AppPaths, ssh_config};
 
 use crate::bridge::{AppEvent, EventKind, Events, MULTI_RUN, Question, SessionId, SudoAnswer};
 use crate::compare::Compares;
+use crate::identity::Who;
 use crate::journal_ui::JournalWindow;
 use crate::keys_ui::KeysWindow;
 use crate::multiedit::MultiEdit;
@@ -40,6 +44,7 @@ use crate::settings::Settings;
 use crate::snippets::{self, Snippet, SnippetStore, Use};
 use form::ProfileForm;
 use malasdoh_core::journal::Journal;
+use palette::Cmd;
 
 pub struct App {
     shared: Shared,
@@ -73,7 +78,12 @@ pub struct App {
     pending_snippet: Option<PendingSnippet>,
     multi: MultiRun,
     multi_edit: MultiEdit,
-    show_sidebar: bool,
+    layout: layout::Layout,
+    /// When something was last typed in a terminal, an editor or a box.
+    last_typed: Option<Instant>,
+    /// The layout as last written.
+    layout_written: layout::Layout,
+    palette: Option<palette::Palette>,
     /// The window is narrow (a phone): one thing at a time, not side by side.
     compact: bool,
     /// Text for the field with this id, from the touch-screen Paste button.
@@ -124,6 +134,7 @@ pub struct App {
 
 /// The connections used lately, in the settings folder.
 const RECENT_FILE: &str = "recent.toml";
+const LAYOUT_FILE: &str = "layout.toml";
 
 /// "Copy to another server": what, from where, and to where.
 struct CrossCopy {
@@ -328,6 +339,14 @@ fn checks_ui(ui: &mut egui::Ui, rules: &mut Vec<ValidationRule>) {
 /// Text typed into the current question dialog.
 #[derive(Default)]
 struct AnswerState {
+    /// The question this answers: another one starts empty.
+    of: Option<(SessionId, String)>,
+    /// When it came up, or the last key typed before it was `ready`.
+    since: Option<Instant>,
+    /// Whether something was being typed when it came up.
+    typing: Option<bool>,
+    /// What is typed goes into its box.
+    ready: bool,
     secret: String,
     remember: bool,
     fields: Vec<String>,
@@ -382,6 +401,7 @@ impl App {
             wireguard: Arc::new(std::sync::RwLock::new(wg_store.configs())),
             stored_keys: Arc::new(std::sync::RwLock::new(key_store.map())),
         };
+        let layout = layout::Layout::load(&shared.paths.config_dir.join(LAYOUT_FILE));
         let recent = Recent::load(&shared.paths.config_dir.join(RECENT_FILE));
         let mut app = Self {
             shared,
@@ -411,7 +431,10 @@ impl App {
             pending_snippet: None,
             multi: MultiRun::default(),
             multi_edit: MultiEdit::default(),
-            show_sidebar: true,
+            layout: layout.clone(),
+            last_typed: None,
+            layout_written: layout,
+            palette: None,
             compact: false,
             paste_into: None,
             locked: false,
@@ -485,6 +508,13 @@ impl App {
     /// seconds; also called on exit.
     fn persist_session(&mut self) {
         self.last_persist = Instant::now();
+        // On a phone the list opens and closes all the time: not a choice.
+        if !self.compact && self.layout != self.layout_written {
+            self.layout_written = self.layout.clone();
+            if let Err(e) = self.layout.save(&self.shared.paths.config_dir.join(LAYOUT_FILE)) {
+                tracing::warn!("could not save the window layout: {e:#}");
+            }
+        }
         if !self.touched {
             return;
         }
@@ -646,135 +676,75 @@ impl App {
 
     fn menu_ui(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            if ui.selectable_label(self.show_sidebar, "☰").on_hover_text("Show or hide the connection list").clicked()
-            {
-                self.show_sidebar = !self.show_sidebar;
+            let list = self.layout.show_connections && !self.layout.maximised;
+            if ui.selectable_label(list, "☰").on_hover_text("Show or hide the connection list").clicked() {
+                self.run(ui.ctx(), Cmd::Connections);
             }
             ui.menu_button("Connection", |ui| {
-                if ui.add(egui::Button::new("New connection…").shortcut_text("Ctrl+N")).clicked() {
-                    self.form = Some(ProfileForm::new(Profile::default(), true));
-                    ui.close();
-                }
-                if ui.add(egui::Button::new("Find a connection…").shortcut_text("Ctrl+K")).clicked() {
-                    self.show_sidebar = true;
-                    crate::shortcut::focus_select(
-                        ui.ctx(),
-                        egui::Id::new(shortcuts::SEARCH_ID),
-                        self.filter.chars().count(),
-                    );
-                    ui.close();
-                }
-                if ui.button("Import from ~/.ssh/config").clicked() {
-                    self.import_ssh_config();
-                    ui.close();
-                }
-                if ui.button("Import from PuTTY").clicked() {
-                    let found = malasdoh_core::import::putty();
-                    self.add_imported(found, "PuTTY");
-                    ui.close();
-                }
-                if ui.button("Import from WinSCP").on_hover_text("Its registry settings or WinSCP.ini").clicked() {
-                    let found = malasdoh_core::import::winscp();
-                    self.add_imported(found, "WinSCP");
-                    ui.close();
-                }
-                if ui.button("Import a WinSCP.ini file…").clicked() || crate::dialogs::ready("winscp-ini") {
-                    if let Some(f) = crate::dialogs::FileDialog::new()
-                        .id("winscp-ini")
-                        .add_filter("WinSCP.ini", &["ini"])
-                        .pick_file()
-                    {
-                        let found = std::fs::read_to_string(&f)
-                            .map(|t| malasdoh_core::import::parse_winscp_ini(&t))
-                            .map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()));
-                        self.add_imported(found, "WinSCP.ini");
+                self.item(ui, Cmd::NewConnection);
+                self.item(ui, Cmd::FindConnection);
+                ui.separator();
+                self.item(ui, Cmd::EditConnection);
+                self.item(ui, Cmd::Reconnect);
+                self.item(ui, Cmd::Disconnect);
+                self.item(ui, Cmd::CloseConnection);
+                ui.separator();
+                ui.menu_button("Import", |ui| {
+                    self.item(ui, Cmd::ImportSshConfig);
+                    self.item(ui, Cmd::ImportPutty);
+                    self.item(ui, Cmd::ImportWinScp);
+                    if ui.button("Import a WinSCP.ini file…").clicked() {
+                        self.import_winscp_ini();
+                        ui.close();
                     }
-                    ui.close();
-                }
+                    self.item(ui, Cmd::Import);
+                });
+                self.item(ui, Cmd::Export);
                 ui.separator();
-                if ui.button("Export connections…").on_hover_text("To one passphrase-encrypted file").clicked() {
-                    self.start_export();
-                    ui.close();
-                }
-                if ui.button("Import connections…").on_hover_text("From a MalasDoh export").clicked() {
-                    self.start_import();
-                    ui.close();
-                }
+                self.item(ui, Cmd::Teleport);
+                self.item(ui, Cmd::WireGuard);
                 ui.separator();
-                if ui.button("Teleport…").on_hover_text("Log in to a Teleport cluster and use its servers").clicked()
-                {
-                    self.teleport_win.open = true;
-                    ui.close();
-                }
-                if ui
-                    .button("WireGuard…")
-                    .on_hover_text("Reach servers through a WireGuard tunnel of MalasDoh's own (no install, no admin)")
-                    .clicked()
-                {
-                    self.wg_win.open = true;
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Settings…").clicked() {
-                    self.show_settings = true;
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                self.item(ui, Cmd::Settings);
+                self.item(ui, Cmd::Quit);
             });
+            if crate::dialogs::ready("winscp-ini") {
+                self.import_winscp_ini();
+            }
+            if !self.compact {
+                ui.menu_button("View", |ui| {
+                    self.item(ui, Cmd::Commands);
+                    ui.separator();
+                    for c in [Cmd::Connections, Cmd::Files, Cmd::LocalFiles, Cmd::Split, Cmd::Maximise] {
+                        self.item(ui, c);
+                    }
+                    ui.separator();
+                    self.item(ui, Cmd::LargerText);
+                    self.item(ui, Cmd::SmallerText);
+                });
+            }
             ui.menu_button("Tools", |ui| {
-                if ui.button("Run on many hosts…").clicked() {
-                    self.multi.open = true;
-                    ui.close();
-                }
-                if ui
-                    .button("Edit a file on many servers…")
-                    .on_hover_text("Change it once, check what it does on each server, then save to all")
-                    .clicked()
-                {
-                    self.multi_edit.open = true;
-                    ui.close();
-                }
-                if ui.button("Snippets…").clicked() {
-                    self.show_snippets = true;
-                    ui.close();
-                }
-                if ui
-                    .button("Type into several terminals…")
-                    .on_hover_text("What you type in one terminal also goes to the other servers you pick")
-                    .clicked()
-                {
-                    self.broadcast =
-                        Some(self.sessions.iter().filter(|s| s.state == ConnState::Connected).map(|s| s.id).collect());
-                    ui.close();
-                }
-                if ui
-                    .button("SSH keys…")
-                    .on_hover_text("Make a key, and put it on a server (like ssh-copy-id)")
-                    .clicked()
-                {
-                    self.keys_win.show(self.active);
-                    ui.close();
-                }
-                if ui
-                    .button("Change journal…")
-                    .on_hover_text("Every file saved from MalasDoh, with what changed")
-                    .clicked()
-                {
-                    self.journal_win.show(&self.journal, None);
-                    ui.close();
-                }
+                self.item(ui, Cmd::RunOnMany);
+                self.item(ui, Cmd::EditOnMany);
+                self.item(ui, Cmd::TypeIntoMany);
                 ui.separator();
-                if ui.add(egui::Button::new("Keyboard shortcuts…").shortcut_text("F1")).clicked() {
-                    self.show_keys_help = true;
-                    ui.close();
-                }
+                self.item(ui, Cmd::Journal);
+                self.item(ui, Cmd::Snippets);
+                self.item(ui, Cmd::Keys);
+                ui.separator();
+                self.item(ui, Cmd::Help);
             });
             ui.separator();
             self.tabs_ui(ui);
         });
+    }
+
+    fn import_winscp_ini(&mut self) {
+        let picked = crate::dialogs::FileDialog::new().id("winscp-ini").add_filter("WinSCP.ini", &["ini"]).pick_file();
+        let Some(f) = picked else { return };
+        let found = std::fs::read_to_string(&f)
+            .map(|t| malasdoh_core::import::parse_winscp_ini(&t))
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()));
+        self.add_imported(found, "WinSCP.ini");
     }
 
     fn sidebar_ui(&mut self, ui: &mut egui::Ui) {
@@ -870,11 +840,7 @@ impl App {
                 let shown = egui::CollapsingHeader::new(title).default_open(true).show(ui, |ui| {
                     for p in members {
                         let rdp = p.rdp.is_some();
-                        let label = if rdp {
-                            format!("🖥 {} · RDP", p.display_name())
-                        } else {
-                            format!("🖥 {}", p.display_name())
-                        };
+                        let label = if rdp { format!("{} · RDP", p.display_name()) } else { p.display_name() };
                         let what = if rdp {
                             format!(
                                 "Remote Desktop to {}:{}{}",
@@ -890,9 +856,15 @@ impl App {
                         let open = self.sessions.iter().find(|s| s.profile.id == p.id);
                         let open_already = open.is_some();
                         let selected = self.side_sel.contains(&p.id);
-                        let status = open.map(|s| s.status_color(ui.ctx()));
-                        let job = crate::look::status_label(ui, status, &label, selected);
-                        let r = ui.selectable_label(selected, job).on_hover_text(format!(
+                        let status = open.map(|s| s.status_mark(ui.ctx()));
+                        let mut job = crate::look::status_label(ui, status, &label, selected);
+                        // Its own label only: most have their group's, which is
+                        // right above them.
+                        if let Some(e) = p.environment().filter(|_| p.environment.is_some()) {
+                            job.append(" ", 0.0, egui::TextFormat::default());
+                            crate::identity::append_short(ui, &mut job, &e);
+                        }
+                        let r = ui.add(egui::Button::selectable(selected, job).truncate()).on_hover_text(format!(
                             "{what}{}{}",
                             if open.is_some() { "\nOpen in a tab" } else { "" },
                             if p.notes.is_empty() { String::new() } else { format!("\n{}", p.notes) }
@@ -1045,6 +1017,7 @@ impl App {
 
         let compact = self.compact;
         let mut chosen_snippet = None;
+        let mut bar_act = None;
         if compact {
             // A phone: the server's files, this device's and the terminals
             // take turns.
@@ -1075,136 +1048,26 @@ impl App {
                 V::Local => s.local_ui(ui, &shared, &settings),
             }
         } else {
-            if s.local.is_some() {
-                egui::Panel::left(egui::Id::new(("local", s.id))).resizable(true).default_size(300.0).show(ui, |ui| {
+            bar_act = bar::identity_bar(ui, s, &self.layout, &self.snippets);
+            if s.local.is_some() && !self.layout.maximised {
+                layout::Layout::side(ui, "local-files", &mut self.layout.local, |ui| {
                     s.local_ui(ui, &shared, &settings);
                 });
             }
-            egui::Panel::left(egui::Id::new(("browser", s.id))).resizable(true).default_size(320.0).show(ui, |ui| {
-                // With this computer's files beside it, say which side is which.
-                if s.local.is_some() {
-                    ui.label(RichText::new(format!("Server: {}", s.profile.display_name())).strong());
-                }
-                s.files_ui(ui, &shared, &settings);
-            });
-        }
-        // Pane tabs: terminals, then open files.
-        if !compact {
+            if self.layout.show_files && !self.layout.maximised {
+                layout::Layout::side(ui, "server-files", &mut self.layout.files, |ui| {
+                    // With this computer's files beside it, say which side is which.
+                    if s.local.is_some() {
+                        ui.label(RichText::new(format!("Server: {}", s.profile.display_name())).strong());
+                    }
+                    s.files_ui(ui, &shared, &settings);
+                });
+            }
             // Clear of the line beside the file list.
             let room = ui.available_rect_before_wrap();
             let room = room.with_min_x(room.min.x + 8.0);
             let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(room));
-            ui.horizontal_wrapped(|ui| {
-                let mut close = None;
-                let mut activate = None;
-                for (n, t) in s.terms.iter().enumerate() {
-                    let label = if t.lasting.is_some() {
-                        format!("⟳ Terminal {}", n + 1)
-                    } else {
-                        format!("⌨ Terminal {}", n + 1)
-                    };
-                    let r = ui.selectable_label(s.active == Some(Pane::Term(t.id)), label);
-                    let r = match &t.lasting {
-                        Some(name) => r.on_hover_text(format!(
-                            "Lasting terminal ({name}): it keeps running on the server if the connection drops, \
-                         and comes back on reconnect. In tmux, scroll back with Ctrl+B then [ (q to leave)."
-                        )),
-                        None => r,
-                    };
-                    if r.clicked() {
-                        activate = Some(Pane::Term(t.id));
-                    }
-                    if r.middle_clicked()
-                        || (s.active == Some(Pane::Term(t.id))
-                            && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked())
-                    {
-                        close = Some(Pane::Term(t.id));
-                    }
-                }
-                for l in &s.logs {
-                    let r = ui.selectable_label(s.active == Some(Pane::Log(l.id)), l.title()).on_hover_text(&l.path);
-                    if r.clicked() {
-                        activate = Some(Pane::Log(l.id));
-                    }
-                    if r.middle_clicked()
-                        || (s.active == Some(Pane::Log(l.id))
-                            && ui.small_button("✖").on_hover_text("Stop following").clicked())
-                    {
-                        close = Some(Pane::Log(l.id));
-                    }
-                }
-                for e in &s.editors {
-                    let r = ui
-                        .selectable_label(s.active == Some(Pane::Editor(e.id)), format!("📝 {}", e.title()))
-                        .on_hover_text(&e.session.path);
-                    if r.clicked() {
-                        activate = Some(Pane::Editor(e.id));
-                    }
-                    if r.middle_clicked()
-                        || (s.active == Some(Pane::Editor(e.id))
-                            && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked())
-                    {
-                        close = Some(Pane::Editor(e.id));
-                    }
-                }
-                // Clicking the pane shown on the split side swaps the two.
-                if let Some(p) = activate {
-                    if s.split == Some(p) {
-                        s.split = s.active;
-                    }
-                    s.active = Some(p);
-                    s.focus_active();
-                }
-                if !compact
-                    && ui
-                        .selectable_label(s.split.is_some(), "Split")
-                        .on_hover_text("Two panes side by side: terminals, files or logs")
-                        .clicked()
-                {
-                    s.toggle_split(&shared, &settings);
-                }
-                if ui
-                    .selectable_label(s.local.is_some(), "🖥 Local files")
-                    .on_hover_text("Show this computer's files beside the server's")
-                    .clicked()
-                {
-                    match s.local.take() {
-                        Some(l) => self.last_local_dir = Some(l.path),
-                        None => s.local = Some(crate::local::LocalBrowser::new(self.last_local_dir.clone())),
-                    }
-                }
-                if s.state == ConnState::Connected {
-                    let kind = if s.profile.lasting_terminals {
-                        "New lasting terminal: it keeps running if the connection drops"
-                    } else {
-                        "New terminal"
-                    };
-                    if ui
-                        .button("+ Terminal")
-                        .on_hover_text(format!("{kind} (Ctrl+Shift+T). Ctrl+PgUp / Ctrl+PgDn switch between tabs."))
-                        .clicked()
-                    {
-                        s.open_terminal(&shared, &settings);
-                    }
-                    let menu = ui.menu_button("⏷", |ui| lasting::menu(ui, s, &shared, &settings));
-                    if menu.response.on_hover_text("More terminals, and the lasting ones on the server").clicked() {
-                        s.list_lasting(&shared);
-                    }
-                }
-                let fw = format!("🔌 Forwards {}/{}", s.forwards.running(), s.forwards.len());
-                if ui.selectable_label(s.forwards.open, fw).on_hover_text("Port forwarding (-L, -R, SOCKS)").clicked() {
-                    s.forwards.open = !s.forwards.open;
-                }
-                ui.menu_button("☰ Snippets", |ui| {
-                    let can_type = s.terms.iter().any(|t| t.is_live());
-                    if let Some((sn, how)) = snippets::menu(ui, &self.snippets, can_type) {
-                        chosen_snippet = Some((sn, how));
-                    }
-                });
-                if let Some(p) = close {
-                    s.close_pane(p);
-                }
-            });
+            bar_act = bar_act.or(bar::pane_tabs(ui, s, &shared, &settings));
             ui.separator();
             s.pane_ui(ui, &shared, &settings);
         }
@@ -1247,6 +1110,12 @@ impl App {
         }
         if let Some(req) = compare {
             self.compares.request(req, sid, &self.sessions, &self.shared);
+        }
+        match bar_act {
+            Some(bar::BarAct::Run(cmd)) => self.run(ui.ctx(), cmd),
+            Some(bar::BarAct::Tab(a)) => self.tab_act(a),
+            Some(bar::BarAct::Snippet(sn, how)) => chosen_snippet = Some((sn, how)),
+            None => {}
         }
         if let Some((snippet, how)) = chosen_snippet {
             self.use_snippet(Some(sid), Some(pid), snippet, how, Vec::new());
@@ -1358,27 +1227,79 @@ impl App {
             v.sort_by_key(|&i| Some(self.sessions[i].id) != self.active);
             v
         };
-        // A session's questions first, then those from "Run on many hosts".
-        let target = order.into_iter().find(|&i| !self.sessions[i].questions.is_empty());
+        // A session's questions first, then those from "Run on many servers";
+        // but the one being answered stays until it is: what was typed so far
+        // must not end up with another server.
+        let asking = self.answer.of.as_ref().map(|(id, _)| *id);
+        let still = |id: SessionId| match id {
+            MULTI_RUN => !self.multi.questions.is_empty(),
+            _ => self.sessions.iter().any(|s| s.id == id && !s.questions.is_empty()),
+        };
+        let kept = asking.filter(|id| still(*id));
+        let target = match kept {
+            Some(MULTI_RUN) => None,
+            Some(id) => self.sessions.iter().position(|s| s.id == id),
+            None => order.into_iter().find(|&i| !self.sessions[i].questions.is_empty()),
+        };
         if target.is_none() && self.multi.questions.is_empty() {
+            self.answer = AnswerState::default();
             return;
         }
-        let session_name = match target {
-            Some(i) => self.sessions[i].profile.display_name(),
+        let session_id = target.map_or(MULTI_RUN, |i| self.sessions[i].id);
+        let who = target.map(|i| Who::of(&self.sessions[i].profile));
+        let session_name = match &who {
+            Some(w) => w.name.clone(),
             None => "many servers".to_string(),
         };
+        let in_front = target.is_some_and(|i| Some(self.sessions[i].id) == self.active);
         let q = match target {
             Some(i) => self.sessions[i].questions.front().unwrap(),
             None => self.multi.questions.front().unwrap(),
         };
         let mut done: Option<bool> = None;
+        let what = (session_id, question_key(q));
+        if self.answer.of.as_ref() != Some(&what) {
+            self.answer = AnswerState { of: Some(what), ..Default::default() };
+        }
         let a = &mut self.answer;
+        // The terminal may have been typed in when this came up: what is
+        // typed next was meant for it. Wait for a pause, or for a click if
+        // this is about another server than the one in front.
+        let typed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { .. })));
+        let quiet = a.since.get_or_insert_with(Instant::now);
+        if !a.ready && typed {
+            *quiet = Instant::now();
+        }
+        let was_typing = *a.typing.get_or_insert(self.last_typed.is_some_and(|t| t.elapsed().as_secs_f32() < 2.0));
+        let quiet = quiet.elapsed().as_secs_f32() > 0.7;
+        a.ready |= !was_typing || (in_front && quiet);
+        if !a.ready {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        let ready = a.ready;
         egui::Modal::new("question".into()).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
             ui.set_max_width(crate::dlg::at_most(ui, 520.0));
+            let named = |ui: &mut egui::Ui| match &who {
+                Some(w) => w.line(ui),
+                None => {
+                    ui.label(RichText::new("For the command or file on many servers").weak());
+                }
+            };
+            // A box to type a secret in; and a click says it is meant.
+            let secret = |ui: &mut egui::Ui, a: &mut AnswerState| {
+                let r = ui.add(egui::TextEdit::singleline(&mut a.secret).password(true));
+                if a.ready {
+                    r.request_focus();
+                } else {
+                    a.ready = r.clicked() || r.gained_focus();
+                    ui.label(RichText::new("You were typing somewhere else: click the box to answer this.").weak());
+                }
+            };
             match q {
                 Question::HostKey(p, _) => {
                     ui.heading("New server");
+                    named(ui);
                     ui.label(format!("This is the first time you connect to {}:{} ({session_name}).", p.host, p.port));
                     ui.label("Check that this fingerprint is the server's before trusting it:");
                     ui.add_space(4.0);
@@ -1412,14 +1333,14 @@ impl App {
                         SecretPrompt::ProxyPassword { user, proxy, retry } => ("Proxy password", format!("Password for {user} at the {proxy}"), *retry),
                     };
                     ui.heading(title);
+                    named(ui);
                     if retry {
                         ui.colored_label(ui.visuals().error_fg_color, "That did not work. Try again.");
                     }
                     ui.label(detail);
-                    let r = ui.add(egui::TextEdit::singleline(&mut a.secret).password(true));
-                    r.request_focus();
+                    secret(ui, a);
                     ui.checkbox(&mut a.remember, "Remember in the system keychain");
-                    if crate::dlg::enter(ui, false) {
+                    if ready && crate::dlg::enter(ui, false) {
                         done = Some(true);
                     }
                     ui.horizontal(|ui| {
@@ -1433,6 +1354,7 @@ impl App {
                 }
                 Question::Keyboard(p, _) => {
                     ui.heading(if p.name.is_empty() { "The server asks" } else { &p.name });
+                    named(ui);
                     if !p.instructions.is_empty() {
                         ui.label(&p.instructions);
                     }
@@ -1441,12 +1363,12 @@ impl App {
                         ui.label(prompt);
                         let r = ui.add(egui::TextEdit::singleline(&mut a.fields[i]).password(!echo));
                         // The first box to start with; Tab still moves on to the next.
-                        if i == 0 && ui.memory(|m| m.focused().is_none()) {
+                        if i == 0 && ready && ui.memory(|m| m.focused().is_none()) {
                             r.request_focus();
                         }
                     }
                     ui.horizontal(|ui| {
-                        if ui.add(crate::look::primary(ui, "OK")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if ui.add(crate::look::primary(ui, "OK")).clicked() || (ready && crate::dlg::enter(ui, false)) {
                             done = Some(true);
                         }
                         if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
@@ -1456,19 +1378,19 @@ impl App {
                 }
                 Question::Sudo { host, retry, note, .. } => {
                     ui.heading("sudo password");
+                    named(ui);
                     if *retry {
                         ui.colored_label(ui.visuals().error_fg_color, "sudo did not accept that password.");
                     } else if let Some(n) = note {
                         ui.colored_label(ui.visuals().warn_fg_color, n);
                     }
                     ui.label(format!("Your password on {host}, for sudo."));
-                    let r = ui.add(egui::TextEdit::singleline(&mut a.secret).password(true));
-                    r.request_focus();
+                    secret(ui, a);
                     ui.checkbox(&mut a.remember, "Remember in the system keychain").on_hover_text(
                         "Saved for this connection once sudo accepts it, so editing as root, root browsing and \
                          editing on many servers do not ask again. Otherwise it is kept in memory until you disconnect.",
                     );
-                    if crate::dlg::enter(ui, false) {
+                    if ready && crate::dlg::enter(ui, false) {
                         done = Some(true);
                     }
                     ui.horizontal(|ui| {
@@ -1602,32 +1524,29 @@ impl App {
 
     fn confirm_ui(&mut self, ctx: &egui::Context) {
         if self.confirm_quit {
-            let files: Vec<String> = self
-                .sessions
-                .iter()
-                .flat_map(|s| {
-                    let on = s.profile.display_name();
-                    s.editors
-                        .iter()
-                        .filter(|e| e.is_modified())
-                        .map(move |e| format!("{} on {on}", malasdoh_core::sftp::file_name(&e.session.path)))
-                })
-                .collect();
+            let (files, work) = self.pending();
             egui::Modal::new("confirm-quit".into()).show(ctx, |ui| {
                 crate::dlg::fit_modal(ui);
-                ui.heading("Quit with unsaved changes?");
-                for f in files.iter().take(8) {
-                    ui.label(format!("• {f}"));
+                ui.set_max_width(crate::dlg::at_most(ui, 560.0));
+                ui.heading(if work.is_empty() {
+                    "Quit with unsaved changes?"
+                } else {
+                    "Quit and stop what is running?"
+                });
+                pending_ui(ui, &files, &work);
+                if !files.is_empty() {
+                    ui.label("The edits are kept on this computer and offered the next time you connect.");
                 }
-                if files.len() > 8 {
-                    ui.label(format!("and {} more", files.len() - 8));
-                }
-                ui.label("The edits are kept on this computer and offered the next time you connect.");
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.add(crate::look::primary(ui, "Quit, keep the edits")).clicked()
-                        || crate::dlg::enter(ui, false)
-                    {
+                    // Enter only where nothing is lost by it.
+                    let quit = if work.is_empty() {
+                        ui.add(crate::look::primary(ui, "Quit, keep the edits")).clicked()
+                            || crate::dlg::enter(ui, false)
+                    } else {
+                        ui.add(crate::look::danger(ui, "Stop and quit")).clicked()
+                    };
+                    if quit {
                         self.quit = true;
                         self.confirm_quit = false;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1643,10 +1562,10 @@ impl App {
             let mut close = false;
             egui::Modal::new("confirm-delete-profile".into()).show(ctx, |ui| {
                 crate::dlg::fit_modal(ui);
-                ui.heading(format!("Delete “{name}”?"));
-                ui.label("The saved connection is removed. Nothing on the server is touched.");
+                ui.heading(format!("Delete the connection {name}?"));
+                ui.label("Its settings and saved passwords are removed from this computer. Nothing on the server is touched.");
                 ui.horizontal(|ui| {
-                    if ui.add(crate::look::danger(ui, "Delete")).clicked() || crate::dlg::enter(ui, false) {
+                    if ui.add(crate::look::danger(ui, "Delete connection")).clicked() {
                         let orphaned = self.profiles.remove(id);
                         let secrets = self.shared.secrets.clone();
                         self.shared.rt.spawn_blocking(move || {
@@ -1676,20 +1595,38 @@ impl App {
         }
         if let Some(id) = self.confirm_close {
             let mut result = None;
+            let Some(s) = self.sessions.iter().find(|s| s.id == id) else {
+                self.confirm_close = None;
+                return;
+            };
+            let (files, work, who) = (s.unsaved(), s.work(), Who::of(&s.profile));
             egui::Modal::new("confirm-close".into()).show(ctx, |ui| {
                 crate::dlg::fit_modal(ui);
-                ui.heading("Unsaved changes");
-                ui.label("Some open files have changes that are not saved to the server.");
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Close, keep the edits")
-                        .on_hover_text("They are offered again the next time you connect (Enter)")
-                        .clicked()
-                        || crate::dlg::enter(ui, false)
-                    {
+                ui.set_max_width(crate::dlg::at_most(ui, 560.0));
+                ui.heading(format!("Close {}?", who.name));
+                who.line(ui);
+                pending_ui(ui, &files, &work);
+                if !files.is_empty() {
+                    ui.label(format!(
+                        "Kept edits stay on this computer and are offered when you next connect to {}.",
+                        who.name
+                    ));
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    // Enter only where nothing is lost by it.
+                    let close = match (work.is_empty(), files.is_empty()) {
+                        (true, _) => {
+                            ui.add(crate::look::primary(ui, "Close, keep the edits")).on_hover_text("Enter").clicked()
+                                || crate::dlg::enter(ui, false)
+                        }
+                        (false, true) => ui.add(crate::look::danger(ui, "Stop and close")).clicked(),
+                        (false, false) => ui.add(crate::look::danger(ui, "Stop and close, keep the edits")).clicked(),
+                    };
+                    if close {
                         result = Some(false);
                     }
-                    if ui.button("Close and discard").clicked() {
+                    if !files.is_empty() && ui.add(crate::look::danger(ui, "Close and discard the edits")).clicked() {
                         result = Some(true);
                     }
                     if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
@@ -1710,6 +1647,23 @@ impl App {
                 self.confirm_close = None;
             }
         }
+    }
+
+    /// Everything quitting would leave unsaved, and everything it would stop.
+    fn pending(&self) -> (Vec<String>, Vec<String>) {
+        let (mut files, mut work) = (Vec::new(), Vec::new());
+        for s in &self.sessions {
+            let on = s.profile.display_name();
+            files.extend(s.unsaved().into_iter().map(|f| format!("{f} on {on}")));
+            work.extend(s.work().into_iter().map(|w| format!("{w} ({on})")));
+        }
+        if self.multi_edit.saving() {
+            work.push("Saving a file to many servers".into());
+        }
+        if self.multi.running() {
+            work.push("Running a command on many servers".into());
+        }
+        (files, work)
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
@@ -1754,10 +1708,15 @@ impl App {
                         ui.label(RichText::new("Terminal").strong());
                         ui.checkbox(&mut s.copy_on_select, "Copy text as soon as it is selected");
                         ui.checkbox(&mut s.confirm_paste, "Ask before pasting several lines into a shell");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Right click");
+                            ui.radio_value(&mut s.right_click_menu, false, "copies the selection, or pastes, at once");
+                            ui.radio_value(&mut s.right_click_menu, true, "opens a menu");
+                        });
                         ui.label(
                             RichText::new(
-                                "Right click copies the selection or pastes; middle click pastes; Ctrl+click opens a \
-                                 link; Shift+drag selects in programs that use the mouse.",
+                                "Middle click pastes; Ctrl+click opens a link; Shift+drag selects in programs that \
+                                 use the mouse.",
                             )
                             .weak()
                             .small(),
@@ -1807,35 +1766,24 @@ impl App {
     /// The bottom bar: the connection shown and its transfers, on the left.
     fn status_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            match self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id)) {
-                Some(s) => {
-                    ui.label(crate::look::dot(s.status_color(ui.ctx()), 9.0));
-                    let p = &s.profile;
-                    let port = if p.port == 22 { String::new() } else { format!(":{}", p.port) };
-                    let who = if p.user.is_empty() {
-                        format!("{}{port}", p.host)
-                    } else {
-                        format!("{}@{}{port}", p.user, p.host)
-                    };
-                    ui.label(RichText::new(who).small());
-                    let state = match &s.state {
-                        ConnState::Connecting(_) => "connecting…",
-                        ConnState::Connected => "connected",
-                        ConnState::Failed { .. } => "connection failed",
-                        ConnState::Disconnected => "disconnected",
-                    };
-                    ui.label(RichText::new(state).small().weak());
-                    if s.browser.root {
-                        ui.label(RichText::new("· files as root").small().color(ui.visuals().warn_fg_color));
-                    }
-                    let busy = s.browser.transfers.items.iter().filter(|t| t.is_active()).count();
-                    if busy > 0 {
-                        ui.label(RichText::new(format!("· {busy} transfer(s) running")).small().weak());
-                    }
+            let up = self.sessions.iter().filter(|s| s.state == ConnState::Connected).count();
+            let text = match self.sessions.len() {
+                0 => "Not connected".to_string(),
+                n if n == up => format!("{} open", crate::dlg::count(n, "connection")),
+                n => format!("{up} of {} up", crate::dlg::count(n, "connection")),
+            };
+            ui.label(RichText::new(text).small().weak());
+            // What runs, also behind the tab shown.
+            for s in &self.sessions {
+                if let Some(text) = bar::busy_text(&s.work()) {
+                    let text = format!("· {}: {text}", s.profile.display_name());
+                    ui.add(egui::Label::new(RichText::new(text).small()).truncate());
                 }
-                None => {
-                    ui.label(RichText::new("Not connected").small().weak());
-                }
+            }
+            if let Some(s) = self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                && s.browser.root
+            {
+                ui.label(RichText::new("· files as root").small().color(ui.visuals().warn_fg_color));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(format!("MalasDoh {}", env!("CARGO_PKG_VERSION"))).weak().small());
@@ -1887,10 +1835,11 @@ impl App {
         let mut stop = false;
         ui.horizontal_wrapped(|ui| {
             let fg = crate::look::sem(ui.ctx()).on_danger;
-            ui.label(egui::RichText::new("⌨ Typing goes to:").strong().color(fg));
+            ui.label(egui::RichText::new("⌨ Typing here also goes to every server ticked:").strong().color(fg));
             for s in self.sessions.iter().filter(|s| s.state == ConnState::Connected) {
                 let mut on = set.contains(&s.id);
-                let name = egui::RichText::new(s.profile.display_name()).color(fg);
+                let env = s.profile.environment().map(|e| format!(" ({})", e.short())).unwrap_or_default();
+                let name = egui::RichText::new(format!("{}{env}", s.profile.display_name())).color(fg);
                 if ui.checkbox(&mut on, name).changed() {
                     if on {
                         set.push(s.id);
@@ -1899,7 +1848,7 @@ impl App {
                     }
                 }
             }
-            if ui.button("Stop").clicked() {
+            if ui.button("Stop typing into several").clicked() {
                 stop = true;
             }
         });
@@ -1928,6 +1877,37 @@ impl App {
                 s.echo_input(&bytes);
             }
         }
+    }
+}
+
+/// The files that are not saved and the work that would stop, as lists.
+fn pending_ui(ui: &mut egui::Ui, files: &[String], work: &[String]) {
+    for (title, list) in [("Not saved to the server:", files), ("Still running, and stopped by this:", work)] {
+        if list.is_empty() {
+            continue;
+        }
+        ui.label(RichText::new(title).strong());
+        for x in list.iter().take(8) {
+            ui.add(egui::Label::new(format!("  • {x}")).truncate());
+        }
+        if list.len() > 8 {
+            ui.label(format!("  and {} more", list.len() - 8));
+        }
+        ui.add_space(4.0);
+    }
+}
+
+/// Tells one question from the next.
+fn question_key(q: &Question) -> String {
+    match q {
+        Question::HostKey(p, _) => format!("key {}:{} {}", p.host, p.port, p.fingerprint),
+        Question::Secret(p, _) => match p {
+            SecretPrompt::Password { user, host, retry } => format!("password {user}@{host} {retry}"),
+            SecretPrompt::Passphrase { key_path, retry } => format!("passphrase {key_path} {retry}"),
+            SecretPrompt::ProxyPassword { user, proxy, retry } => format!("proxy {user}@{proxy} {retry}"),
+        },
+        Question::Keyboard(p, _) => format!("ask {} {} {:?}", p.name, p.instructions, p.prompts),
+        Question::Sudo { host, retry, .. } => format!("sudo {host} {retry}"),
     }
 }
 
@@ -2063,8 +2043,8 @@ impl App {
         ui.painter().rect_filled(ctx.viewport_rect(), 0.0, ui.visuals().panel_fill);
         let free = ctx.content_rect();
         ui.scope_builder(egui::UiBuilder::new().max_rect(free), |ui| self.frame(ui));
-        if crate::dlg::take_back(&ctx) && self.compact && !self.show_sidebar && self.active.is_some() {
-            self.show_sidebar = true;
+        if crate::dlg::take_back(&ctx) && self.compact && !self.layout.show_connections && self.active.is_some() {
+            self.layout.show_connections = true;
         }
         self.paste_button(&ctx);
     }
@@ -2136,13 +2116,16 @@ impl App {
         self.drain_events();
         let ctx = ui.ctx().clone();
 
-        // Closing the window with unsaved edits asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.sessions.iter().any(|s| s.has_unsaved())
-        {
+        // Closing the window with unsaved edits or something running asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.pending() != (Vec::new(), Vec::new()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_quit = true;
         }
 
+        let typed = |e: &egui::Event| matches!(e, egui::Event::Text(_) | egui::Event::Key { pressed: true, .. });
+        if self.answer.of.is_none() && ctx.input(|i| i.events.iter().any(typed)) && crate::shortcut::typing(&ctx) {
+            self.last_typed = Some(Instant::now());
+        }
         self.shortcuts(&ctx);
         self.compact = ui.available_width() < COMPACT_WIDTH;
         let typing = self.compact
@@ -2164,21 +2147,24 @@ impl App {
                 .frame(egui::Frame::side_top_panel(ui.style()).fill(crate::look::sem(ui.ctx()).danger))
                 .show(ui, |ui| self.broadcast_ui(ui));
         }
-        if self.compact && self.show_sidebar {
+        if self.compact && self.layout.show_connections {
             // A phone: the connection list fills the screen until one is picked.
             let before = self.active;
             egui::CentralPanel::default().show(ui, |ui| self.sidebar_ui(ui));
             if self.active != before && self.active.is_some() {
-                self.show_sidebar = false;
+                self.layout.show_connections = false;
             }
         } else {
-            if self.show_sidebar {
-                egui::Panel::left("connections").resizable(true).default_size(230.0).show(ui, |ui| self.sidebar_ui(ui));
+            if self.layout.show_connections && !(self.layout.maximised && self.active.is_some()) {
+                let mut width = self.layout.connections;
+                layout::Layout::side(ui, "connections", &mut width, |ui| self.sidebar_ui(ui));
+                self.layout.connections = width;
             }
             egui::CentralPanel::default().show(ui, |ui| self.session_ui(ui));
         }
         self.send_broadcast();
 
+        self.palette_ui(&ctx);
         self.form_ui(&ctx);
         self.confirm_ui(&ctx);
         self.cross_copy_ui(&ctx);

@@ -39,6 +39,9 @@ pub struct Settings {
     pub copy_on_select: bool,
     /// Ask before pasting several lines into a shell.
     pub confirm_paste: bool,
+    /// Right click in a terminal opens a menu. Off: it copies the selection,
+    /// or pastes, at once (as in PuTTY).
+    pub right_click_menu: bool,
     /// Reconnect to what was open last time when MalasDoh starts. Off: the
     /// start screen offers it instead.
     pub reopen_on_start: bool,
@@ -75,6 +78,7 @@ impl Default for Settings {
             mono_font_file: String::new(),
             copy_on_select: false,
             confirm_paste: true,
+            right_click_menu: false,
             validation_rules: builtin_rules(),
             builtin_rules_seen: builtin_rules().into_iter().map(|r| r.name).collect(),
             transfer: Default::default(),

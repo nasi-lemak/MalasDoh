@@ -47,6 +47,10 @@ pub struct SyncWindow {
 }
 
 impl SyncWindow {
+    pub fn running(&self) -> bool {
+        matches!(self.phase, Phase::Running(_))
+    }
+
     pub fn show_for(&mut self, remote_dir: &str) {
         self.open = true;
         if self.remote.is_empty() || matches!(self.phase, Phase::Idle | Phase::Done(_) | Phase::Failed(_)) {

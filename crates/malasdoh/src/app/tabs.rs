@@ -12,7 +12,7 @@ use crate::bridge::SessionId;
 use crate::session::{ConnState, Session};
 
 /// What a tab, its menu, or the card of a connection that is down asked for.
-enum Act {
+pub(super) enum Act {
     Show(SessionId),
     Close(SessionId),
     CloseOthers(SessionId),
@@ -117,7 +117,7 @@ impl App {
         }
         // On a phone the list covers the connection.
         if self.compact {
-            self.show_sidebar = false;
+            self.layout.show_connections = false;
         }
     }
 
@@ -224,58 +224,91 @@ impl App {
     }
 
     /// The connection tabs, in what is left of the menu bar. More than fit
-    /// scroll sideways.
+    /// scroll sideways, and are all in the list at the end.
     pub(super) fn tabs_ui(&mut self, ui: &mut egui::Ui) {
+        if self.sessions.is_empty() {
+            return;
+        }
         let mut act = None;
         let names: Vec<String> = self.sessions.iter().map(|s| s.profile.display_name()).collect();
         let names = tab_names(&names);
         let moved = std::mem::replace(&mut self.tab_seen, self.active) != self.active;
-        // The mouse wheel moves them without Shift.
-        ui.style_mut().always_scroll_the_only_direction = true;
-        egui::ScrollArea::horizontal()
-            .id_salt("connection-tabs")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (s, name) in self.sessions.iter().zip(&names) {
-                        let selected = self.active == Some(s.id);
-                        let name = if s.has_unsaved() { format!("{name} *") } else { name.clone() };
-                        let job = crate::look::status_label(ui, Some(s.status_color(ui.ctx())), &name, selected);
-                        let r = ui.selectable_label(selected, job).on_hover_text(format!(
-                            "{}\nMiddle click closes it. Ctrl+Tab: next connection.",
-                            s.profile.destination()
-                        ));
-                        if r.clicked() {
-                            act = Some(Act::Show(s.id));
-                        }
-                        if r.middle_clicked() {
-                            act = Some(Act::Close(s.id));
-                        }
-                        r.context_menu(|ui| tab_menu(ui, s, self.sessions.len(), &mut act));
-                        let mut right = r;
-                        if selected {
-                            let x = ui.small_button("✖").on_hover_text("Close this connection");
-                            if x.clicked() {
-                                act = Some(Act::Close(s.id));
+        let key = egui::Id::new("tabs-overflow");
+        let overflow: bool = ui.data(|d| d.get_temp(key)).unwrap_or(false);
+        let mut placed = Vec::new();
+        let shown = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if overflow {
+                ui.menu_button(format!("{} ⏷", self.sessions.len()), |ui| {
+                    egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+                        for (s, name) in self.sessions.iter().zip(&names) {
+                            let selected = self.active == Some(s.id);
+                            if ui.selectable_label(selected, tab_text(ui, s, name, selected)).clicked() {
+                                act = Some(Act::Show(s.id));
+                                ui.close();
                             }
-                            right = right.union(x);
                         }
-                        if selected && moved {
-                            right.scroll_to_me(None);
-                        }
-                    }
-                });
-            });
+                    });
+                })
+                .response
+                .on_hover_text("All open connections");
+            }
+            // The mouse wheel moves them without Shift.
+            ui.style_mut().always_scroll_the_only_direction = true;
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("connection-tabs")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (s, name) in self.sessions.iter().zip(&names) {
+                                let selected = self.active == Some(s.id);
+                                let text = tab_text(ui, s, name, selected);
+                                let r = super::bar::tab(ui, egui::Id::new(("connection-tab", s.id)), selected, text)
+                                    .on_hover_text(hint(s));
+                                if r.clicked() {
+                                    act = Some(Act::Show(s.id));
+                                }
+                                if r.middle_clicked() {
+                                    act = Some(Act::Close(s.id));
+                                }
+                                r.context_menu(|ui| tab_menu(ui, s, self.sessions.len(), &mut act));
+                                let mut right = r.clone();
+                                placed.push(r);
+                                if selected {
+                                    let x = ui.small_button("✖").on_hover_text("Close this connection");
+                                    if x.clicked() {
+                                        act = Some(Act::Close(s.id));
+                                    }
+                                    right = right.union(x);
+                                }
+                                if selected && moved {
+                                    right.scroll_to_me(None);
+                                }
+                            }
+                        });
+                    })
+            })
+            .inner
+        });
+        let over = shown.inner.content_size.x > shown.inner.inner_rect.width() + 1.0;
+        // With the list gone there is a little more room: not so little that
+        // the two would take turns.
+        let over = over || (overflow && shown.inner.content_size.x > shown.inner.inner_rect.width() - 60.0);
+        ui.data_mut(|d| d.insert_temp(key, over));
+        if let Some((from, to)) = super::bar::dragged(ui, &placed) {
+            let s = self.sessions.remove(from);
+            self.sessions.insert(to, s);
+        }
         if let Some(a) = act {
             self.tab_act(a);
         }
     }
 
-    fn tab_act(&mut self, act: Act) {
+    pub(super) fn tab_act(&mut self, act: Act) {
         match act {
             Act::Show(id) => self.show_tab(id),
             Act::Close(id) => {
-                if self.sessions.iter().any(|s| s.id == id && s.has_unsaved()) {
+                if self.sessions.iter().any(|s| s.id == id && (s.has_unsaved() || !s.work().is_empty())) {
                     self.confirm_close = Some(id);
                 } else {
                     self.close_session(id);
@@ -283,13 +316,13 @@ impl App {
             }
             Act::CloseOthers(id) => {
                 self.show_tab(id);
-                let others: Vec<SessionId> =
-                    self.sessions.iter().filter(|s| s.id != id && !s.has_unsaved()).map(|s| s.id).collect();
+                let idle = |s: &&Session| s.id != id && !s.has_unsaved() && s.work().is_empty();
+                let others: Vec<SessionId> = self.sessions.iter().filter(idle).map(|s| s.id).collect();
                 for o in others {
                     self.close_session(o);
                 }
                 if self.sessions.len() > 1 {
-                    self.notify("Connections with unsaved changes are still open.", false);
+                    self.notify("Still open: connections with unsaved changes or something running.", false);
                 }
             }
             Act::Another(p) => self.open_tab(p),
@@ -375,6 +408,35 @@ impl App {
     }
 }
 
+/// The environment, the state's mark, the name, and whether something in it
+/// is unsaved.
+fn tab_text(ui: &egui::Ui, s: &Session, name: &str, selected: bool) -> egui::text::LayoutJob {
+    let name = super::bar::shorten(name, 28);
+    let name = if s.has_unsaved() { format!("{name} •") } else { name };
+    let mut job = egui::text::LayoutJob::default();
+    if let Some(e) = s.profile.environment() {
+        crate::identity::append_short(ui, &mut job, &e);
+    }
+    let rest = crate::look::status_label(ui, Some(s.status_mark(ui.ctx())), &name, selected);
+    for section in &rest.sections {
+        job.append(&rest.text[section.byte_range.start.0..section.byte_range.end.0], 0.0, section.format.clone());
+    }
+    job
+}
+
+fn hint(s: &Session) -> String {
+    let mut text = s.profile.destination();
+    if let Some(r) = s.route() {
+        text.push_str(&format!("\nThrough {r}"));
+    }
+    let unsaved = s.unsaved();
+    if !unsaved.is_empty() {
+        text.push_str(&format!("\nUnsaved: {}", unsaved.join(", ")));
+    }
+    text.push_str("\nDrag to move, middle click to close. Ctrl+Tab: next connection.");
+    text
+}
+
 /// Connecting, failed or disconnected, and what can be done about it.
 fn down_ui(ui: &mut egui::Ui, s: &Session, act: &mut Option<Act>) {
     match &s.state {
@@ -424,8 +486,18 @@ fn down_ui(ui: &mut egui::Ui, s: &Session, act: &mut Option<Act>) {
         }
         ConnState::Disconnected => {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().warn_fg_color, "Disconnected. Open files keep your edits.");
-                if ui.button("Reconnect").clicked() {
+                let lasting = s.terms.iter().filter(|t| t.lasting.is_some()).count();
+                let again = match (s.terms.len(), lasting) {
+                    (0, _) => "",
+                    (all, l) if all == l => " Reconnecting goes back into its terminals: they are still running.",
+                    (_, 0) => " Reconnecting starts new terminals: what ran in these has ended.",
+                    _ => " Reconnecting goes back into the lasting terminals; the others start again.",
+                };
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("○ Disconnected. Open files keep your edits.{again}"),
+                );
+                if ui.add(crate::look::primary(ui, "Reconnect")).clicked() {
                     *act = Some(Act::Reconnect(s.id));
                 }
             });

@@ -9,6 +9,7 @@ use malasdoh_core::profile::Profile;
 
 use super::App;
 use super::form::ProfileForm;
+use super::palette::Cmd;
 use crate::session::ConnState;
 
 /// The connection list's search box.
@@ -21,20 +22,22 @@ impl App {
         }
         let typing = crate::shortcut::typing(ctx);
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-        let (next_tab, prev_tab, next_pane, prev_pane, new_term, close, find, new_conn, help) = ctx.input_mut(|i| {
-            let prev_tab = crate::shortcut::consume(i, ctrl_shift, Key::Tab);
-            let next_tab = crate::shortcut::consume(i, Modifiers::CTRL, Key::Tab);
-            let prev_pane = crate::shortcut::consume(i, Modifiers::CTRL, Key::PageUp);
-            let next_pane = crate::shortcut::consume(i, Modifiers::CTRL, Key::PageDown);
-            let new_term = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
-            let close = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::W);
-            let find = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::P)
-                || (!typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::K));
-            let new_conn = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::N);
-            // F1 means help to programs in the terminal too.
-            let help = !typing && i.consume_key(Modifiers::NONE, Key::F1);
-            (next_tab, prev_tab, next_pane, prev_pane, new_term, close, find, new_conn, help)
-        });
+        let (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, find, new_conn, help) = ctx
+            .input_mut(|i| {
+                let prev_tab = crate::shortcut::consume(i, ctrl_shift, Key::Tab);
+                let next_tab = crate::shortcut::consume(i, Modifiers::CTRL, Key::Tab);
+                let prev_pane = crate::shortcut::consume(i, Modifiers::CTRL, Key::PageUp);
+                let next_pane = crate::shortcut::consume(i, Modifiers::CTRL, Key::PageDown);
+                let new_term = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::T);
+                let close = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::W);
+                let cmds = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+                let max = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+                let find = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::K);
+                let new_conn = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::N);
+                // F1 means help to programs in the terminal too.
+                let help = !typing && i.consume_key(Modifiers::NONE, Key::F1);
+                (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, find, new_conn, help)
+            });
         if help {
             self.show_keys_help = !self.show_keys_help;
         }
@@ -45,8 +48,13 @@ impl App {
             self.form = Some(ProfileForm::new(Profile::default(), true));
         }
         if find {
-            self.show_sidebar = true;
-            crate::shortcut::focus_select(ctx, egui::Id::new(SEARCH_ID), self.filter.chars().count());
+            self.run(ctx, Cmd::FindConnection);
+        }
+        if cmds {
+            self.run(ctx, Cmd::Commands);
+        }
+        if max && self.active.is_some() && !self.compact {
+            self.run(ctx, Cmd::Maximise);
         }
         let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) else { return };
         if next_pane || prev_pane {
@@ -85,7 +93,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "Ctrl+Shift+W",
                 "Close the terminal or file tab (asks about unsaved changes); so does a middle click on it",
             ),
-            ("Ctrl+Shift+P", "Find a connection"),
+            ("Ctrl+Shift+P", "All commands: also finds open tabs and files, and connections"),
+            ("Ctrl+Shift+M", "Only the terminal or file, and back (so does a double click on its tab)"),
             ("Ctrl+N, Ctrl+K", "New connection, find a connection (not while typing in a terminal or box)"),
             ("F1", "This list (not while in a terminal)"),
         ],
@@ -93,8 +102,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Dialogs and windows",
         &[
-            ("Enter", "The main button (OK, Save, Rename, Delete…)"),
-            ("Ctrl+Enter", "The main button where Enter types a new line"),
+            ("Enter", "The main button (OK, Save, Rename…), except where it deletes or overwrites"),
+            ("Ctrl+Enter", "The main button where Enter types a new line, and to save to production"),
             ("Esc", "Cancel, or close the window"),
         ],
     ),

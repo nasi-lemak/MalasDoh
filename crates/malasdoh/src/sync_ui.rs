@@ -380,7 +380,13 @@ fn changes_ui(ui: &mut egui::Ui, rel: &str, slot: &TextSlot, session: SessionId)
                     ))
                     .weak(),
                 );
-                crate::editor::diff_ui_max(ui, &diff, egui::Id::new(("sync-diff", session, rel)), 260.0);
+                crate::diffview::show(
+                    ui,
+                    &diff,
+                    egui::Id::new(("sync-diff", session, rel)),
+                    260.0,
+                    ["There now", "Replacing it"],
+                );
             }
         }
     }

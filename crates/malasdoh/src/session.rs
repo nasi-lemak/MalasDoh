@@ -18,16 +18,18 @@ use malasdoh_core::secrets::SecretStore;
 use malasdoh_core::sftp::{self, Progress, RemoteEntry, RemoteFs};
 use malasdoh_core::ssh::{self, ConnectContext, Connection, HostKeyError, ShellEvent};
 use malasdoh_core::transfer::{self, Ended, Job};
-use malasdoh_core::validate::{CheckOutcome, find_rule};
+use malasdoh_core::validate::find_rule;
 use malasdoh_core::{AppPaths, text};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::bridge::{Events, Question, SessionId, UiPrompter};
 use crate::browser::{self, Browser};
 use crate::compare::{CompareRequest, Side};
-use crate::editor::{Editor, EditorAction, State as EditorState};
+use crate::dlg::count;
+use crate::editor::{Editor, EditorAction, Place, Saved, State as EditorState, Trouble, TroubleKind};
 use crate::find_ui::{FindAction, FindWindow};
 use crate::forwards::{ForwardMsg, Forwards};
+use crate::identity::Who;
 use crate::local::{LocalAction, LocalBrowser};
 use crate::logview::{LogAction, LogView};
 use crate::settings::Settings;
@@ -150,6 +152,8 @@ pub enum SessionMsg {
         error: String,
     },
     Listing {
+        /// Which request this answers.
+        seq: u64,
         path: String,
         result: Result<Vec<RemoteEntry>, String>,
     },
@@ -166,6 +170,17 @@ pub enum SessionMsg {
     Saved {
         editor: u64,
         result: Result<(EditSession, SaveReport), SaveFailure>,
+    },
+    /// What an unconfirmed save left on the server.
+    Settled {
+        editor: u64,
+        result: Result<(EditSession, edit::Settled), String>,
+    },
+    /// The version from before a failed save is back, or could not be put
+    /// back. With it, where the version it replaced is kept.
+    PutBack {
+        editor: u64,
+        result: Result<(EditSession, Option<PathBuf>), String>,
     },
     /// A transfer run elsewhere (a copy between servers) finished.
     TransferDone {
@@ -217,6 +232,10 @@ pub enum SaveFailure {
         session: Box<EditSession>,
     },
     PermissionDenied(String),
+    Deleted,
+    /// The server may have something other than the original.
+    Trouble(Trouble),
+    /// Nothing was written.
     Other(String),
 }
 
@@ -340,7 +359,6 @@ pub struct Session {
     externals: Vec<ExternalEdit>,
     last_external_check: Instant,
     next_id: u64,
-    saves_done: u64,
     pub toast: Option<(String, bool, Instant)>,
     backups_view: Option<(String, Vec<PathBuf>)>,
     pub forwards: Forwards,
@@ -392,6 +410,13 @@ pub struct Session {
     /// Your own file access, kept while browsing as root.
     fs_user: Option<RemoteFs>,
     pub patch: crate::patch_ui::PatchWindow,
+    /// The folder the next new terminal starts in.
+    start_dir: Option<String>,
+    /// Folder listings asked for so far: only the last one's answer counts,
+    /// or a slow one would take the list back to where it was.
+    listing: u64,
+    /// The list is on its way to another folder.
+    moving: bool,
 }
 
 impl Session {
@@ -427,7 +452,6 @@ impl Session {
             externals: Vec::new(),
             last_external_check: Instant::now(),
             next_id: 1,
-            saves_done: 0,
             toast: None,
             backups_view: None,
             forwards,
@@ -456,6 +480,9 @@ impl Session {
             close_after_save: None,
             fs_user: None,
             patch: Default::default(),
+            start_dir: None,
+            listing: 0,
+            moving: false,
         }
     }
 
@@ -651,7 +678,8 @@ impl Session {
     /// and the startup command are typed; not when going back into one.
     fn add_terminal(&mut self, lasting: Option<String>, fresh: bool, shared: &Shared, settings: &Settings) {
         let id = self.next();
-        let Some(tx) = self.start_shell(id, lasting.as_deref(), fresh, shared) else { return };
+        let dir = if fresh { self.start_dir.take() } else { None };
+        let Some(tx) = self.start_shell(id, lasting.as_deref(), fresh, dir, shared) else { return };
         let mut term = Terminal::new(settings.terminal_font_size);
         term.take_focus = true;
         self.terms.push(TermPane { id, term, tx: Some(tx), lasting, used: false });
@@ -664,6 +692,7 @@ impl Session {
         id: u64,
         lasting: Option<&str>,
         fresh: bool,
+        dir: Option<String>,
         shared: &Shared,
     ) -> Option<mpsc::UnboundedSender<ShellCmd>> {
         let conn = self.conn.clone()?;
@@ -679,6 +708,9 @@ impl Session {
         if fresh {
             if self.profile.follow_terminal {
                 let _ = tx.send(ShellCmd::Input(FOLLOW_HOOK.as_bytes().to_vec()));
+            }
+            if let Some(dir) = dir {
+                let _ = tx.send(ShellCmd::Input(format!(" cd {}\r", ssh::shell_quote(&dir)).into_bytes()));
             }
             let startup = self.profile.startup_command.trim();
             if !startup.is_empty() {
@@ -899,7 +931,7 @@ impl Session {
                     .filter_map(|t| t.lasting.clone().map(|n| (t.id, n)))
                     .collect();
                 for (id, name) in back {
-                    let tx = self.start_shell(id, Some(&name), false, shared);
+                    let tx = self.start_shell(id, Some(&name), false, None, shared);
                     if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
                         // The new shell starts at 80x24; the tab keeps its
                         // size, so tell it (tmux then redraws to fit).
@@ -930,6 +962,16 @@ impl Session {
                 }
                 if self.active.is_none() || matches!(self.active, Some(Pane::Term(id)) if old.contains(&id)) {
                     self.active = self.terms.first().map(|t| Pane::Term(t.id));
+                }
+                // Saves the lost connection cut short: see what the server has.
+                let cut: Vec<u64> = self
+                    .editors
+                    .iter()
+                    .filter(|e| e.trouble.as_ref().is_some_and(|t| matches!(t.kind, TroubleKind::Unconfirmed(_))))
+                    .map(|e| e.id)
+                    .collect();
+                for id in cut {
+                    self.look_again(id, shared);
                 }
                 // Unsaved edits left from a crash or a quit, not already open.
                 let open: Vec<(String, bool)> =
@@ -1030,7 +1072,12 @@ impl Session {
                     t.term.exited = Some(format!("Could not open a shell: {error}"));
                 }
             }
-            SessionMsg::Listing { path, result } => self.browser.set_listing(path, result),
+            SessionMsg::Listing { seq, path, result } => {
+                if seq == self.listing {
+                    self.moving = false;
+                    self.browser.set_listing(path, result);
+                }
+            }
             SessionMsg::OpDone { result } => {
                 match result {
                     Ok(msg) => self.notify(msg, false),
@@ -1039,24 +1086,39 @@ impl Session {
                 self.refresh(shared);
             }
             SessionMsg::Opened { path, result, reload, restore } => match result {
+                // A backup goes into the file's own tab, if it is open.
                 Ok((session, access)) if restore.is_some() => {
-                    let id = self.next();
-                    let check = find_rule(&settings.validation_rules, &session.path).cloned();
-                    let mut ed = Editor::new(id, session, access, check);
-                    ed.text = restore.unwrap();
-                    ed.message = Some(("Backup loaded. Saving it restores the file.".into(), false));
-                    // Review is forced here: restoring is exactly when you want to see what changes.
-                    ed.request_save(true);
-                    self.editors.push(ed);
+                    let open = self
+                        .editors
+                        .iter()
+                        .find(|e| e.session.path == session.path && e.access.is_sudo() == access.is_sudo())
+                        .map(|e| e.id);
+                    let id = open.unwrap_or_else(|| {
+                        let id = self.next();
+                        let check = find_rule(&settings.validation_rules, &session.path).cloned();
+                        self.editors.push(Editor::new(id, session, access, check));
+                        id
+                    });
                     self.active = Some(Pane::Editor(id));
+                    let Some(ed) = self.editors.iter_mut().find(|e| e.id == id) else { return };
+                    ed.replace_text(restore.unwrap_or_default());
+                    // Review is forced here: restoring is exactly when you want to see what changes.
+                    if ed.is_modified() {
+                        ed.message = Some(("The backup is in the editor. Save it to restore the file.".into(), false));
+                        ed.request_save(true);
+                    } else {
+                        ed.message = Some(("The backup is the same as the file on the server.".into(), false));
+                    }
                 }
                 Ok((session, access)) => {
                     if let Some(editor) = reload.and_then(|id| self.editors.iter_mut().find(|e| e.id == id)) {
-                        editor.text = session.base_text.clone();
+                        editor.replace_text(session.base_text.clone());
                         editor.session = session;
                         editor.access = access;
                         editor.state = EditorState::Ready;
-                        editor.message = Some(("Reloaded from the server.".into(), false));
+                        editor.saved = None;
+                        editor.trouble = None;
+                        editor.message = Some(("Loaded again from the server.".into(), false));
                     } else {
                         let id = self.next();
                         let check = find_rule(&settings.validation_rules, &session.path).cloned();
@@ -1067,14 +1129,21 @@ impl Session {
                 Err(e) => {
                     if let Some(editor) = reload.and_then(|id| self.editors.iter_mut().find(|e| e.id == id)) {
                         editor.state = EditorState::Ready;
-                        editor.message = Some((e, true));
+                        editor.message = Some((format!("Not loaded again: {e}"), true));
                     } else {
                         self.notify(format!("Could not open {path}: {e}"), true);
                     }
                 }
             },
             SessionMsg::Saved { editor, result } => {
-                let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else { return };
+                let server = self.profile.display_name();
+                let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else {
+                    // Closed meanwhile: what went wrong must still be said.
+                    if let Err(SaveFailure::Trouble(t)) = &result {
+                        self.notify(format!("{server}: {}. See Tools > Change history.", t.title()), true);
+                    }
+                    return;
+                };
                 match result {
                     Ok((session, report)) => {
                         ed.session = session;
@@ -1082,49 +1151,15 @@ impl Session {
                         if ed.draft_saved.take().is_some() {
                             shared.drafts.remove(self.profile.id, &ed.session.path, ed.access.is_sudo());
                         }
-                        self.saves_done += 1;
-                        let mut msg =
-                            format!("Saved {} (save #{}).", sftp::human_size(report.bytes as u64), self.saves_done);
-                        if let Some(b) = &report.remote_backup {
-                            msg.push_str(&format!(" Server backup: {b}."));
-                        }
-                        if report.local_backup.is_some() {
-                            msg.push_str(" Original kept in local backups.");
-                        }
-                        let mut warn = false;
-                        if let Some(c) = &report.check {
-                            match (&c.outcome, &c.note) {
-                                (CheckOutcome::Passed { .. }, None) => {
-                                    msg.push_str(&format!(" {} check passed.", c.rule))
-                                }
-                                (CheckOutcome::Passed { .. }, Some(n)) => {
-                                    msg.push_str(&format!(" {} check passed. {n}", c.rule))
-                                }
-                                (CheckOutcome::Unavailable { .. }, None) => {
-                                    warn = true;
-                                    msg.push_str(&format!(" Not checked: the {} check tool is not installed.", c.rule));
-                                }
-                                (CheckOutcome::Unavailable { .. }, Some(n)) => {
-                                    warn = true;
-                                    msg.push_str(&format!(" Not checked: {n}"));
-                                }
-                            }
-                            match &c.reload {
-                                Some((true, out)) if !out.trim().is_empty() => {
-                                    msg.push_str(&format!(" Reloaded. {}", out.trim()))
-                                }
-                                Some((true, _)) => msg.push_str(" Reloaded."),
-                                Some((false, out)) => {
-                                    warn = true;
-                                    msg.push_str(&format!(" Reload FAILED: {out}"));
-                                }
-                                None => {}
-                            }
-                        }
+                        ed.trouble = None;
+                        ed.discarded = None;
+                        ed.message = None;
+                        let saved = Saved::new(report, &server);
                         // Stays open if there is something to read about it.
-                        let close = self.close_after_save == Some(editor) && !ed.is_modified() && !warn;
-                        let title = ed.title();
-                        ed.message = Some((msg.clone(), warn));
+                        let close =
+                            self.close_after_save == Some(editor) && !ed.is_modified() && saved.warning.is_none();
+                        let msg = format!("{}: {}.", sftp::file_name(&ed.session.path), saved.steps.join(", "));
+                        ed.saved = Some(saved);
                         let refresh = sftp::parent(&ed.session.path) == self.browser.path;
                         // Keep a watched external file in step with what was saved.
                         if let Some(x) = self.externals.iter_mut().find(|x| Some(&x.local) == ed.external.as_ref()) {
@@ -1137,7 +1172,7 @@ impl Session {
                             self.close_after_save = None;
                             self.close_editor(editor);
                             self.focus_active();
-                            self.notify(format!("{title}: {msg}"), false);
+                            self.notify(msg, false);
                         }
                     }
                     Err(SaveFailure::Conflict(current)) => {
@@ -1146,7 +1181,13 @@ impl Session {
                             .unwrap_or_else(|_| String::from_utf8_lossy(&current).into_owned());
                         let diff = malasdoh_core::diff::diff(&theirs, &ed.text, 3);
                         let merged = malasdoh_core::diff::merge3(&ed.session.base_text, &ed.text, &theirs);
-                        ed.state = EditorState::Conflict { diff, theirs: current, merged };
+                        ed.state = {
+                            let own = ed
+                                .trouble
+                                .as_ref()
+                                .is_some_and(|t| text::encode(&t.text, &ed.session.format) == current);
+                            EditorState::Conflict { diff, theirs: current, merged, own }
+                        };
                     }
                     Err(SaveFailure::Check { rule, output, rolled_back, session }) => {
                         ed.session = *session;
@@ -1155,9 +1196,54 @@ impl Session {
                     Err(SaveFailure::PermissionDenied(e)) if !ed.access.is_sudo() => {
                         ed.state = EditorState::NeedsSudo(e)
                     }
+                    Err(SaveFailure::Deleted) => ed.state = EditorState::Deleted,
+                    Err(SaveFailure::Trouble(t)) => {
+                        ed.state = EditorState::Ready;
+                        ed.saved = None;
+                        ed.message = None;
+                        ed.trouble = Some(t);
+                        ed.trouble_seen = false;
+                        self.active = Some(Pane::Editor(editor));
+                    }
                     Err(SaveFailure::PermissionDenied(e)) | Err(SaveFailure::Other(e)) => {
                         ed.state = EditorState::Ready;
-                        ed.message = Some((format!("Not saved: {e}"), true));
+                        ed.message = Some((
+                            format!("Not saved; the file on {server} was not changed. Your edits are here. ({e})"),
+                            true,
+                        ));
+                    }
+                }
+            }
+            SessionMsg::Settled { editor, result } => {
+                let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else { return };
+                ed.state = EditorState::Ready;
+                match result {
+                    Ok((session, found)) => {
+                        ed.session = session;
+                        ed.settle(found);
+                    }
+                    Err(e) => ed.message = Some((format!("Could not look at the file on the server: {e}"), true)),
+                }
+            }
+            SessionMsg::PutBack { editor, result } => {
+                let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else { return };
+                ed.state = EditorState::Ready;
+                match result {
+                    Ok((session, kept)) => {
+                        ed.session = session;
+                        ed.trouble = None;
+                        let mut msg = "The original is back on the server, and was read back to verify. Your edits \
+                                       are still here, not saved."
+                            .to_string();
+                        if let Some(k) = kept {
+                            msg.push_str(&format!(" What it replaced: {}", k.display()));
+                        }
+                        ed.message = Some((msg, false));
+                        self.refresh(shared);
+                    }
+                    Err(e) => {
+                        ed.message = Some((format!("The original could not be put back: {e}"), true));
+                        ed.trouble_seen = false;
                     }
                 }
             }
@@ -1296,8 +1382,18 @@ impl Session {
     }
 
     pub fn navigate(&mut self, path: String, shared: &Shared) {
-        let Some(fs) = self.fs.clone() else { return };
+        self.moving = path != self.browser.path;
+        self.list(path, shared);
+    }
+
+    fn list(&mut self, path: String, shared: &Shared) {
+        let Some(fs) = self.fs.clone() else {
+            self.moving = false;
+            return;
+        };
         self.browser.loading = true;
+        self.listing += 1;
+        let seq = self.listing;
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
             let result = async {
@@ -1307,16 +1403,23 @@ impl Session {
             }
             .await;
             let msg = match result {
-                Ok((path, entries)) => SessionMsg::Listing { path, result: Ok(entries) },
-                Err(e) => SessionMsg::Listing { path, result: Err(format!("{e:#}")) },
+                Ok((path, entries)) => SessionMsg::Listing { seq, path, result: Ok(entries) },
+                Err(e) => SessionMsg::Listing { seq, path, result: Err(format!("{e:#}")) },
             };
             events.session(id, msg);
         });
     }
 
+    /// Show `path` in the file list, selected.
+    pub fn reveal(&mut self, path: &str, shared: &Shared) {
+        self.browser.reveal = Some(path.to_string());
+        self.navigate(sftp::parent(path), shared);
+    }
+
     fn refresh(&mut self, shared: &Shared) {
-        if !self.browser.path.is_empty() {
-            self.navigate(self.browser.path.clone(), shared);
+        // Not while going elsewhere: that would bring the old folder back.
+        if !self.browser.path.is_empty() && !self.moving {
+            self.list(self.browser.path.clone(), shared);
         }
     }
 
@@ -1467,23 +1570,79 @@ impl Session {
             Ok(t) => t,
             Err(e) => return self.notify(format!("Cannot read {}: {e}", backup.display()), true),
         };
-        let Some(io) = self.io(Access::Sftp) else { return self.notify("Not connected", true) };
+        // As root when the file is open as root, or while browsing as root.
+        let open = self.editors.iter().find(|e| e.session.path == path).map(|e| e.access.clone());
+        let access = match (open, &self.sudo) {
+            (Some(a), _) => a,
+            (None, Some(a)) if self.browser.root => a.clone(),
+            _ => Access::Sftp,
+        };
+        let Some(io) = self.io(access.clone()) else { return self.notify("Not connected", true) };
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
-            let result = io.open(&path).await.map(|s| (s, Access::Sftp)).map_err(|e| format!("{e:#}"));
+            let result = io.open(&path).await.map(|s| (s, access)).map_err(|e| format!("{e:#}"));
             events.session(id, SessionMsg::Opened { path, result, reload: None, restore: Some(text) });
         });
     }
 
     fn reload_editor(&mut self, editor: u64, shared: &Shared) {
-        let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else { return };
-        ed.state = EditorState::Busy("Reloading…".into());
+        let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
         let (path, access) = (ed.session.path.clone(), ed.access.clone());
-        let Some(io) = self.io(access.clone()) else { return };
+        let Some(io) = self.io(access.clone()) else { return self.editor_offline(editor) };
+        self.editor_busy(editor, "Loading again…");
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
             let result = io.open(&path).await.map(|s| (s, access)).map_err(|e| format!("{e:#}"));
             events.session(id, SessionMsg::Opened { path, result, reload: Some(editor), restore: None });
+        });
+    }
+
+    fn editor_busy(&mut self, editor: u64, what: &str) {
+        if let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) {
+            ed.state = EditorState::Busy(what.into());
+        }
+    }
+
+    /// Something needed the server, and it is not connected.
+    fn editor_offline(&mut self, editor: u64) {
+        if let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) {
+            ed.state = EditorState::Ready;
+            ed.message = Some(("Not connected. Reconnect, then try again. Your edits are kept here.".into(), true));
+        }
+    }
+
+    /// Find out which version an unconfirmed save left on the server.
+    fn look_again(&mut self, editor: u64, shared: &Shared) {
+        let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
+        let mut session = ed.session.clone();
+        let text = ed.trouble.as_ref().map_or_else(|| ed.text.clone(), |t| t.text.clone());
+        let Some(io) = self.io(ed.access.clone()) else { return self.editor_offline(editor) };
+        self.editor_busy(editor, "Looking at the server…");
+        let (events, id) = (shared.events.clone(), self.id);
+        shared.rt.spawn(async move {
+            let found = io.settle(&mut session, &text).await;
+            let result = found.map(|f| (session, f)).map_err(|e| format!("{e:#}"));
+            events.session(id, SessionMsg::Settled { editor, result });
+        });
+    }
+
+    /// Put the version from before a failed save back.
+    fn put_back(&mut self, editor: u64, shared: &Shared) {
+        let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
+        let Some(backup) = ed.trouble.as_ref().and_then(|t| t.backup.clone()) else { return };
+        let mut session = ed.session.clone();
+        let Some(io) = self.io(ed.access.clone()) else { return self.editor_offline(editor) };
+        self.editor_busy(editor, "Putting the original back…");
+        let root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+        let (events, id) = (shared.events.clone(), self.id);
+        shared.rt.spawn(async move {
+            let result = async {
+                let original = std::fs::read(&backup).map_err(|e| anyhow::anyhow!("{}: {e}", backup.display()))?;
+                io.put_back(&mut session, &original, &root).await
+            }
+            .await;
+            let result = result.map(|kept| (session, kept)).map_err(|e| format!("{e:#}"));
+            events.session(id, SessionMsg::PutBack { editor, result });
         });
     }
 
@@ -1520,7 +1679,7 @@ impl Session {
             ed.state = EditorState::Ready;
             return;
         };
-        ed.state = EditorState::Busy("Saving…".into());
+        ed.state = EditorState::Busy(format!("Saving to {}…", self.profile.display_name()));
         let mut session = ed.session.clone();
         let text = ed.text.clone();
         let validation = if check && ed.check_enabled { ed.check.clone() } else { None };
@@ -1550,7 +1709,26 @@ impl Session {
                         rolled_back: *rolled_back,
                         session: Box::new(session.clone()),
                     },
-                    _ => {
+                    Some(SaveError::Deleted) => SaveFailure::Deleted,
+                    Some(SaveError::RollbackFailed { rule, error, backup }) => SaveFailure::Trouble(Trouble {
+                        kind: TroubleKind::RollbackFailed { rule: rule.clone() },
+                        error: error.clone(),
+                        backup: backup.clone(),
+                        text: text.clone(),
+                    }),
+                    Some(SaveError::VerifyFailed { backup }) => SaveFailure::Trouble(Trouble {
+                        kind: TroubleKind::VerifyFailed,
+                        error: String::new(),
+                        backup: backup.clone(),
+                        text: text.clone(),
+                    }),
+                    Some(SaveError::Unconfirmed { stage, error, backup }) => SaveFailure::Trouble(Trouble {
+                        kind: TroubleKind::Unconfirmed(*stage),
+                        error: error.clone(),
+                        backup: backup.clone(),
+                        text: text.clone(),
+                    }),
+                    None => {
                         let msg = format!("{e:#}");
                         if msg.to_lowercase().contains("permission denied") {
                             SaveFailure::PermissionDenied(msg)
@@ -1740,17 +1918,30 @@ impl Session {
     }
 
     /// Show the local pane's actions in this session.
-    pub fn local_ui(&mut self, ui: &mut egui::Ui, shared: &Shared) {
+    /// The server's files.
+    pub fn files_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
+        self.browser.terminal_dir = match self.active {
+            Some(Pane::Term(id)) => self.terms.iter().find(|t| t.id == id),
+            _ => self.terms.first(),
+        }
+        .and_then(|t| t.term.cwd.clone());
+        let who = Who::of(&self.profile);
+        for a in self.browser.ui(ui, &who, settings.confirm_delete) {
+            self.browser_action(a, shared, settings);
+        }
+    }
+
+    pub fn local_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
         let Some(local) = &mut self.local else { return };
         for a in local.ui(ui, self.id) {
             match a {
-                LocalAction::Upload(paths) => self.browser_action(browser::Action::Upload(paths), shared),
+                LocalAction::Upload(paths) => self.browser_action(browser::Action::Upload(paths), shared, settings),
                 LocalAction::Download { paths, dir } => self.download_to(paths, dir, shared),
             }
         }
     }
 
-    pub fn browser_action(&mut self, action: browser::Action, shared: &Shared) {
+    pub fn browser_action(&mut self, action: browser::Action, shared: &Shared, settings: &Settings) {
         use browser::Action as A;
         match action {
             A::Navigate(p) => self.navigate(p, shared),
@@ -1848,7 +2039,7 @@ impl Session {
                 if let Some(files) =
                     crate::dialogs::FileDialog::new().id(UPLOAD_ID).set_title("Upload files").pick_files()
                 {
-                    self.browser_action(A::Upload(files), shared);
+                    self.browser_action(A::Upload(files), shared, settings);
                 }
             }
             A::Upload(files) => {
@@ -1863,19 +2054,42 @@ impl Session {
                 self.fs_op(shared, format!("Renamed to {to}"), move |fs| async move { fs.rename(&from, &to).await })
             }
             A::Delete(paths) => {
-                let n = paths.len();
-                self.fs_op(shared, format!("Deleted {n} item(s)"), move |fs| async move {
-                    for p in paths {
-                        fs.remove(&p).await?;
+                let Some(fs) = self.fs.clone() else { return self.notify("Not connected", true) };
+                let (events, id) = (shared.events.clone(), self.id);
+                let server = self.profile.display_name();
+                shared.rt.spawn(async move {
+                    let mut failed = Vec::new();
+                    for p in &paths {
+                        if let Err(e) = fs.remove(p).await {
+                            failed.push(format!("{p}: {e:#}"));
+                        }
                     }
-                    Ok(())
-                })
+                    let (n, bad) = (paths.len(), failed.len());
+                    let result = if bad == 0 {
+                        Ok(format!("Deleted {} from {server}", count(n, "item")))
+                    } else {
+                        // A folder that failed may have lost some of its files.
+                        Err(format!(
+                            "Deleted {} of {} from {server}. Not deleted, or only in part:\n{}",
+                            n - bad,
+                            count(n, "item"),
+                            failed.join("\n")
+                        ))
+                    };
+                    events.session(id, SessionMsg::OpDone { result });
+                });
             }
             A::Chmod { path, mode } => {
                 self.fs_op(shared, format!("Permissions of {path} set to {mode:o}"), move |fs| async move {
                     fs.chmod(&path, mode).await
                 })
             }
+            A::TerminalHere(dir) => {
+                self.start_dir = Some(dir);
+                self.open_terminal(shared, settings);
+                self.compact_view = CompactView::Panes;
+            }
+            A::TerminalFolder(dir) => self.navigate(dir, shared),
             A::CdInTerminal(dir) => self.send_to_terminal(format!("cd {}\r", ssh::shell_quote(&dir)).into_bytes()),
             A::ShowBackups(path) => {
                 let root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
@@ -1889,6 +2103,21 @@ impl Session {
         match action {
             EditorAction::Save { force, check } => self.save_editor(editor, force, check, shared, settings),
             EditorAction::Reload => self.reload_editor(editor, shared),
+            EditorAction::LookAgain => self.look_again(editor, shared),
+            EditorAction::PutBack => self.put_back(editor, shared),
+            EditorAction::Reveal | EditorAction::Backups | EditorAction::History | EditorAction::Compare => {
+                let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
+                let path = ed.session.path.clone();
+                match action {
+                    EditorAction::Reveal => {
+                        self.compact_view = CompactView::Files;
+                        self.reveal(&path, shared);
+                    }
+                    EditorAction::Backups => self.browser_action(browser::Action::ShowBackups(path), shared, settings),
+                    EditorAction::History => self.browser_action(browser::Action::History(path), shared, settings),
+                    _ => self.browser_action(browser::Action::Compare(vec![path]), shared, settings),
+                }
+            }
             EditorAction::RetryWithSudo => {
                 if let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) {
                     ed.state = EditorState::Busy("Checking sudo…".into());
@@ -2215,26 +2444,34 @@ impl Session {
             Cancel,
         }
         let connected = self.state == ConnState::Connected;
+        let who = Who::of(&self.profile);
         let mut answer = None;
         egui::Modal::new(egui::Id::new(("close-file", self.id))).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
-            ui.heading(format!("Save the changes to {}?", sftp::file_name(&ed.session.path)));
+            ui.heading(format!("Save {} before closing it?", sftp::file_name(&ed.session.path)));
+            who.line(ui);
+            ui.monospace(&ed.session.path);
             ui.label(if connected {
-                "They are not on the server yet."
+                "Your changes are only in the editor, not on the server."
             } else {
-                "They are not on the server yet, and it is not connected. Reconnect to save them."
+                "Your changes are only in the editor. The server is not connected: reconnect to save them."
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let save = ui.add_enabled(connected, crate::look::primary(ui, "Save and close"));
                 if save.clicked() || (connected && crate::dlg::enter(ui, false)) {
                     answer = Some(Answer::Save);
                 }
-                if ui.button("Close without saving").clicked() {
-                    answer = Some(Answer::Discard);
-                }
-                if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
+                if ui.button("Keep editing").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
                     answer = Some(Answer::Cancel);
+                }
+                ui.separator();
+                if ui
+                    .add(crate::look::danger(ui, "Discard changes"))
+                    .on_hover_text("The changes are gone for good")
+                    .clicked()
+                {
+                    answer = Some(Answer::Discard);
                 }
             });
         });
@@ -2527,7 +2764,13 @@ impl Session {
             }
             Some(Pane::Editor(id)) => {
                 let Some(ed) = self.editors.iter_mut().find(|e| e.id == id) else { return };
-                if let Some(action) = ed.ui(ui, settings.editor_font_size, settings.review_before_save) {
+                let place = Place {
+                    who: &Who::of(&self.profile),
+                    connected: self.state == ConnState::Connected && self.fs.is_some(),
+                    font_size: settings.editor_font_size,
+                    review: settings.review_before_save,
+                };
+                if let Some(action) = ed.ui(ui, &place) {
                     self.editor_action(id, action, shared, settings);
                 }
             }
@@ -2574,8 +2817,7 @@ impl Session {
                 }
             }
             Some(FindAction::Reveal(p)) => {
-                self.browser.reveal = Some(p.clone());
-                self.navigate(sftp::parent(&p), shared);
+                self.reveal(&p, shared);
             }
             Some(FindAction::Open(p)) => self.open_file(p, false, shared),
             None => {}
@@ -2720,39 +2962,56 @@ impl Session {
 
     fn backups_ui(&mut self, ctx: &egui::Context) -> Option<(String, PathBuf)> {
         let (path, list) = self.backups_view.as_ref()?;
+        let who = Who::of(&self.profile);
         let mut close = false;
         let mut restore = None;
         let mut compare = None;
         egui::Modal::new(egui::Id::new(("backups", self.id))).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
-            ui.heading(format!("Local backups of {path}"));
-            ui.label(RichText::new("Newest first. Times are UTC.").weak());
+            ui.set_max_width(crate::dlg::at_most(ui, 620.0));
+            ui.heading(format!("Backups of {}", sftp::file_name(path)));
+            who.line(ui);
+            ui.monospace(path);
+            ui.label(
+                RichText::new(
+                    "Kept on this computer each time MalasDoh saves the file: how it was just before. Restoring one \
+                     opens it in the editor; nothing is written until you save.",
+                )
+                .weak(),
+            );
             if list.is_empty() {
-                ui.label("None yet. A backup is made every time you save this file from MalasDoh.");
+                ui.label("None yet.");
             }
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for b in list {
-                    ui.horizontal(|ui| {
-                        ui.monospace(b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                        if ui
-                            .small_button("Restore…")
-                            .on_hover_text("Open this version in the editor and review the change before saving")
-                            .clicked()
-                        {
-                            restore = Some((path.clone(), b.clone()));
-                        }
-                        if ui
-                            .small_button("Compare")
-                            .on_hover_text("Compare this backup with the file on the server now")
-                            .clicked()
-                        {
-                            compare = Some(b.clone());
-                        }
-                        if ui.small_button("Copy path").clicked() {
-                            ui.ctx().copy_text(b.display().to_string());
-                        }
-                    });
-                }
+                egui::Grid::new("backup-list").num_columns(4).striped(true).show(ui, |ui| {
+                    for b in list {
+                        let when = edit::backup_time(b);
+                        let age = when.map_or_else(
+                            || b.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                            crate::dlg::ago,
+                        );
+                        ui.label(RichText::new(age).strong()).on_hover_text(b.display().to_string());
+                        ui.label(RichText::new(when.map(journal::format_time).unwrap_or_default()).weak());
+                        let size = std::fs::metadata(b).map(|m| sftp::human_size(m.len())).unwrap_or_default();
+                        ui.label(RichText::new(size).weak());
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Compare").on_hover_text("With the file on the server now").clicked() {
+                                compare = Some(b.clone());
+                            }
+                            if ui
+                                .small_button("Restore…")
+                                .on_hover_text("Open it in the editor and review before saving")
+                                .clicked()
+                            {
+                                restore = Some((path.clone(), b.clone()));
+                            }
+                            if ui.small_button("Copy path").clicked() {
+                                ui.ctx().copy_text(b.display().to_string());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
             });
             if ui.button("Close").clicked() || crate::dlg::escape(ui) {
                 close = true;

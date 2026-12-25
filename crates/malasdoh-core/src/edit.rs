@@ -126,6 +126,12 @@ pub struct EditSession {
 }
 
 impl EditSession {
+    /// `path` with the contents it was opened with.
+    pub fn new(path: &str, bytes: &[u8]) -> Result<Self> {
+        let (text, format) = text::decode(bytes).with_context(|| format!("cannot edit {path}"))?;
+        Ok(Self { path: path.to_string(), format, base_text: text, base_hash: sha256(bytes), size: bytes.len() as u64 })
+    }
+
     /// Treat `current` (the server's bytes now) as what was opened, e.g. after
     /// merging the user's edits onto someone else's newer version. Fails if it
     /// is not editable text.
@@ -306,14 +312,7 @@ impl RemoteIo {
     /// Open a file for editing.
     pub async fn open(&self, path: &str) -> Result<EditSession> {
         let bytes = self.read_bytes(path).await?.with_context(|| format!("{path} does not exist"))?;
-        let (text, format) = text::decode(&bytes).with_context(|| format!("cannot edit {path}"))?;
-        Ok(EditSession {
-            path: path.to_string(),
-            format,
-            base_text: text,
-            base_hash: sha256(&bytes),
-            size: bytes.len() as u64,
-        })
+        EditSession::new(path, &bytes)
     }
 
     /// What is on the server now, compared with what was opened.
@@ -519,6 +518,27 @@ impl RemoteIo {
         })
     }
 
+    /// Write `original` (a backup's bytes) back over whatever the file holds
+    /// now, after a save that went wrong, and check it is there. What it
+    /// replaces is kept in `backups` first. The session is then based on it.
+    pub async fn put_back(&self, s: &mut EditSession, original: &[u8], backups: &Path) -> Result<Option<PathBuf>> {
+        let now = self.read_bytes(&s.path).await?;
+        let kept = match &now {
+            Some(b) if b != original => Some(write_local_backup(backups, &s.path, b)?),
+            _ => None,
+        };
+        match &now {
+            None => self.create_new(&s.path, original, 0o644).await?,
+            Some(b) if b == original => {}
+            Some(_) => self.write_bytes(&s.path, original).await?,
+        }
+        if self.read_bytes(&s.path).await?.as_deref() != Some(original) {
+            bail!("{} was written, but reading it back did not match", s.path);
+        }
+        s.rebase(original)?;
+        Ok(kept)
+    }
+
     /// After [`SaveError::Unconfirmed`]: what is on the server now? `text` is
     /// what was being saved. When it is there whole, the session's base
     /// becomes it, as after a save.
@@ -650,6 +670,14 @@ pub fn write_local_backup(host_dir: &Path, remote_path: &str, original: &[u8]) -
     Ok(path)
 }
 
+/// When a backup was made (seconds since the epoch), from its name.
+pub fn backup_time(backup: &Path) -> Option<i64> {
+    let name = backup.file_name()?.to_str()?;
+    let stamp = name.rsplit('.').next()?.split('-').take(2).collect::<Vec<_>>().join("-");
+    let fmt = time::macros::format_description!("[year][month][day]-[hour][minute][second]Z");
+    Some(time::PrimitiveDateTime::parse(&stamp, &fmt).ok()?.assume_utc().unix_timestamp())
+}
+
 /// Local backups of a file, newest first.
 pub fn list_local_backups(host_dir: &Path, remote_path: &str) -> Vec<PathBuf> {
     let dir = backup_dir_for(host_dir, remote_path);
@@ -688,6 +716,10 @@ mod tests {
         let b = write_local_backup(dir.path(), "/etc/hosts", b"two").unwrap();
         write_local_backup(dir.path(), "/etc/hostname", b"other").unwrap();
         assert_eq!(list_local_backups(dir.path(), "/etc/hosts"), vec![b.clone(), a]);
+        let age = time::OffsetDateTime::now_utc().unix_timestamp() - backup_time(&b).unwrap();
+        assert!((0..60).contains(&age), "{age}");
+        assert_eq!(backup_time(Path::new("/b/x.conf.20261225-053650Z-1")), Some(1_798_177_010));
+        assert_eq!(backup_time(Path::new("/b/x.conf")), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

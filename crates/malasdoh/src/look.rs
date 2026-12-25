@@ -92,6 +92,29 @@ fn luma(c: Color32) -> f32 {
     (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0
 }
 
+/// WCAG contrast between two opaque colours: 1 (none) to 21. Text needs 4.5.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let ch = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Black or white, whichever reads better on `bg`.
+pub fn on(bg: Color32) -> Color32 {
+    if contrast(bg, Color32::WHITE) >= contrast(bg, Color32::BLACK) { Color32::WHITE } else { Color32::BLACK }
+}
+
+/// `c` moved towards `text` until it stands out from `bg` by `ratio`.
+fn at_contrast(c: Color32, text: Color32, bg: Color32, ratio: f32) -> Color32 {
+    (0..=10).map(|i| mix(c, text, i as f32 / 10.0)).find(|c| contrast(*c, bg) >= ratio).unwrap_or(text)
+}
+
 /// The colours `theme` gives egui, with `accent` in place of its own.
 pub fn visuals(theme: &AppTheme, accent: Option<Color32>) -> Visuals {
     let mut v = if theme.dark { Visuals::dark() } else { Visuals::light() };
@@ -129,6 +152,9 @@ pub fn visuals(theme: &AppTheme, accent: Option<Color32>) -> Visuals {
     } else if let Some(a) = accent {
         set_accent(&mut v, a);
     }
+    // Secondary text: quieter than the rest, but still easy to read.
+    let text = v.text_color();
+    v.weak_text_color = Some(at_contrast(mix(v.panel_fill, text, 0.55), text, v.panel_fill, 4.5));
     let s = Semantic::new(theme, &v);
     v.warn_fg_color = s.warn;
     v.error_fg_color = s.bad;
@@ -155,6 +181,7 @@ pub fn spacing(style: &mut egui::Style, touch: bool) {
     style.spacing.item_spacing = egui::vec2(8.0, 4.0);
     style.spacing.menu_margin = egui::Margin::same(6);
     style.spacing.window_margin = egui::Margin::same(10);
+    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
     if touch {
         style.spacing.button_padding = egui::vec2(10.0, 7.0);
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
@@ -288,6 +315,10 @@ pub struct Semantic {
     /// The main button of a dialog, with `on_accent` text.
     pub accent: Color32,
     pub on_accent: Color32,
+    /// Behind an environment's label (production uses `danger`).
+    pub env_staging: Color32,
+    pub env_dev: Color32,
+    pub env_other: Color32,
     pub syntax: Syntax,
     /// Changes whenever any colour above does (for caches).
     pub stamp: u64,
@@ -331,7 +362,7 @@ impl Semantic {
         // A light theme's selection colour is too pale for a button: its
         // link colour is the strong version of the same accent.
         let accent = if theme.dark { v.selection.bg_fill } else { v.hyperlink_color };
-        let on_accent = if luma(accent) > 0.55 { Color32::BLACK } else { Color32::WHITE };
+        let on_accent = on(accent);
         let danger = mix(a[1], Color32::BLACK, if theme.dark { 0.45 } else { 0.25 });
         let syntax = Syntax {
             comment: readable(mix(a[8], fg, 0.3)),
@@ -358,6 +389,9 @@ impl Semantic {
             on_danger: Color32::WHITE,
             accent,
             on_accent,
+            env_staging: mix(a[3], c(0xd9a400), 0.5),
+            env_dev: mix(a[4], c(0x1f6feb), 0.5),
+            env_other: mix(v.panel_fill, v.text_color(), 0.65),
             syntax,
             stamp: 0,
         };
@@ -453,6 +487,13 @@ pub fn apply(ctx: &egui::Context, themes: &[AppTheme], choice: &Choice) {
     ctx.set_theme(pref);
     let touch = is_touch(ctx);
     ctx.all_styles_mut(|s| spacing(s, touch));
+}
+
+/// Colour `ctx` with one theme, for tests.
+#[cfg(test)]
+pub fn apply_theme(ctx: &egui::Context, theme: &AppTheme) {
+    let choice = Choice { theme: &theme.name, system_dark: "", system_light: "", accent: "", terminal: SAME_AS_APP };
+    apply(ctx, std::slice::from_ref(theme), &choice);
 }
 
 /// Every terminal palette to choose from: the built-in ones, then those of
@@ -685,8 +726,14 @@ mod tests {
             let v = visuals(t, None);
             let gap = (luma(v.selection.bg_fill) - luma(v.selection.stroke.color)).abs();
             assert!(gap > 0.35, "{}: selected text {gap}", t.name);
-            let text = (luma(v.panel_fill) - luma(v.text_color())).abs();
-            assert!(text > 0.35, "{}: text on panel {text}", t.name);
+            let text = contrast(v.panel_fill, v.text_color());
+            assert!(text >= 4.5, "{}: text on panel {text}", t.name);
+            let weak = contrast(v.panel_fill, v.weak_text_color());
+            assert!(weak >= 4.5, "{}: weak text on panel {weak}", t.name);
+            let s = Semantic::new(t, &v);
+            for (bg, fg) in [(s.accent, s.on_accent), (s.danger, s.on_danger)] {
+                assert!(contrast(bg, fg) >= 4.5, "{}: button {}", t.name, contrast(bg, fg));
+            }
         }
         // An accent of your own replaces the theme's.
         let v = visuals(&all[2], Some(c(0xff0000)));

@@ -298,7 +298,10 @@ impl LocalBrowser {
         match &mut self.dialog {
             Dialog::None => {}
             Dialog::Rename { from, name } => {
-                if let Some(ok) = crate::browser::name_dialog(ctx, "Rename", name) {
+                if let Some(ok) = crate::browser::name_dialog(ctx, None, "Rename", "Rename", name, |n| {
+                    let same = from.file_name().is_some_and(|f| f.to_string_lossy() == n.trim());
+                    if n.trim().is_empty() || same { Err(String::new()) } else { check_name(n.trim()) }
+                }) {
                     if ok {
                         rename = Some((from.clone(), name.clone()));
                     }
@@ -306,7 +309,11 @@ impl LocalBrowser {
                 }
             }
             Dialog::NewFolder(name) => {
-                if let Some(ok) = crate::browser::name_dialog(ctx, "New folder", name) {
+                if let Some(ok) =
+                    crate::browser::name_dialog(ctx, None, "New folder on this computer", "Create", name, |n| {
+                        if n.trim().is_empty() { Err(String::new()) } else { check_name(n.trim()) }
+                    })
+                {
                     if ok {
                         new_folder = Some(name.clone());
                     }

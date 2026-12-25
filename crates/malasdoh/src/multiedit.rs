@@ -598,7 +598,13 @@ impl MultiEdit {
                     && let Check::Ready { prep, .. } = &h.check
                 {
                     let d = diff::diff(&prep.old_text, &prep.new_text, 3);
-                    crate::editor::diff_ui(ui, &d, egui::Id::new(("multi-edit-diff", i)));
+                    crate::diffview::show(
+                        ui,
+                        &d,
+                        egui::Id::new(("multi-edit-diff", i)),
+                        400.0,
+                        ["On the server now", "After the change"],
+                    );
                 }
             }
         });

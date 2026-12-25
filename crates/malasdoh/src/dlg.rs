@@ -63,6 +63,11 @@ fn ours(ctx: &egui::Context, layer: egui::LayerId) -> bool {
             })
 }
 
+/// Is the user working in the window or dialog being drawn?
+pub fn in_use(ui: &egui::Ui) -> bool {
+    ui.layer_id().order != egui::Order::Middle || ours(ui.ctx(), ui.layer_id())
+}
+
 /// [`enter`] for a window (not a modal dialog): only when it is the one
 /// being used.
 pub fn window_enter(ui: &egui::Ui, multiline: bool) -> bool {
@@ -120,4 +125,39 @@ pub fn at_most(ui: &egui::Ui, width: f32) -> f32 {
 /// (leaving some for a button beside it, as "Browse…" often is).
 pub fn field_width(ui: &egui::Ui, width: f32) -> f32 {
     width.min((ui.available_width() - 90.0).max(120.0))
+}
+
+/// "1 file", "3 files".
+pub fn count(n: usize, one: &str) -> String {
+    match (n, one.strip_suffix('y')) {
+        (1, _) => format!("1 {one}"),
+        (_, Some(stem)) if !stem.ends_with(['a', 'e', 'o']) => format!("{n} {stem}ies"),
+        _ => format!("{n} {one}s"),
+    }
+}
+
+/// How long ago `t` (seconds since the epoch) was: "5 minutes ago".
+pub fn ago(t: i64) -> String {
+    let s = (malasdoh_core::journal::now() - t).max(0) as usize;
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} ago", count(s / 60, "minute")),
+        3600..86400 => format!("{} ago", count(s / 3600, "hour")),
+        _ => format!("{} ago", count(s / 86400, "day")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts_and_ages_read_naturally() {
+        use super::{ago, count};
+        assert_eq!(count(1, "file"), "1 file");
+        assert_eq!(count(0, "file"), "0 files");
+        assert_eq!(count(2, "copy"), "2 copies");
+        assert_eq!(count(2, "day"), "2 days");
+        let now = malasdoh_core::journal::now();
+        assert_eq!(ago(now - 90), "1 minute ago");
+        assert_eq!(ago(now - 7300), "2 hours ago");
+    }
 }

@@ -239,7 +239,13 @@ impl PatchWindow {
                                 Status::New { text } => diff::diff("", text, 3),
                                 _ => Default::default(),
                             };
-                            crate::editor::diff_ui(ui, &d, egui::Id::new(("patch-diff", i)));
+                            crate::diffview::show(
+                                ui,
+                                &d,
+                                egui::Id::new(("patch-diff", i)),
+                                400.0,
+                                ["On the server now", "After the patch"],
+                            );
                         }
                     }
                 });

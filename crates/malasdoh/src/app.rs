@@ -1034,7 +1034,7 @@ impl App {
         s.check_alive();
         // Files picked for an upload (on phones, the picker answers later).
         if crate::dialogs::ready(crate::session::UPLOAD_ID) {
-            s.browser_action(crate::browser::Action::UploadPick, &shared);
+            s.browser_action(crate::browser::Action::UploadPick, &shared, &settings);
         }
         s.poll_external(&shared, &settings);
 
@@ -1070,17 +1070,14 @@ impl App {
             match s.compact_view {
                 V::Panes => s.pane_ui(ui, &shared, &settings),
                 V::Files => {
-                    let actions = s.browser.ui(ui, settings.confirm_delete);
-                    for a in actions {
-                        s.browser_action(a, &shared);
-                    }
+                    s.files_ui(ui, &shared, &settings);
                 }
-                V::Local => s.local_ui(ui, &shared),
+                V::Local => s.local_ui(ui, &shared, &settings),
             }
         } else {
             if s.local.is_some() {
                 egui::Panel::left(egui::Id::new(("local", s.id))).resizable(true).default_size(300.0).show(ui, |ui| {
-                    s.local_ui(ui, &shared);
+                    s.local_ui(ui, &shared, &settings);
                 });
             }
             egui::Panel::left(egui::Id::new(("browser", s.id))).resizable(true).default_size(320.0).show(ui, |ui| {
@@ -1088,10 +1085,7 @@ impl App {
                 if s.local.is_some() {
                     ui.label(RichText::new(format!("Server: {}", s.profile.display_name())).strong());
                 }
-                let actions = s.browser.ui(ui, settings.confirm_delete);
-                for a in actions {
-                    s.browser_action(a, &shared);
-                }
+                s.files_ui(ui, &shared, &settings);
             });
         }
         // Pane tabs: terminals, then open files.
@@ -1745,7 +1739,10 @@ impl App {
                 match tab {
                     SettingsTab::General => {
                         ui.checkbox(&mut s.review_before_save, "Show changes and ask before saving a remote file");
-                        ui.checkbox(&mut s.confirm_delete, "Ask before deleting remote files");
+                        ui.checkbox(
+                            &mut s.confirm_delete,
+                            "Ask before deleting files on a server (production always asks)",
+                        );
                         ui.checkbox(&mut s.reopen_on_start, "Reopen last session's connections and files on start");
                         if crate::lock::available() {
                             ui.checkbox(&mut s.app_lock, "Lock with fingerprint, face or PIN").on_hover_text(

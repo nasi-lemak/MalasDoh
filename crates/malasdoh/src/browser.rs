@@ -1,6 +1,8 @@
 //! The remote file browser. It only draws and collects intent; the session
 //! carries out each [`Action`] on the connection.
 
+use crate::dlg::count;
+use crate::identity::Who;
 use crate::listsel::KeyAction;
 use egui::{Align, Layout, RichText, Sense};
 use malasdoh_core::commands::Archive;
@@ -38,7 +40,12 @@ pub enum Action {
         path: String,
         mode: u32,
     },
+    /// Type `cd` into the terminal that is open.
     CdInTerminal(String),
+    /// A new terminal in this folder.
+    TerminalHere(String),
+    /// Show the folder the terminal is in.
+    TerminalFolder(String),
     ShowBackups(String),
     Chown {
         paths: Vec<String>,
@@ -87,10 +94,19 @@ enum Dialog {
         from: String,
         name: String,
     },
-    NewFolder(String),
-    NewFile(String),
+    /// `dir` is where the dialog was opened: following the terminal may have
+    /// moved the list on since.
+    NewFolder {
+        dir: String,
+        name: String,
+    },
+    NewFile {
+        dir: String,
+        name: String,
+    },
     Chmod {
         path: String,
+        dir: bool,
         mode: String,
     },
     ConfirmDelete(Vec<String>),
@@ -102,6 +118,7 @@ enum Dialog {
         has_dir: bool,
     },
     Symlink {
+        dir: String,
         name: String,
         target: String,
     },
@@ -147,6 +164,8 @@ pub struct Browser {
     pub root: bool,
     /// Switching to or from root is under way.
     pub root_pending: bool,
+    /// The folder the terminal shown says it is in, if it does.
+    pub terminal_dir: Option<String>,
 }
 
 impl Browser {
@@ -197,162 +216,28 @@ impl Browser {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, confirm_delete: bool) -> Vec<Action> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, who: &Who, confirm_delete: bool) -> Vec<Action> {
         let mut actions = Vec::new();
-
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked()
-            {
-                self.history(false, &mut actions);
-            }
-            if !self.forward.is_empty() && ui.button("➡").on_hover_text("Forward (Alt+Right)").clicked() {
-                self.history(true, &mut actions);
-            }
-            if ui.button("⬆").on_hover_text("Parent folder (Alt+Up or Backspace)").clicked() && !self.path.is_empty()
-            {
-                actions.push(Action::Navigate(sftp::parent(&self.path)));
-            }
-            if ui.button("⟳").on_hover_text("Refresh (F5)").clicked() {
-                actions.push(Action::Refresh);
-            }
-            let label = if self.root {
-                RichText::new("root")
-                    .strong()
-                    .color(crate::look::sem(ui.ctx()).on_danger)
-                    .background_color(crate::look::sem(ui.ctx()).danger)
-            } else {
-                RichText::new("root")
-            };
-            let tip = if self.root {
-                "Browsing as root through sudo. Click to go back to your own user."
-            } else {
-                "Browse, transfer and edit as root (SFTP through sudo)"
-            };
-            if ui.add_enabled(!self.root_pending, egui::Button::new(label)).on_hover_text(tip).clicked() {
-                actions.push(Action::ToggleRoot);
-            }
-            // A long path shows its end, which says where you are, until the
-            // box is clicked: then all of it, selected.
-            let id = egui::Id::new(("path", self.session));
-            let mut short = None;
-            if !ui.memory(|m| m.has_focus(id)) {
-                let font = egui::TextStyle::Body.resolve(ui.style());
-                let room = ui.available_width() - 10.0;
-                let width =
-                    |t: &str| ui.painter().layout_no_wrap(t.into(), font.clone(), egui::Color32::WHITE).size().x;
-                short = path_end(&self.path_input, |t| width(t) <= room);
-            }
-            let cut = short.is_some();
-            let mut r = ui.add(
-                egui::TextEdit::singleline(short.as_mut().unwrap_or(&mut self.path_input))
-                    .id(id)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("/path"),
-            );
-            if cut {
-                if r.gained_focus() {
-                    crate::shortcut::focus_select(ui.ctx(), id, self.path_input.chars().count());
-                }
-                r = r.on_hover_text(&self.path_input);
-            }
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                actions.push(Action::Navigate(self.path_input.trim().to_string()));
-            }
-        });
-        ui.horizontal(|ui| {
+        self.path_row(ui, &mut actions);
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .id(egui::Id::new(("filter", self.session)))
                     .hint_text("Filter (Ctrl+F)")
                     .desired_width(110.0),
             );
-            ui.checkbox(&mut self.show_hidden, "Hidden");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("+ New", |ui| {
-                    if ui.button("New file…").clicked() {
-                        self.dialog = Dialog::NewFile(String::new());
-                    }
-                    if ui.add(egui::Button::new("New folder…").shortcut_text("Ctrl+Shift+N")).clicked() {
-                        self.dialog = Dialog::NewFolder(String::new());
-                    }
-                    if ui.button("New symlink…").clicked() {
-                        self.dialog = Dialog::Symlink { name: String::new(), target: String::new() };
-                    }
-                    if ui.button("Upload files…").clicked() {
-                        actions.push(Action::UploadPick);
-                    }
-                    ui.separator();
-                    if ui.button("Compare / sync with a local folder…").clicked() {
-                        actions.push(Action::OpenSync);
-                    }
-                    if ui
-                        .button("Apply a patch…")
-                        .on_hover_text("diff -u or git diff, checked before anything is written")
-                        .clicked()
-                    {
-                        actions.push(Action::OpenPatch);
-                    }
-                });
-                if !self.sel.selected.is_empty() && ui.button("⬇").on_hover_text("Download selected").clicked() {
-                    actions.push(Action::Download(self.sel.selected.clone()));
-                }
-                if ui.button("🔍").on_hover_text("Find files by name or contents").clicked() {
-                    actions.push(Action::OpenFind);
-                }
-            });
+            if !self.filter.is_empty() && ui.small_button("✖").on_hover_text("Clear the filter").clicked() {
+                self.filter.clear();
+            }
+            ui.checkbox(&mut self.show_hidden, "Hidden").on_hover_text("Files whose name starts with a dot");
+            self.root_state(ui, &mut actions);
         });
-        ui.horizontal(|ui| {
-            let here = self.path.clone();
-            let marked = self.bookmarks.contains(&here);
-            ui.menu_button("Bookmarks", |ui| {
-                let label = if marked { "Remove this folder" } else { "Bookmark this folder" };
-                if ui.add_enabled(!here.is_empty(), egui::Button::new(label)).clicked() {
-                    actions.push(Action::ToggleBookmark(here.clone()));
-                    ui.close();
-                }
-                if !self.bookmarks.is_empty() {
-                    ui.separator();
-                }
-                for b in &self.bookmarks {
-                    if ui.selectable_label(*b == here, b).clicked() {
-                        actions.push(Action::Navigate(b.clone()));
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Saved folders for this connection");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let arrow = if self.descending { "⬇" } else { "⬆" };
-                if ui.small_button(arrow).on_hover_text("Reverse the order").clicked() {
-                    self.descending = !self.descending;
-                }
-                egui::ComboBox::from_id_salt(("sort", self.session))
-                    .selected_text(match self.sort {
-                        SortBy::Name => "Name",
-                        SortBy::Size => "Size",
-                        SortBy::Modified => "Modified",
-                    })
-                    .width(80.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.sort, SortBy::Name, "Name");
-                        ui.selectable_value(&mut self.sort, SortBy::Size, "Size");
-                        ui.selectable_value(&mut self.sort, SortBy::Modified, "Modified");
-                    });
-                ui.label("Sort");
-            });
-        });
+        self.action_row(ui, &mut actions);
         if let Some(n) = &self.note {
             ui.label(RichText::new(n).weak().small());
         }
         if let Some(e) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, e);
-        }
-        if self.loading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Loading…");
-            });
         }
         ui.separator();
 
@@ -369,8 +254,14 @@ impl Browser {
             .cloned()
             .collect();
         sort_entries(&mut visible, self.sort, self.descending);
-        // The date column only when there is room for it.
-        let show_time = ui.available_width() > 430.0 || self.sort == SortBy::Modified;
+        // Only what is in view stays selected: Delete and Download must not
+        // reach files the filter hides.
+        if !self.sel.selected.is_empty() {
+            let shown: std::collections::HashSet<&str> = visible.iter().map(|e| e.path.as_str()).collect();
+            self.sel.retain(|p| shown.contains(p.as_str()));
+        }
+        let cols = Columns::new(ui, self.sort);
+        self.header_ui(ui, &cols, visible.len());
 
         // Rows a finger can hit on a touch screen.
         let pad = if crate::look::is_touch(ui.ctx()) { 18.0 } else { 4.0 };
@@ -410,11 +301,14 @@ impl Browser {
                     self.filter.chars().count(),
                 );
             }
-            Some(KeyAction::NewFolder) => self.dialog = Dialog::NewFolder(String::new()),
+            Some(KeyAction::NewFolder) if !self.path.is_empty() => {
+                self.dialog = Dialog::NewFolder { dir: self.path.clone(), name: String::new() }
+            }
             Some(KeyAction::Copy) => ui.ctx().copy_text(self.sel.selected.join("\n")),
             _ => {}
         }
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        // Each folder keeps its own place in the list, for Back.
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("files", &self.path));
         if let Some(i) = scroll_to
             && let Some(y) = crate::listsel::scroll_for(i, row_h, self.list_view.0, self.list_view.1)
         {
@@ -422,28 +316,349 @@ impl Browser {
         }
         let pane = area.show_rows(ui, row_h, visible.len(), |ui, range| {
             for e in &visible[range] {
-                self.row_ui(ui, e, &order, row_h, show_time, &mut actions);
+                self.row_ui(ui, e, &order, row_h, &cols, &mut actions);
             }
         });
+        if visible.is_empty() {
+            self.empty_ui(ui, pane.inner_rect);
+        }
         self.list_view = (pane.state.offset.y, pane.inner_rect.height());
         self.sel.track_focus(ui, pane.inner_rect);
-        // Local files dragged from the local pane upload into this folder.
-        let drop = ui.interact(pane.inner_rect, egui::Id::new(("remote-drop", self.session)), Sense::hover());
-        if drop.dnd_hover_payload::<crate::local::LocalDrag>().is_some() {
-            ui.painter().rect_stroke(pane.inner_rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+        if self.sel.focused {
+            // The arrow keys and Delete go here.
+            let line = egui::Stroke::new(1.0, crate::look::sem(ui.ctx()).accent);
+            ui.painter().rect_stroke(pane.inner_rect, 2.0, line, egui::StrokeKind::Inside);
+        }
+        // Files dragged from this computer (its pane, or another program)
+        // upload into this folder; say so before they are let go.
+        let into = pane.inner_rect;
+        let drop = ui.interact(into, egui::Id::new(("remote-drop", self.session)), Sense::hover());
+        let outside = ui.input(|i| i.raw.hovered_files.len());
+        let inside = drop.dnd_hover_payload::<crate::local::LocalDrag>().map(|p| p.0.len());
+        if let Some(n) = inside.or((outside > 0).then_some(outside)) {
+            let s = crate::look::sem(ui.ctx());
+            let painter = ui.painter();
+            painter.rect_filled(into, 4.0, ui.visuals().panel_fill.gamma_multiply(0.85));
+            painter.rect_stroke(into, 4.0, egui::Stroke::new(2.0, s.accent), egui::StrokeKind::Inside);
+            let text = format!("Upload {} to {}\n{}", count(n, "item"), who.name, self.path);
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let galley = painter.layout(text, font, ui.visuals().strong_text_color(), into.width() - 24.0);
+            painter.galley(into.center() - galley.size() / 2.0, galley, ui.visuals().strong_text_color());
         }
         if let Some(p) = drop.dnd_release_payload::<crate::local::LocalDrag>() {
             actions.push(Action::Upload(p.0.clone()));
         }
-
-        // Files dropped from the desktop upload into the current folder.
         let dropped: Vec<_> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             actions.push(Action::Upload(dropped));
         }
 
-        self.dialog_ui(ui.ctx(), confirm_delete, &mut actions);
+        self.dialog_ui(ui.ctx(), who, confirm_delete, &mut actions);
         actions
+    }
+
+    fn path_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked()
+            {
+                self.history(false, actions);
+            }
+            if ui
+                .add_enabled(!self.forward.is_empty(), egui::Button::new("➡"))
+                .on_hover_text("Forward (Alt+Right)")
+                .clicked()
+            {
+                self.history(true, actions);
+            }
+            let up = !self.path.is_empty() && self.path != "/";
+            if ui.add_enabled(up, egui::Button::new("⬆")).on_hover_text("Parent folder (Alt+Up or Backspace)").clicked()
+            {
+                actions.push(Action::Navigate(sftp::parent(&self.path)));
+            }
+            if ui.button("⟳").on_hover_text("Refresh (F5)").clicked() {
+                actions.push(Action::Refresh);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.folders_menu(ui, actions);
+                self.path_box(ui, actions);
+            });
+        });
+    }
+
+    /// Saved folders, the ones visited lately, and each folder above.
+    fn folders_menu(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let here = self.path.clone();
+        let marked = self.bookmarks.contains(&here);
+        let star = if marked { "★ ⏷" } else { "☆ ⏷" };
+        ui.menu_button(star, |ui| {
+            let mut go = |ui: &mut egui::Ui, dir: &String| {
+                if ui.selectable_label(*dir == here, dir).clicked() {
+                    actions.push(Action::Navigate(dir.clone()));
+                    ui.close();
+                }
+            };
+            let mut above = Vec::new();
+            let mut p = here.clone();
+            while !p.is_empty() && p != "/" {
+                p = sftp::parent(&p);
+                above.push(p.clone());
+            }
+            if !self.bookmarks.is_empty() {
+                ui.label(RichText::new("Bookmarks").weak());
+                self.bookmarks.iter().for_each(|b| go(ui, b));
+            }
+            let mut recent: Vec<&String> = Vec::new();
+            for d in self.back.iter().rev().filter(|d| **d != here && !above.contains(d)) {
+                if !recent.contains(&d) && recent.len() < 8 {
+                    recent.push(d);
+                }
+            }
+            if !recent.is_empty() {
+                ui.label(RichText::new("Visited lately").weak());
+                recent.into_iter().for_each(|d| go(ui, d));
+            }
+            if !above.is_empty() {
+                ui.label(RichText::new("Folders above").weak());
+                above.iter().for_each(|d| go(ui, d));
+            }
+            ui.separator();
+            let label = if marked { "Remove this folder's bookmark" } else { "Bookmark this folder" };
+            if ui.add_enabled(!here.is_empty(), egui::Button::new(label)).clicked() {
+                actions.push(Action::ToggleBookmark(here.clone()));
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Bookmarks, folders visited lately, and the folders above this one");
+    }
+
+    fn path_box(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // A long path shows its end, which says where you are, until the
+        // box is clicked: then all of it, selected.
+        let id = egui::Id::new(("path", self.session));
+        let mut short = None;
+        if !ui.memory(|m| m.has_focus(id)) {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let room = ui.available_width() - 10.0;
+            let width = |t: &str| ui.painter().layout_no_wrap(t.into(), font.clone(), egui::Color32::WHITE).size().x;
+            short = path_end(&self.path_input, |t| width(t) <= room);
+        }
+        let cut = short.is_some();
+        let mut r = ui.add(
+            egui::TextEdit::singleline(short.as_mut().unwrap_or(&mut self.path_input))
+                .id(id)
+                .desired_width(f32::INFINITY)
+                .hint_text("/path"),
+        );
+        if cut {
+            if r.gained_focus() {
+                crate::shortcut::focus_select(ui.ctx(), id, self.path_input.chars().count());
+            }
+            r = r.on_hover_text(&self.path_input);
+        }
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                actions.push(Action::Navigate(self.path_input.trim().to_string()));
+            } else {
+                // Left without Enter: the box says where the list is.
+                self.path_input = self.path.clone();
+            }
+        }
+    }
+
+    /// Says so while the list works as root, with the way out.
+    fn root_state(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let s = crate::look::sem(ui.ctx());
+        if self.root_pending {
+            ui.spinner();
+            ui.label("Checking sudo…");
+        } else if self.root {
+            ui.label(RichText::new(" AS ROOT ").strong().color(s.on_danger).background_color(s.danger))
+                .on_hover_text("Everything done in this list is done as root");
+            if ui.button("Stop").on_hover_text("Go back to your own user").clicked() {
+                actions.push(Action::ToggleRoot);
+            }
+        }
+    }
+
+    /// What can be done now: with the selected files, or else in the folder.
+    /// Everything on the right-click menu can be reached from here.
+    fn action_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            let picked: Vec<RemoteEntry> =
+                self.entries.iter().filter(|e| self.sel.selected.contains(&e.path)).cloned().collect();
+            let Some(first) = picked.first() else { return self.folder_actions(ui, actions) };
+            if picked.len() == 1 {
+                if first.is_dir_like() {
+                    if ui.button("Open").on_hover_text("Enter").clicked() {
+                        actions.push(Action::Navigate(first.path.clone()));
+                    }
+                } else if ui.button("Edit").on_hover_text("Enter").clicked() {
+                    actions.push(Action::Edit { path: first.path.clone(), sudo: self.root });
+                }
+            }
+            if ui.button("Download…").clicked() {
+                actions.push(Action::Download(self.sel.selected.clone()));
+            }
+            if ui.button("Delete…").on_hover_text("Del").clicked() {
+                self.dialog = Dialog::ConfirmDelete(self.sel.selected.clone());
+            }
+            ui.menu_button("More ⏷", |ui| self.entry_menu(ui, first, actions));
+            if ui.button("✖").on_hover_text("Select nothing (Esc)").clicked() {
+                self.sel.clear();
+            }
+        });
+    }
+
+    fn folder_actions(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let dir = self.path.clone();
+        let ready = !dir.is_empty();
+        if ui.add_enabled(ready, egui::Button::new("Upload…")).on_hover_text("Copy files into this folder").clicked()
+        {
+            actions.push(Action::UploadPick);
+        }
+        ui.add_enabled_ui(ready, |ui| {
+            ui.menu_button("New ⏷", |ui| {
+                if ui.add(egui::Button::new("Folder…").shortcut_text("Ctrl+Shift+N")).clicked() {
+                    self.dialog = Dialog::NewFolder { dir: dir.clone(), name: String::new() };
+                }
+                if ui.button("File…").clicked() {
+                    self.dialog = Dialog::NewFile { dir: dir.clone(), name: String::new() };
+                }
+                if ui.button("Symbolic link…").clicked() {
+                    self.dialog = Dialog::Symlink { dir: dir.clone(), name: String::new(), target: String::new() };
+                }
+            });
+            ui.menu_button("Terminal ⏷", |ui| {
+                if ui.button("Open a terminal here").clicked() {
+                    actions.push(Action::TerminalHere(dir.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button("Type cd into the open terminal")
+                    .on_hover_text("Only when its shell is waiting for a command: it goes to whatever is running")
+                    .clicked()
+                {
+                    actions.push(Action::CdInTerminal(dir.clone()));
+                    ui.close();
+                }
+                ui.separator();
+                let known = self.terminal_dir.clone();
+                let r = ui.add_enabled(known.is_some(), egui::Button::new("Show the terminal's folder"));
+                let r = r.on_disabled_hover_text(
+                    "The terminal has not said which folder it is in. Turn on \"Follow the terminal's folder\" in the \
+                     connection's settings.",
+                );
+                if let Some(d) = known.filter(|_| r.clicked()) {
+                    actions.push(Action::TerminalFolder(d));
+                    ui.close();
+                }
+            });
+            ui.menu_button("More ⏷", |ui| {
+                if ui.button("Find files…").on_hover_text("By name or contents, in this folder and below").clicked() {
+                    actions.push(Action::OpenFind);
+                    ui.close();
+                }
+                if ui
+                    .button("Sync with a folder on this computer…")
+                    .on_hover_text("Compare first; then choose what to copy")
+                    .clicked()
+                {
+                    actions.push(Action::OpenSync);
+                    ui.close();
+                }
+                if ui
+                    .button("Apply a patch…")
+                    .on_hover_text("diff -u or git diff, checked before anything is written")
+                    .clicked()
+                {
+                    actions.push(Action::OpenPatch);
+                    ui.close();
+                }
+                ui.separator();
+                let root = if self.root { "Stop browsing as root" } else { "Browse as root…" };
+                if ui
+                    .add_enabled(!self.root_pending, egui::Button::new(root))
+                    .on_hover_text("See, transfer and edit files as root, with sudo. The list says so while it lasts.")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleRoot);
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    /// Column names; a click sorts, another turns the order round.
+    fn header_ui(&mut self, ui: &mut egui::Ui, cols: &Columns, shown: usize) {
+        let h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+        let inner = rect.shrink2(egui::vec2(6.0, 0.0));
+        let x = cols.edges(inner);
+        let mut head = |by: SortBy, name: String, span: egui::Rangef, align: egui::Align2| {
+            if span.span() < 1.0 {
+                return;
+            }
+            let r = egui::Rect::from_x_y_ranges(span, rect.y_range());
+            let resp = ui.interact(r, egui::Id::new(("sort", self.session, name.split(' ').next())), Sense::click());
+            let arrow = match (self.sort == by, self.descending) {
+                (true, false) => " ⏶",
+                (true, true) => " ⏷",
+                _ => "",
+            };
+            let v = ui.visuals();
+            let color = if resp.hovered() { v.strong_text_color() } else { v.weak_text_color() };
+            let font = egui::FontId::proportional(11.5);
+            ui.painter_at(r).text(align.pos_in_rect(&r), align, format!("{name}{arrow}"), font, color);
+            if resp.on_hover_text("Sort by this").clicked() {
+                self.descending = self.sort == by && !self.descending;
+                self.sort = by;
+            }
+        };
+        let total = self.entries.len();
+        let of = if shown == total { count(total, "item") } else { format!("{shown} of {}", count(total, "item")) };
+        let of = match self.sel.selected.len() {
+            _ if self.loading => "loading…".to_string(),
+            0 => of,
+            n => {
+                let size: u64 = self
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_dir_like() && self.sel.contains(&e.path))
+                    .map(|e| e.size)
+                    .sum();
+                let size = if size > 0 { format!(", {}", human_size(size)) } else { String::new() };
+                format!("{n} of {shown} selected{size}")
+            }
+        };
+        head(SortBy::Name, format!("Name ({of})"), x.name, egui::Align2::LEFT_CENTER);
+        head(SortBy::Size, "Size".into(), x.size, egui::Align2::RIGHT_CENTER);
+        head(SortBy::Modified, "Changed".into(), x.time, egui::Align2::RIGHT_CENTER);
+    }
+
+    /// Why the list is empty, and what to do about it.
+    fn empty_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let hidden = self.entries.iter().filter(|e| e.name.starts_with('.')).count();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(12.0)), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(16.0);
+                if self.path.is_empty() || (self.loading && self.entries.is_empty()) {
+                    ui.label("Loading…");
+                } else if self.entries.is_empty() {
+                    ui.label("This folder is empty.");
+                } else if !self.filter.is_empty() {
+                    ui.label(format!("Nothing here matches \"{}\".", self.filter));
+                    if ui.button("Clear the filter").clicked() {
+                        self.filter.clear();
+                    }
+                } else {
+                    ui.label(format!("Only {} here.", count(hidden, "hidden file")));
+                    if ui.button("Show hidden files").clicked() {
+                        self.show_hidden = true;
+                    }
+                }
+            });
+        });
     }
 
     /// Back (or Forward, with `forward`) through the folders visited.
@@ -462,7 +677,7 @@ impl Browser {
         e: &RemoteEntry,
         order: &[String],
         row_h: f32,
-        show_time: bool,
+        cols: &Columns,
         actions: &mut Vec<Action>,
     ) {
         let selected = self.sel.selected.contains(&e.path);
@@ -485,40 +700,21 @@ impl Browser {
         let small = egui::TextStyle::Monospace.resolve(ui.style());
         let weak = ui.visuals().weak_text_color();
         let painter = ui.painter_at(rect);
-        let mut right = inner.right();
-        if let Some(m) = e.mode {
-            let r = painter.text(
-                egui::pos2(right, inner.center().y),
-                egui::Align2::RIGHT_CENTER,
-                mode_string(m),
-                small.clone(),
-                weak,
-            );
-            right = r.left() - 10.0;
-        }
-        if show_time && let Some(t) = e.mtime {
-            let r = painter.text(
-                egui::pos2(right, inner.center().y),
-                egui::Align2::RIGHT_CENTER,
-                short_time(t),
-                small.clone(),
-                weak,
-            );
-            right = r.left() - 10.0;
-        }
+        let x = cols.edges(inner);
+        let cell = |span: egui::Rangef, text: String, font: &egui::FontId| {
+            if span.span() >= 1.0 {
+                let at = egui::pos2(span.max, inner.center().y);
+                painter.text(at, egui::Align2::RIGHT_CENTER, text, font.clone(), weak);
+            }
+        };
+        cell(x.mode, e.mode.map(mode_string).unwrap_or_default(), &small);
+        cell(x.time, e.mtime.map(short_time).unwrap_or_default(), &body);
         if !e.is_dir_like() {
-            let r = painter.text(
-                egui::pos2(right, inner.center().y),
-                egui::Align2::RIGHT_CENTER,
-                human_size(e.size),
-                body.clone(),
-                weak,
-            );
-            right = r.left() - 10.0;
+            cell(x.size, human_size(e.size), &body);
         }
         let name_color =
             if e.is_dir_like() || selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-        let name_rect = egui::Rect::from_min_max(inner.min, egui::pos2(right, inner.max.y));
+        let name_rect = egui::Rect::from_x_y_ranges(x.name, rect.y_range());
         ui.painter_at(name_rect).text(
             egui::pos2(inner.left(), inner.center().y),
             egui::Align2::LEFT_CENTER,
@@ -561,13 +757,21 @@ impl Browser {
             if !self.sel.contains(&e.path) {
                 self.sel.only(&e.path);
             }
+            self.entry_menu(ui, e, actions);
+        });
+    }
+
+    /// Everything that can be done with `e` and the rest of the selection.
+    fn entry_menu(&mut self, ui: &mut egui::Ui, e: &RemoteEntry, actions: &mut Vec<Action>) {
+        let n = self.sel.selected.len();
+        if n == 1 {
             if e.is_dir_like() {
                 if ui.button("Open").clicked() {
                     actions.push(Action::Navigate(e.path.clone()));
                     ui.close();
                 }
-                if ui.button("cd here in terminal").clicked() {
-                    actions.push(Action::CdInTerminal(e.path.clone()));
+                if ui.button("Open a terminal here").clicked() {
+                    actions.push(Action::TerminalHere(e.path.clone()));
                     ui.close();
                 }
             } else {
@@ -591,7 +795,7 @@ impl Browser {
                     actions.push(Action::ExternalEdit(e.path.clone()));
                     ui.close();
                 }
-                if ui.button("Local backups…").clicked() {
+                if ui.button("Backups…").on_hover_text("Earlier versions, kept on this computer").clicked() {
                     actions.push(Action::ShowBackups(e.path.clone()));
                     ui.close();
                 }
@@ -621,19 +825,19 @@ impl Browser {
                     }
                 }
                 ui.separator();
-                if self.sel.selected.len() == 2 {
-                    if ui.button("Compare the two selected files").clicked() {
-                        actions.push(Action::Compare(self.sel.selected.clone()));
-                        ui.close();
-                    }
-                } else if ui.button("Compare with…").on_hover_text("Another server, a local file or a backup").clicked()
-                {
+                if ui.button("Compare with…").on_hover_text("Another server, a local file or a backup").clicked() {
                     actions.push(Action::Compare(vec![e.path.clone()]));
                     ui.close();
                 }
             }
             ui.separator();
-            if ui.button("Download").clicked() {
+        }
+        {
+            if n == 2 && ui.button("Compare the two selected files").clicked() {
+                actions.push(Action::Compare(self.sel.selected.clone()));
+                ui.close();
+            }
+            if ui.button("Download…").clicked() {
                 actions.push(Action::Download(self.sel.selected.clone()));
                 ui.close();
             }
@@ -641,16 +845,21 @@ impl Browser {
                 actions.push(Action::CopyToServer(self.sel.selected.clone()));
                 ui.close();
             }
-            if ui.add(egui::Button::new("Copy path").shortcut_text("Ctrl+C")).clicked() {
+            let copy = if n == 1 { "Copy path" } else { "Copy paths" };
+            if ui.add(egui::Button::new(copy).shortcut_text("Ctrl+C")).clicked() {
                 ui.ctx().copy_text(self.sel.selected.join("\n"));
                 ui.close();
             }
-            if ui.add(egui::Button::new("Rename…").shortcut_text("F2")).clicked() {
+            if n == 1 && ui.add(egui::Button::new("Rename…").shortcut_text("F2")).clicked() {
                 self.dialog = Dialog::Rename { from: e.path.clone(), name: e.name.clone() };
                 ui.close();
             }
-            if ui.button("Permissions…").clicked() {
-                self.dialog = Dialog::Chmod { path: e.path.clone(), mode: format!("{:o}", e.mode.unwrap_or(0o644)) };
+            if n == 1 && ui.button("Permissions…").clicked() {
+                self.dialog = Dialog::Chmod {
+                    path: e.path.clone(),
+                    dir: e.is_dir_like(),
+                    mode: format!("{:o}", e.mode.unwrap_or(0o644) & 0o7777),
+                };
                 ui.close();
             }
             if ui.button("Owner…").on_hover_text("chown").clicked() {
@@ -672,41 +881,72 @@ impl Browser {
                 ui.close();
             }
             ui.separator();
-            let n = self.sel.selected.len();
-            let label = if n > 1 { format!("Delete {n} items") } else { "Delete".into() };
+            let label = if n > 1 { format!("Delete {n} items…") } else { "Delete…".into() };
             if ui.add(egui::Button::new(label).shortcut_text("Del")).clicked() {
                 self.dialog = Dialog::ConfirmDelete(self.sel.selected.clone());
                 ui.close();
             }
-        });
+        }
     }
 
-    fn dialog_ui(&mut self, ctx: &egui::Context, confirm_delete: bool, actions: &mut Vec<Action>) {
+    fn dialog_ui(&mut self, ctx: &egui::Context, who: &Who, confirm_delete: bool, actions: &mut Vec<Action>) {
         let dir = self.path.clone();
+        // A name that can be used in `dir`, other than `but`.
+        let taken: Vec<String> = self.entries.iter().map(|e| e.name.clone()).collect();
+        let listed = dir.clone();
+        let check = move |dir: &str, but: &str, name: &str| -> Result<(), String> {
+            let name = name.trim();
+            if name.is_empty() || name == but {
+                return Err(String::new());
+            }
+            if name.contains('/') || name == "." || name == ".." {
+                return Err("A name cannot contain / or be . or ..".into());
+            }
+            if dir == listed && taken.iter().any(|t| t == name) {
+                return Err(format!("{name} is already there"));
+            }
+            Ok(())
+        };
         let mut close = false;
         match &mut self.dialog {
             Dialog::None => {}
-            Dialog::ConfirmDelete(paths) if !confirm_delete => {
+            // Production always asks.
+            Dialog::ConfirmDelete(paths) if !confirm_delete && !who.is_production() => {
                 actions.push(Action::Delete(std::mem::take(paths)));
                 close = true;
             }
             Dialog::ConfirmDelete(paths) => {
+                let dirs = self.entries.iter().filter(|e| paths.contains(&e.path) && e.kind == EntryKind::Dir).count();
+                let what = match (paths.as_slice(), dirs) {
+                    ([one], _) => sftp::file_name(one).to_string(),
+                    _ => count(paths.len(), "item"),
+                };
                 egui::Modal::new("confirm-delete".into()).show(ctx, |ui| {
                     crate::dlg::fit_modal(ui);
-                    ui.heading("Delete from the server?");
+                    ui.set_max_width(crate::dlg::at_most(ui, 560.0));
+                    ui.heading(format!("Delete {what} from the server?"));
+                    who.line(ui);
                     for p in paths.iter().take(10) {
                         ui.monospace(p);
                     }
                     if paths.len() > 10 {
                         ui.label(format!("…and {} more", paths.len() - 10));
                     }
-                    ui.label("Folders are deleted with everything in them. This cannot be undone.");
+                    if dirs > 0 {
+                        ui.label(format!("{} with everything inside.", count(dirs, "folder")));
+                    }
+                    if self.root {
+                        ui.label("They are deleted as root.");
+                    }
+                    ui.label("This cannot be undone: there is no bin and no backup.");
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.add(crate::look::danger(ui, "Delete")).clicked() || crate::dlg::enter(ui, false) {
+                        // No Enter: Del then Enter is too easily one movement.
+                        if ui.add(crate::look::danger(ui, format!("Delete {what}"))).clicked() {
                             actions.push(Action::Delete(std::mem::take(paths)));
                             close = true;
                         }
-                        if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
+                        if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
                             close = true;
                         }
                     });
@@ -714,37 +954,37 @@ impl Browser {
             }
             Dialog::Rename { from, name } => {
                 let from = from.clone();
-                if let Some(ok) = name_dialog(ctx, "Rename", name) {
-                    if ok && !name.is_empty() {
-                        actions.push(Action::Rename { to: sftp::join(&sftp::parent(&from), name), from });
-                    }
-                    close = true;
-                }
-            }
-            Dialog::NewFolder(name) => {
-                if let Some(ok) = name_dialog(ctx, "New folder", name) {
-                    if ok && !name.is_empty() {
-                        actions.push(Action::Mkdir(sftp::join(&dir, name)));
-                    }
-                    close = true;
-                }
-            }
-            Dialog::NewFile(name) => {
-                if let Some(ok) = name_dialog(ctx, "New file", name) {
-                    if ok && !name.is_empty() {
-                        actions.push(Action::NewFile(sftp::join(&dir, name)));
-                    }
-                    close = true;
-                }
-            }
-            Dialog::Chmod { path, mode } => {
-                let path = path.clone();
-                if let Some(ok) = name_dialog(ctx, "Permissions (octal, e.g. 644)", mode) {
+                let (parent, old) = (sftp::parent(&from), sftp::file_name(&from).to_string());
+                let title = format!("Rename {old}");
+                if let Some(ok) = name_dialog(ctx, Some(who), &title, "Rename", name, |n| check(&parent, &old, n)) {
                     if ok {
-                        match u32::from_str_radix(mode.trim(), 8) {
-                            Ok(m) if m <= 0o7777 => actions.push(Action::Chmod { path, mode: m }),
-                            _ => self.error = Some(format!("“{mode}” is not an octal mode like 644 or 0755")),
-                        }
+                        actions.push(Action::Rename { to: sftp::join(&parent, name.trim()), from });
+                    }
+                    close = true;
+                }
+            }
+            Dialog::NewFolder { dir, name } => {
+                let title = format!("New folder in {dir}");
+                if let Some(ok) = name_dialog(ctx, Some(who), &title, "Create", name, |n| check(dir, "", n)) {
+                    if ok {
+                        actions.push(Action::Mkdir(sftp::join(dir, name.trim())));
+                    }
+                    close = true;
+                }
+            }
+            Dialog::NewFile { dir, name } => {
+                let title = format!("New file in {dir}");
+                if let Some(ok) = name_dialog(ctx, Some(who), &title, "Create", name, |n| check(dir, "", n)) {
+                    if ok {
+                        actions.push(Action::NewFile(sftp::join(dir, name.trim())));
+                    }
+                    close = true;
+                }
+            }
+            Dialog::Chmod { path, dir, mode } => {
+                if let Some(ok) = chmod_dialog(ctx, who, path, *dir, mode) {
+                    if let Some(m) = ok {
+                        actions.push(Action::Chmod { path: path.clone(), mode: m });
                     }
                     close = true;
                 }
@@ -753,6 +993,7 @@ impl Browser {
                 egui::Modal::new("owner-dialog".into()).show(ctx, |ui| {
                     crate::dlg::fit_modal(ui);
                     ui.heading("Change owner");
+                    who.line(ui);
                     for p in paths.iter().take(6) {
                         ui.monospace(p);
                     }
@@ -775,8 +1016,9 @@ impl Browser {
                         ui.colored_label(ui.visuals().warn_fg_color, e.to_string());
                     }
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(valid.is_ok(), egui::Button::new("Change")).clicked()
-                            || (valid.is_ok() && crate::dlg::enter(ui, false))
+                        if ui.add_enabled(valid.is_ok(), egui::Button::new("Change owner")).clicked()
+                            // As root only with a click.
+                            || (valid.is_ok() && !*sudo && crate::dlg::enter(ui, false))
                         {
                             actions.push(Action::Chown {
                                 paths: std::mem::take(paths),
@@ -792,10 +1034,11 @@ impl Browser {
                     });
                 });
             }
-            Dialog::Symlink { name, target } => {
+            Dialog::Symlink { dir, name, target } => {
                 egui::Modal::new("symlink-dialog".into()).show(ctx, |ui| {
                     crate::dlg::fit_modal(ui);
-                    ui.heading("New symlink");
+                    ui.heading("New symbolic link");
+                    who.line(ui);
                     egui::Grid::new("symlink-grid").num_columns(2).show(ui, |ui| {
                         ui.label("Name");
                         ui.add(egui::TextEdit::singleline(name).hint_text("current"));
@@ -812,7 +1055,7 @@ impl Browser {
                         {
                             actions.push(Action::Symlink {
                                 target: target.trim().to_string(),
-                                link: sftp::join(&dir, name.trim()),
+                                link: sftp::join(dir, name.trim()),
                             });
                             close = true;
                         }
@@ -825,8 +1068,9 @@ impl Browser {
             Dialog::Compress { names, out, kind } => {
                 egui::Modal::new("compress-dialog".into()).show(ctx, |ui| {
                     crate::dlg::fit_modal(ui);
-                    ui.heading("Compress");
-                    ui.label(format!("{} item(s) from {dir}", names.len()));
+                    ui.heading(format!("Compress {}", count(names.len(), "item")));
+                    who.line(ui);
+                    ui.label(format!("The archive is made in {dir}. The originals stay."));
                     ui.horizontal(|ui| {
                         ui.label("Archive");
                         ui.add(egui::TextEdit::singleline(out).desired_width(240.0));
@@ -895,26 +1139,157 @@ fn short_time(t: u32) -> String {
     d.format(&fmt).unwrap_or_default()
 }
 
-/// A one-field dialog. `Some(true)` = OK, `Some(false)` = cancelled.
-pub(crate) fn name_dialog(ctx: &egui::Context, title: &str, value: &mut String) -> Option<bool> {
+/// Where each column of the list starts and ends; empty ones are not shown.
+struct Edges {
+    name: egui::Rangef,
+    size: egui::Rangef,
+    time: egui::Rangef,
+    mode: egui::Rangef,
+}
+
+/// Which columns there is room for.
+struct Columns {
+    size: f32,
+    time: f32,
+    mode: f32,
+}
+
+impl Columns {
+    fn new(ui: &egui::Ui, sort: SortBy) -> Self {
+        let room = ui.available_width();
+        let mono = egui::TextStyle::Monospace.resolve(ui.style());
+        let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(&mono, '0'));
+        Self {
+            size: 66.0,
+            time: if room > 300.0 || sort == SortBy::Modified { 74.0 } else { 0.0 },
+            mode: if room > 420.0 { char_w * 10.0 } else { 0.0 },
+        }
+    }
+
+    fn edges(&self, row: egui::Rect) -> Edges {
+        let mut right = row.right();
+        let mut take = |w: f32| {
+            let r = egui::Rangef::new(right - w, right);
+            if w > 0.0 {
+                right -= w + 8.0;
+            }
+            r
+        };
+        let (mode, time, size) = (take(self.mode), take(self.time), take(self.size));
+        Edges { name: egui::Rangef::new(row.left(), right.max(row.left())), size, time, mode }
+    }
+}
+
+/// Permissions as ticks and as an octal number, whichever is easier.
+/// `Some(Some(mode))` = set it, `Some(None)` = cancelled.
+fn chmod_dialog(ctx: &egui::Context, who: &Who, path: &str, dir: bool, mode: &mut String) -> Option<Option<u32>> {
     let mut result = None;
-    egui::Modal::new(egui::Id::new(("name-dialog", title))).show(ctx, |ui| {
+    egui::Modal::new(egui::Id::new("chmod-dialog")).show(ctx, |ui| {
         crate::dlg::fit_modal(ui);
-        ui.heading(title);
-        let r = ui.text_edit_singleline(value);
-        r.request_focus();
-        // Not `lost_focus`: the box takes the focus back above.
-        if crate::dlg::enter(ui, false) {
-            result = Some(true);
+        ui.heading(format!("Permissions of {}", sftp::file_name(path)));
+        who.line(ui);
+        ui.monospace(path);
+        let parsed = parse_mode(mode);
+        let mut m = parsed.unwrap_or(0);
+        ui.add_enabled_ui(parsed.is_some(), |ui| {
+            egui::Grid::new("chmod-grid").num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
+                ui.label("");
+                let run = if dir { "Enter" } else { "Run" };
+                for h in ["Read", if dir { "Add and remove" } else { "Write" }, run] {
+                    ui.label(RichText::new(h).weak());
+                }
+                ui.end_row();
+                for (whose, shift) in [("Owner", 6), ("Group", 3), ("Everyone else", 0)] {
+                    ui.label(whose);
+                    for bit in [4, 2, 1] {
+                        let mut on = m & (bit << shift) != 0;
+                        if ui.checkbox(&mut on, "").changed() {
+                            m ^= bit << shift;
+                            *mode = format!("{m:03o}");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Octal");
+            ui.add(egui::TextEdit::singleline(mode).desired_width(60.0));
+            match parse_mode(mode) {
+                Some(m) => ui.label(RichText::new(mode_string(m)).monospace().weak()),
+                None => ui.colored_label(ui.visuals().warn_fg_color, "Not an octal mode like 644 or 0755"),
+            };
+        });
+        if parse_mode(mode).is_some_and(|m| m & 0o002 != 0) {
+            ui.colored_label(ui.visuals().warn_fg_color, "Every user on the server will be able to change it.");
         }
         ui.horizontal(|ui| {
-            if ui.add(crate::look::primary(ui, "OK")).clicked() {
+            let ok = parse_mode(mode);
+            let set = ui.add_enabled(ok.is_some(), crate::look::primary(ui, "Set permissions"));
+            if set.clicked() || (ok.is_some() && crate::dlg::enter(ui, false)) {
+                result = Some(ok);
+            }
+            if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
+                result = Some(None);
+            }
+        });
+    });
+    result
+}
+
+fn parse_mode(text: &str) -> Option<u32> {
+    let t = text.trim();
+    // Three digits at least: "6" is far more likely a slip than 0006.
+    (t.len() >= 3).then(|| u32::from_str_radix(t, 8).ok().filter(|m| *m <= 0o7777)).flatten()
+}
+
+/// Asks for a name. `check` says what is wrong with it (an empty message:
+/// just not ready). `Some(true)` = `ok` was pressed, `Some(false)` = cancelled.
+pub(crate) fn name_dialog(
+    ctx: &egui::Context,
+    who: Option<&Who>,
+    title: &str,
+    ok: &str,
+    value: &mut String,
+    check: impl Fn(&str) -> Result<(), String>,
+) -> Option<bool> {
+    let mut result = None;
+    let id = egui::Id::new(("name-dialog", title));
+    egui::Modal::new(id).show(ctx, |ui| {
+        crate::dlg::fit_modal(ui);
+        ui.set_max_width(crate::dlg::at_most(ui, 460.0));
+        ui.heading(title);
+        if let Some(who) = who {
+            who.line(ui);
+        }
+        // Just opened: the name is selected, without its extension.
+        let pass = ctx.cumulative_pass_nr();
+        let last = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<u64>>(id).replace(pass));
+        let box_id = id.with("box");
+        if last.is_none_or(|l| l + 2 < pass) {
+            let stem = value.rfind('.').filter(|i| *i > 0).map_or(value.len(), |i| i);
+            crate::shortcut::focus_select(ctx, box_id, value[..stem].chars().count());
+        }
+        ui.add(egui::TextEdit::singleline(value).id(box_id).desired_width(f32::INFINITY));
+        let good = check(value);
+        match &good {
+            Err(e) if !e.is_empty() => ui.colored_label(ui.visuals().warn_fg_color, e),
+            // Keeps the dialog's height.
+            _ => ui.label(""),
+        };
+        ui.horizontal(|ui| {
+            let go = ui.add_enabled(good.is_ok(), crate::look::primary(ui, ok)).on_hover_text("Enter");
+            if go.clicked() || crate::dlg::enter(ui, false) && good.is_ok() {
                 result = Some(true);
             }
-            if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
+            if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
                 result = Some(false);
             }
         });
+        // Enter on a name that will not do leaves the box; go back to it.
+        if result.is_none() && ctx.memory(|m| m.focused().is_none()) {
+            ctx.memory_mut(|m| m.request_focus(box_id));
+        }
     });
     result
 }
@@ -963,6 +1338,87 @@ mod tests {
             mode: None,
             uid: None,
             gid: None,
+        }
+    }
+
+    fn listed() -> Browser {
+        let mut b = Browser::new(1);
+        let files = vec![entry("a.conf", false, 1, 1), entry("b.log", false, 1, 1), entry(".secret", false, 1, 1)];
+        b.set_listing("/x".into(), Ok(files));
+        b
+    }
+
+    fn who(env: &str) -> Who {
+        Who {
+            name: "web-1".into(),
+            address: "me@web-1".into(),
+            env: malasdoh_core::environment::Environment::named(env),
+        }
+    }
+
+    #[test]
+    fn hidden_rows_are_not_acted_on() {
+        let ctx = egui::Context::default();
+        let mut b = listed();
+        b.show_hidden = true;
+        b.sel.selected = b.entries.iter().map(|e| e.path.clone()).collect();
+        let show = |b: &mut Browser| {
+            crate::testui::frame(&ctx, vec![], |ui| drop(b.ui(ui, &who(""), true)));
+        };
+        show(&mut b);
+        assert_eq!(b.sel.selected.len(), 3);
+        b.show_hidden = false;
+        show(&mut b);
+        assert_eq!(b.sel.selected, ["/x/a.conf", "/x/b.log"]);
+        b.filter = "log".into();
+        show(&mut b);
+        assert_eq!(b.sel.selected, ["/x/b.log"]);
+    }
+
+    #[test]
+    fn deleting_takes_a_click_and_production_always_asks() {
+        let press = |b: &mut Browser, env: &str, ask: bool| {
+            let mut got = Vec::new();
+            crate::testui::press(egui::Key::Enter, egui::Modifiers::NONE, |ui| got.extend(b.ui(ui, &who(env), ask)));
+            got.iter().any(|a| matches!(a, Action::Delete(_)))
+        };
+        let deleting = || {
+            let mut b = listed();
+            b.dialog = Dialog::ConfirmDelete(vec!["/x/a.conf".into()]);
+            b
+        };
+        assert!(!press(&mut deleting(), "", true), "Enter does not delete");
+        assert!(press(&mut deleting(), "Staging", false), "asking is switched off");
+        assert!(!press(&mut deleting(), "Production", false), "but not for production");
+    }
+
+    #[test]
+    fn a_new_folder_goes_where_the_dialog_was_opened() {
+        let mut b = listed();
+        b.dialog = Dialog::NewFolder { dir: "/x".into(), name: "logs".into() };
+        // The list moves on (following the terminal) while it is open.
+        b.set_listing("/elsewhere".into(), Ok(vec![]));
+        let mut got = Vec::new();
+        crate::testui::press(egui::Key::Enter, egui::Modifiers::NONE, |ui| got.extend(b.ui(ui, &who(""), true)));
+        assert!(matches!(got.as_slice(), [Action::Mkdir(p)] if p == "/x/logs"), "{got:?}");
+    }
+
+    #[test]
+    fn a_name_in_use_is_refused_in_the_dialog() {
+        let mut b = listed();
+        b.dialog = Dialog::Rename { from: "/x/a.conf".into(), name: "b.log".into() };
+        let mut got = Vec::new();
+        crate::testui::press(egui::Key::Enter, egui::Modifiers::NONE, |ui| got.extend(b.ui(ui, &who(""), true)));
+        assert!(got.is_empty());
+        assert!(matches!(&b.dialog, Dialog::Rename { name, .. } if name == "b.log"), "still open, name kept");
+    }
+
+    #[test]
+    fn modes_are_octal() {
+        assert_eq!(parse_mode("644"), Some(0o644));
+        assert_eq!(parse_mode(" 0755 "), Some(0o755));
+        for bad in ["", "6", "999", "abc", "77777"] {
+            assert_eq!(parse_mode(bad), None, "{bad}");
         }
     }
 

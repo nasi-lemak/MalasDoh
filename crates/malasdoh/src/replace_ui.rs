@@ -206,11 +206,12 @@ impl Review {
                                     ))
                                     .weak(),
                                 );
-                                crate::editor::diff_ui_max(
+                                crate::diffview::show(
                                     ui,
                                     &diff,
                                     egui::Id::new(("replace-diff", self.id, i)),
                                     300.0,
+                                    ["There now", "Replacing it"],
                                 );
                             }
                         }

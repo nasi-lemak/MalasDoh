@@ -63,6 +63,10 @@ pub struct App {
     side_scroll: Option<ProfileId>,
     form: Option<ProfileForm>,
     confirm_delete: Option<ProfileId>,
+    /// Files of MalasDoh's own that could not be read at the start.
+    unreadable: Vec<malasdoh_core::store::Unreadable>,
+    /// "Use WireGuard for all" that would replace other proxies: asking.
+    group_proxy: Option<(String, malasdoh_core::proxy::Proxy, wireguard::GroupPlan)>,
     confirm_close: Option<SessionId>,
     /// The tab in front last frame: a new one is scrolled into view.
     tab_seen: Option<SessionId>,
@@ -371,21 +375,21 @@ impl App {
             .build()
             .expect("tokio runtime");
         let (events, rx) = Events::new(egui_ctx.clone());
-        let settings = Settings::load(&paths.settings_file());
+        let mut unreadable = Vec::new();
+        let settings = Settings::load(&paths.settings_file(), &mut unreadable);
         let (themes, theme_errors) = crate::look::load_all(&paths.themes_dir());
         crate::look::apply(egui_ctx, &themes, &look_choice(&settings));
+        egui_ctx.set_fonts(bundled_fonts());
         let font_error = apply_fonts(egui_ctx, &settings.mono_font_file).err();
-        let mut toast = font_error.map(|e| (format!("Could not use the terminal font: {e}"), true, Instant::now()));
-        let profiles = ProfileStore::load(&paths.profiles_file()).unwrap_or_else(|e| {
-            toast = Some((format!("Could not read saved connections: {e:#}"), true, Instant::now()));
-            ProfileStore::default()
-        });
+        let toast = font_error.map(|e| (format!("Could not use the terminal font: {e}"), true, Instant::now()));
+        let profiles = ProfileStore::load(&paths.profiles_file(), &mut unreadable);
         let snippets_path = paths.config_dir.join("snippets.toml");
         let paths_journal = paths.journal_file();
         let settings_skip = settings.transfer.skip.join(", ");
-        let wg_store = malasdoh_core::wireguard::WgStore::load(paths.wireguard_file());
-        let key_store = malasdoh_core::stored_keys::KeyStore::load(paths.ssh_keys_file());
-        let paths_teleport = paths.teleport_file();
+        let wg_store = malasdoh_core::wireguard::WgStore::load(paths.wireguard_file(), &mut unreadable);
+        let key_store = malasdoh_core::stored_keys::KeyStore::load(paths.ssh_keys_file(), &mut unreadable);
+        let teleport = malasdoh_core::teleport::TeleportStore::load(paths.teleport_file(), &mut unreadable);
+        let snippets = SnippetStore::load(&snippets_path, &mut unreadable);
         // Copies made for external editors are kept a week, then tidied away.
         let cache = paths.edit_cache_dir();
         rt.spawn_blocking(move || {
@@ -419,6 +423,7 @@ impl App {
             side_scroll: None,
             form: None,
             confirm_delete: None,
+            group_proxy: None,
             confirm_close: None,
             tab_seen: None,
             show_settings: false,
@@ -427,7 +432,7 @@ impl App {
             confirm_quit: false,
             quit: false,
             settings_tab: SettingsTab::General,
-            snippets: SnippetStore::load(&snippets_path),
+            snippets,
             show_snippets: false,
             pending_snippet: None,
             multi: MultiRun::default(),
@@ -453,7 +458,8 @@ impl App {
             keys_win: KeysWindow::default(),
             key_store,
             skip_text: settings_skip,
-            teleport: malasdoh_core::teleport::TeleportStore::load(paths_teleport),
+            teleport,
+            unreadable,
             teleport_win: Default::default(),
             desktops: Default::default(),
             wg_store,
@@ -532,6 +538,67 @@ impl App {
 
     fn notify(&mut self, msg: impl Into<String>, error: bool) {
         self.toast = Some((msg.into(), error, Instant::now()));
+    }
+
+    /// Said once, before anything is done with what is missing.
+    fn unreadable_ui(&mut self, ctx: &egui::Context) {
+        if self.unreadable.is_empty() {
+            return;
+        }
+        let mut done = false;
+        egui::Modal::new(egui::Id::new("unreadable")).show(ctx, |ui| {
+            crate::dlg::fit_modal(ui);
+            ui.set_max_width(crate::dlg::at_most(ui, 600.0));
+            ui.heading("Some of MalasDoh's own files could not be read");
+            egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 160.0).show(ui, |ui| {
+                for u in &self.unreadable {
+                    let p = &self.shared.paths;
+                    let what = match &u.path {
+                        x if *x == p.profiles_file() => "Connections",
+                        x if *x == p.settings_file() => "Settings",
+                        x if *x == p.wireguard_file() => "WireGuard configurations",
+                        x if *x == p.ssh_keys_file() => "SSH keys",
+                        x if *x == p.teleport_file() => "Teleport clusters",
+                        _ => "Snippets",
+                    };
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(what).strong());
+                    ui.label(if u.left_out.is_empty() {
+                        "Nothing in the file could be read, so MalasDoh starts without it.".to_string()
+                    } else {
+                        format!("Left out: {}. The others are here.", crate::dlg::some_of(&u.left_out, 8))
+                    });
+                    match &u.kept {
+                        Some(k) => {
+                            ui.label("The file as it was is kept, whatever is saved from now on:");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(k.display().to_string());
+                                if ui.small_button("Copy path").clicked() {
+                                    ui.ctx().copy_text(k.display().to_string());
+                                }
+                            });
+                        }
+                        None => {
+                            let text = format!(
+                                "No copy could be made: the next change replaces {}. Copy it yourself first.",
+                                u.path.display()
+                            );
+                            ui.colored_label(ui.visuals().error_fg_color, text);
+                        }
+                    }
+                    ui.push_id(&u.path, |ui| {
+                        ui.collapsing("Details", |ui| {
+                            ui.add(egui::Label::new(RichText::new(&u.error).monospace()).selectable(true));
+                        });
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            done = ui.button("OK").clicked() || crate::dlg::escape(ui);
+        });
+        if done {
+            self.unreadable.clear();
+        }
     }
 
     fn save_profiles(&mut self) {
@@ -864,7 +931,8 @@ impl App {
                         let open = self.sessions.iter().find(|s| s.profile.id == p.id);
                         let open_already = open.is_some();
                         let selected = self.side_sel.contains(&p.id);
-                        let status = open.map(|s| s.status_mark(ui.ctx()));
+                        let status =
+                            open.map(|s| s.status_mark(ui.ctx())).or_else(|| self.desktops.status_mark(ui.ctx(), p.id));
                         let mut job = crate::look::status_label(ui, status, &label, selected);
                         // Its own label only: most have their group's, which is
                         // right above them.
@@ -1705,6 +1773,9 @@ impl App {
         if self.multi.running() {
             work.push("Running a command on many servers".into());
         }
+        for d in self.desktops.open_names(true) {
+            work.push(format!("Remote Desktop to {d}"));
+        }
         (files, work)
     }
 
@@ -1812,7 +1883,7 @@ impl App {
             let text = match self.sessions.len() {
                 0 => "Not connected".to_string(),
                 n if n == up => format!("{} open", crate::dlg::count(n, "connection")),
-                n => format!("{up} of {} up", crate::dlg::count(n, "connection")),
+                n => format!("{up} of {} connected", crate::dlg::count(n, "connection")),
             };
             ui.label(RichText::new(text).small().weak());
             // What runs, also behind the tab shown.
@@ -1826,6 +1897,13 @@ impl App {
                 if let Some(text) = bar::busy_text(&s.work()) {
                     let text = format!("· {}: {text}", s.profile.display_name());
                     ui.add(egui::Label::new(RichText::new(text).small()).truncate());
+                }
+            }
+            let desktops = self.desktops.open_names(false);
+            if !desktops.is_empty() {
+                let text = format!("{} open", crate::dlg::count(desktops.len(), "remote desktop"));
+                if ui.small_button(text).on_hover_text(crate::dlg::some_of(&desktops, 20)).clicked() {
+                    self.desktops.open = true;
                 }
             }
             if let Some(s) = self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id))
@@ -1960,9 +2038,23 @@ fn question_key(q: &Question) -> String {
     }
 }
 
+/// The bundled fonts. Ordinary text falls back to the monospace one, which
+/// alone has arrows and status dots: they would show as empty boxes.
+pub(crate) fn bundled_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    let mono = fonts.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
+    let text = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+    for f in mono {
+        if !text.contains(&f) {
+            text.push(f);
+        }
+    }
+    fonts
+}
+
 /// Use `file` as the monospace font (terminal, editor), or the built-in one.
 fn apply_fonts(ctx: &egui::Context, file: &str) -> Result<(), String> {
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = bundled_fonts();
     if !file.trim().is_empty() {
         let path = malasdoh_core::paths::expand_tilde(file.trim());
         let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2221,6 +2313,8 @@ impl App {
         self.settings_ui(&ctx);
         self.snippet_windows_ui(&ctx);
         self.keys_help_ui(&ctx);
+        self.group_proxy_ui(&ctx);
+        self.unreadable_ui(&ctx);
         self.toast_ui(&ctx);
         self.multi.ui(&ctx, &self.profiles, &self.snippets, &self.shared);
         self.multi_edit.ui(&ctx, &self.profiles, &self.shared, &self.settings.validation_rules);
@@ -2228,7 +2322,16 @@ impl App {
             self.compares.open(a, b, &self.sessions, &self.shared);
         }
         self.compares.ui(&ctx, &self.sessions, &self.shared);
-        let actions = self.teleport_win.ui(&ctx, &self.teleport, &self.shared);
+        let profiles = &self.profiles;
+        let used = |id| {
+            profiles
+                .profiles
+                .iter()
+                .filter(|p| p.teleport == Some(id))
+                .map(|p| p.display_name())
+                .collect::<Vec<String>>()
+        };
+        let actions = self.teleport_win.ui(&ctx, &self.teleport, &self.shared, &used);
         self.teleport_actions(actions);
         for a in self.desktops.ui(&ctx, &self.shared.rt, &crate::rdp_ui::Env::new(&self.shared)) {
             match a {
@@ -2241,7 +2344,8 @@ impl App {
                 .profiles
                 .iter()
                 .filter(|p| matches!(&p.proxy, malasdoh_core::proxy::Proxy::WireGuard { tunnel, .. } if *tunnel == id))
-                .count()
+                .map(|p| p.display_name())
+                .collect()
         };
         let actions = self.wg_win.ui(&ctx, &self.wg_store, &used);
         self.wireguard_actions(&ctx, actions);

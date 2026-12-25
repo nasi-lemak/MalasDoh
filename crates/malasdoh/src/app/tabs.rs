@@ -4,7 +4,7 @@
 
 use egui::{Align, Layout, RichText};
 use malasdoh_core::destination::{self, Destination};
-use malasdoh_core::profile::{Profile, ProfileId};
+use malasdoh_core::profile::{AuthMethod, Profile, ProfileId};
 
 use super::form::{self, ProfileForm};
 use super::{App, RECENT_FILE};
@@ -58,9 +58,29 @@ fn explain(error: &str) -> Option<&'static str> {
         Some("There is no way to that address from this network. Are you online, or is a VPN needed?")
     } else if has(&["timed out", "did not answer"]) {
         Some("No answer. Is the address right, or is a firewall or a missing VPN in the way?")
+    } else if has(&["reading key"]) && has(&["no such file", "cannot find the"]) {
+        Some("The key file is not there. Choose it again, or another way to sign in, in the connection's settings.")
+    } else if has(&["reading key"]) && has(&["permission denied", "access is denied"]) {
+        Some("You are not allowed to read the key file on this computer.")
     } else {
         None
     }
+}
+
+/// The server said no to the login: which one, what was tried, what to check.
+fn refused(error: &str, p: &Profile) -> Option<String> {
+    let who = error.split("authentication failed for ").nth(1)?.split(" (").next()?.trim();
+    let (user, host) = who.rsplit_once('@')?;
+    // No user name set: the one of this computer's login was used.
+    if host != p.host || (!p.user.is_empty() && user != p.user) {
+        return Some(format!("{who}, on the way to this server, refused the login. Edit that connection's sign-in."));
+    }
+    let check = match &p.auth {
+        AuthMethod::Password => "Is the user name right?",
+        AuthMethod::Auto => "Is the user name right, and is one of your keys allowed on the server?",
+        _ => "Is the user name right, and is this key in the server's authorized_keys?",
+    };
+    Some(format!("The server refused the login. Tried: {}. {check}", p.sign_in()))
 }
 
 /// Without "(os error 111)", which says nothing the words before it do not.
@@ -397,9 +417,17 @@ impl App {
                     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
                         egui::Frame::group(ui.style()).inner_margin(16.0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(s.profile.display_name()).heading());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(s.profile.display_name()).heading());
+                                if let Some(e) = s.profile.environment() {
+                                    crate::identity::badge(ui, &e);
+                                }
+                            });
                             if !s.profile.name.trim().is_empty() {
                                 ui.label(RichText::new(s.profile.destination()).weak());
+                            }
+                            if let Some(r) = s.route() {
+                                ui.label(RichText::new(format!("through {r}")).weak());
                             }
                             ui.add_space(8.0);
                             down_ui(ui, s, &mut act);
@@ -467,13 +495,13 @@ fn down_ui(ui: &mut egui::Ui, s: &Session, act: &mut Option<Act>) {
         ConnState::Failed { error, forgettable_key } => {
             ui.colored_label(ui.visuals().error_fg_color, RichText::new("Could not connect").strong());
             let error = tidy(error);
-            match explain(&error) {
+            match refused(&error, &s.profile).or_else(|| explain(&error).map(String::from)) {
                 Some(why) => {
                     ui.label(why);
-                    ui.add(egui::Label::new(RichText::new(error).weak().small()).selectable(true));
+                    ui.add(egui::Label::new(RichText::new(&error).weak().small()).selectable(true));
                 }
                 None => {
-                    ui.add(egui::Label::new(error).selectable(true));
+                    ui.add(egui::Label::new(&error).selectable(true));
                 }
             }
             ui.add_space(8.0);
@@ -492,6 +520,9 @@ fn down_ui(ui: &mut egui::Ui, s: &Session, act: &mut Option<Act>) {
                 if ui.button("Edit connection…").clicked() {
                     *act = Some(Act::Edit(s.id));
                 }
+                if ui.button("Copy details").on_hover_text("The error text, to look up or pass on").clicked() {
+                    ui.ctx().copy_text(format!("{}: {error}", s.profile.destination()));
+                }
                 if s.is_blank() && ui.button("Close").clicked() {
                     *act = Some(Act::Close(s.id));
                 }
@@ -502,7 +533,9 @@ fn down_ui(ui: &mut egui::Ui, s: &Session, act: &mut Option<Act>) {
                 let lasting = s.terms.iter().filter(|t| t.lasting.is_some()).count();
                 let again = match (s.terms.len(), lasting) {
                     (0, _) => "",
-                    (all, l) if all == l => " Reconnecting goes back into its terminals: they are still running.",
+                    (all, l) if all == l => {
+                        " Reconnecting goes back into its terminals: they run on unless the server restarted."
+                    }
                     (_, 0) => " Reconnecting starts new terminals: what ran in these has ended.",
                     _ => " Reconnecting goes back into the lasting terminals; the others start again.",
                 };
@@ -545,6 +578,22 @@ fn tab_menu(ui: &mut egui::Ui, s: &Session, tabs: usize, act: &mut Option<Act>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_login_says_who_refused_and_what_was_tried() {
+        let p = Profile {
+            host: "web".into(),
+            user: "root".into(),
+            auth: AuthMethod::Key { path: "~/.ssh/work".into() },
+            ..Default::default()
+        };
+        let own = refused("authentication failed for root@web (the server accepts: publickey)", &p).unwrap();
+        assert!(own.contains("the key file ~/.ssh/work"), "{own}");
+        let hop = refused("authentication failed for me@bastion", &p).unwrap();
+        assert!(hop.starts_with("me@bastion, on the way"), "{hop}");
+        assert_eq!(refused("could not reach web:22: Connection refused", &p), None);
+        assert!(explain("reading key /x: No such file or directory").unwrap().contains("key file is not there"));
+    }
 
     #[test]
     fn second_tabs_are_numbered() {

@@ -132,6 +132,27 @@ impl DesktopsWindow {
         id
     }
 
+    /// Its mark in the connection list, while it is starting or open.
+    pub fn status_mark(&self, ctx: &egui::Context, profile: ProfileId) -> Option<(&'static str, egui::Color32)> {
+        let s = crate::look::sem(ctx);
+        self.items.iter().rev().find(|d| d.profile == profile).and_then(|d| match d.state {
+            State::Starting(_) => Some(("◌", s.warn)),
+            State::Open { .. } => Some(("●", s.online)),
+            State::Closed(_) => None,
+        })
+    }
+
+    /// The open ones, by name. `carried`: only those whose connection goes
+    /// through MalasDoh, which end with it.
+    pub fn open_names(&self, carried: bool) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|d| matches!(d.state, State::Open { .. }))
+            .filter(|d| !carried || !matches!(d.carrier, Some(Carrier::Direct) | None))
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
     /// Is this desktop open already? Then its program is opened again.
     pub fn reopen(&mut self, profile: ProfileId, env: &Env) -> bool {
         let Some(d) = self.items.iter_mut().find(|d| d.profile == profile && matches!(d.state, State::Open { .. }))

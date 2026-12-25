@@ -398,7 +398,12 @@ impl App {
             p.at = p.at.min(last).saturating_add_signed(step).min(last);
             ui.add_space(4.0);
             if found.is_empty() {
-                ui.label(RichText::new("Nothing matches.").weak());
+                let hint = if self.active.is_none() {
+                    "Nothing matches. Some commands need an open connection."
+                } else {
+                    "Nothing matches."
+                };
+                ui.label(RichText::new(hint).weak());
             }
             egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {

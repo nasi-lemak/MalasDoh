@@ -147,7 +147,7 @@ async fn log_in_list_and_connect() {
     let target = teleport::node_profile(&cluster, &tdir, node, &login, proxy.id, None);
     cluster.hosts =
         vec![teleport::host_pattern(&proxy.host, proxy.port), teleport::host_pattern(&target.host, target.port)];
-    let mut store = TeleportStore::load(dir.path().join("teleport.toml"));
+    let mut store = TeleportStore::load(dir.path().join("teleport.toml"), &mut Vec::new());
     store.clusters = vec![cluster.clone()];
     let kh_file = tdir.join("known_hosts");
     store.write_known_hosts(&kh_file).unwrap();

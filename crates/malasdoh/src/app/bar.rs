@@ -139,6 +139,18 @@ fn details(ui: &mut egui::Ui, s: &Session, who: &Who, act: &mut Option<BarAct>) 
         row("Environment", who.env.as_ref().map(|e| format!("{}{from}", e.label)).unwrap_or_else(|| "not set".into()));
         row("Group", p.group.trim().to_string());
         row("Logs in with", p.sign_in());
+        if p.teleport.is_some()
+            && let malasdoh_core::profile::AuthMethod::Key { path } = &p.auth
+        {
+            let left = malasdoh_core::teleport::cert_state(std::path::Path::new(path)).filter(|c| c.is_valid());
+            row(
+                "Teleport",
+                match left {
+                    Some(c) => format!("logged in for {} more", crate::teleport_ui::remaining(&c)),
+                    None => "login expired: needed again to reconnect".into(),
+                },
+            );
+        }
         row("Reached", s.route().map(|r| format!("through {r}")).unwrap_or_else(|| "directly".into()));
         let terminals =
             if p.lasting_terminals { "keep running if the connection drops" } else { "end with the connection" };

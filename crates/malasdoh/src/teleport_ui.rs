@@ -75,6 +75,8 @@ type DesktopRow = (Desktop, bool, bool);
 
 #[derive(Default)]
 pub struct TeleportWindow {
+    /// "Remove cluster…" was clicked for this one.
+    confirm_remove: Option<ClusterId>,
     pub open: bool,
     add: Option<AddForm>,
     selected: Option<ClusterId>,
@@ -99,7 +101,7 @@ pub struct TeleportWindow {
     loaded_password_for: Option<ClusterId>,
 }
 
-fn remaining(state: &CertState) -> String {
+pub fn remaining(state: &CertState) -> String {
     let secs = (state.valid_before - malasdoh_core::journal::now()).max(0);
     let (h, m) = (secs / 3600, (secs % 3600) / 60);
     if h > 0 { format!("{h} h {m} min") } else { format!("{m} min") }
@@ -242,10 +244,23 @@ impl TeleportWindow {
         actions
     }
 
-    pub fn ui(&mut self, ctx: &egui::Context, store: &TeleportStore, shared: &Shared) -> Vec<TeleportAction> {
+    /// `used`: the connections that log in with each cluster, by name.
+    pub fn ui(
+        &mut self,
+        ctx: &egui::Context,
+        store: &TeleportStore,
+        shared: &Shared,
+        used: &dyn Fn(ClusterId) -> Vec<String>,
+    ) -> Vec<TeleportAction> {
         let mut actions = Vec::new();
         if !self.open {
             return actions;
+        }
+        // The only one there is needs no choosing.
+        if self.selected.is_none()
+            && let [only] = store.clusters.as_slice()
+        {
+            self.selected = Some(only.id);
         }
         let mut open = true;
         let shown = egui::Window::new("Teleport")
@@ -287,7 +302,7 @@ impl TeleportWindow {
                         actions.push(a);
                     }
                 } else if let Some(c) = self.selected.and_then(|id| store.get(id)).cloned() {
-                    self.cluster_ui(ui, &c, shared, &mut actions);
+                    self.cluster_ui(ui, &c, shared, &used(c.id), &mut actions);
                 } else if store.clusters.is_empty() {
                     ui.label("No clusters yet. Add yours with its web address (what you open in the browser).");
                 }
@@ -417,7 +432,14 @@ impl TeleportWindow {
         }
     }
 
-    fn cluster_ui(&mut self, ui: &mut egui::Ui, c: &Cluster, shared: &Shared, actions: &mut Vec<TeleportAction>) {
+    fn cluster_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &Cluster,
+        shared: &Shared,
+        used: &[String],
+        actions: &mut Vec<TeleportAction>,
+    ) {
         let tdir = shared.paths.teleport_dir();
         let state = teleport::cert_state(&c.key_path(&tdir));
         let logged_in = state.as_ref().is_some_and(|s| s.is_valid());
@@ -620,7 +642,10 @@ impl TeleportWindow {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(state.is_some(), egui::Button::new("Log out"))
-                .on_hover_text("Delete this computer's key and certificate for the cluster")
+                .on_hover_text(
+                    "Delete this computer's key and certificate for the cluster. Open connections stay open; new ones \
+                     ask you to log in.",
+                )
                 .clicked()
             {
                 actions.push(TeleportAction::LogOut(c.id));
@@ -632,11 +657,31 @@ impl TeleportWindow {
                     self.desktops = None;
                 }
             }
-            if ui.button("Remove cluster").on_hover_text("Its connections stay, but cannot log in").clicked() {
-                actions.push(TeleportAction::Remove(c.id));
-                self.selected = None;
+            if self.confirm_remove != Some(c.id) && ui.button("Remove cluster…").clicked() {
+                self.confirm_remove = Some(c.id);
             }
         });
+        if self.confirm_remove == Some(c.id) {
+            let what = if used.is_empty() {
+                "No connection uses it.".to_string()
+            } else {
+                format!(
+                    "These stay in the connection list, but cannot connect any more: {}.",
+                    crate::dlg::some_of(used, 8)
+                )
+            };
+            ui.colored_label(ui.visuals().warn_fg_color, format!("Remove {} and its login? {what}", c.label()));
+            ui.horizontal(|ui| {
+                if ui.button("Keep it").clicked() {
+                    self.confirm_remove = None;
+                }
+                if ui.add(crate::look::danger(ui, "Remove cluster")).clicked() {
+                    actions.push(TeleportAction::Remove(c.id));
+                    self.confirm_remove = None;
+                    self.selected = None;
+                }
+            });
+        }
     }
 
     /// The cluster's Windows desktops, to add as Remote Desktop connections.

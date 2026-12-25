@@ -26,6 +26,7 @@ pub mod sftp;
 pub mod shellfs;
 pub mod ssh;
 pub mod ssh_config;
+pub mod store;
 pub mod stored_keys;
 pub mod sync;
 pub mod teleport;

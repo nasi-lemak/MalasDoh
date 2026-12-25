@@ -87,14 +87,8 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn load(path: &Path) -> Self {
-        let mut s = match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                tracing::warn!("ignoring unreadable {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        };
+    pub fn load(path: &Path, problems: &mut Vec<malasdoh_core::store::Unreadable>) -> Self {
+        let mut s: Self = malasdoh_core::store::read(path, malasdoh_core::store::Quote::Yes, problems);
         s.add_new_builtin_rules();
         s.choose_theme_from_dark_mode();
         s
@@ -181,16 +175,16 @@ mod tests {
         let text = toml::to_string(&old).unwrap().replace("ui_theme = \"Dark\"\n", "");
         // Dark, with the old default terminal: looks the same as before.
         std::fs::write(&path, format!("dark_mode = true\n{text}")).unwrap();
-        let s = Settings::load(&path);
+        let s = Settings::load(&path, &mut Vec::new());
         assert_eq!((s.ui_theme.as_str(), s.terminal_theme.as_str()), ("Dark", crate::look::SAME_AS_APP));
         // Light keeps its terminal colours.
         std::fs::write(&path, format!("dark_mode = false\n{text}")).unwrap();
-        let s = Settings::load(&path);
+        let s = Settings::load(&path, &mut Vec::new());
         assert_eq!((s.ui_theme.as_str(), s.terminal_theme.as_str()), ("Light", "Tomorrow Night"));
         // Saved again, the old key is gone and the theme stays.
         s.save(&path).unwrap();
         let again = std::fs::read_to_string(&path).unwrap();
         assert!(!again.contains("dark_mode") && again.contains("ui_theme = \"Light\""), "{again}");
-        assert_eq!(Settings::load(&path).ui_theme, "Light");
+        assert_eq!(Settings::load(&path, &mut Vec::new()).ui_theme, "Light");
     }
 }

@@ -49,14 +49,9 @@ impl Default for SnippetStore {
 }
 
 impl SnippetStore {
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                tracing::warn!("ignoring unreadable {}: {e}", path.display());
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        }
+    pub fn load(path: &Path, problems: &mut Vec<malasdoh_core::store::Unreadable>) -> Self {
+        // Not quoted: a command can hold a password.
+        malasdoh_core::store::read(path, malasdoh_core::store::Quote::No, problems)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -257,6 +252,6 @@ mod tests {
         let p = dir.path().join("snippets.toml");
         let store = SnippetStore::default();
         store.save(&p).unwrap();
-        assert_eq!(SnippetStore::load(&p), store);
+        assert_eq!(SnippetStore::load(&p, &mut Vec::new()), store);
     }
 }

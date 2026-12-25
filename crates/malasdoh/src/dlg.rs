@@ -166,6 +166,15 @@ pub fn field_width(ui: &egui::Ui, width: f32) -> f32 {
     width.min((ui.available_width() - 90.0).max(120.0))
 }
 
+/// "web-1, web-2, web-3 and 5 more", for naming what a change affects.
+pub fn some_of(names: &[String], most: usize) -> String {
+    let shown = names.iter().take(most).cloned().collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(most) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// "1 file", "3 files".
 pub fn count(n: usize, one: &str) -> String {
     match (n, one.strip_suffix('y')) {

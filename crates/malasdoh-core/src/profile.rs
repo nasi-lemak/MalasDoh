@@ -252,12 +252,9 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
-    pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+    /// Connections that cannot be read are left out, and told in `problems`.
+    pub fn load(path: &Path, problems: &mut Vec<crate::store::Unreadable>) -> Self {
+        Self { profiles: crate::store::read_list(path, "profile", crate::store::Quote::Yes, problems) }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -376,14 +373,14 @@ mod tests {
         p.auth = AuthMethod::Key { path: "~/.ssh/id_ed25519".into() };
         store.upsert(p.clone()).unwrap();
         store.save(&path).unwrap();
-        let loaded = ProfileStore::load(&path).unwrap();
+        let loaded = ProfileStore::load(&path, &mut Vec::new());
         assert_eq!(loaded.profiles, vec![p]);
     }
 
     #[test]
     fn missing_file_is_empty_store() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(ProfileStore::load(&dir.path().join("nope.toml")).unwrap().profiles.is_empty());
+        assert!(ProfileStore::load(&dir.path().join("nope.toml"), &mut Vec::new()).profiles.is_empty());
     }
 
     #[test]

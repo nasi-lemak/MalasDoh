@@ -58,12 +58,8 @@ pub struct KeyStore {
 }
 
 impl KeyStore {
-    pub fn load(path: PathBuf) -> Self {
-        let keys = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| toml::from_str::<StoreFile>(&t).ok())
-            .map(|f| f.keys)
-            .unwrap_or_default();
+    pub fn load(path: PathBuf, problems: &mut Vec<crate::store::Unreadable>) -> Self {
+        let keys = crate::store::read_list(&path, "key", crate::store::Quote::No, problems);
         Self { path, keys }
     }
 
@@ -206,7 +202,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ssh_keys.toml");
         let (text, public) = ed25519("");
-        let mut store = KeyStore::load(path.clone());
+        let mut store = KeyStore::load(path.clone(), &mut Vec::new());
         store.keys.push(StoredKey {
             id: uuid::Uuid::new_v4(),
             name: "proton".into(),
@@ -218,7 +214,7 @@ mod tests {
         store.save().unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains(&public) && !saved.contains("PRIVATE KEY"), "{saved}");
-        let back = KeyStore::load(path.clone());
+        let back = KeyStore::load(path.clone(), &mut Vec::new());
         assert_eq!(back.keys, store.keys);
         assert!(back.keys[0].describe().starts_with("ssh-ed25519 · SHA256:"), "{}", back.keys[0].describe());
 

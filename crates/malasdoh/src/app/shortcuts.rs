@@ -156,6 +156,7 @@ impl App {
         let shown = egui::Window::new("Keyboard shortcuts")
             .open(&mut open)
             .default_width(560.0)
+            .default_height((ctx.content_rect().height() - 120.0).clamp(300.0, 720.0))
             .fit_to_screen(ctx)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {

@@ -26,6 +26,24 @@ TOML
         < target/android/profiles.toml
     adb shell "run-as $package cat files/malasdoh/profiles.toml"
 fi
+
+# "Booted" comes before the first boot's own setup is done. That setup ends by
+# showing the home screen, and what was started before then is closed with
+# it: wait until the home screen is in front.
+home_in_front() {
+    adb shell dumpsys window | grep "mCurrentFocus" | grep -q "Launcher"
+}
+for _ in $(seq 1 60); do
+    if home_in_front; then break; fi
+    sleep 1
+done
+if home_in_front; then
+    echo "the home screen is up"
+else
+    echo "no home screen after a minute; starting the app all the same:"
+    adb shell dumpsys window | grep "mCurrentFocus" || true
+fi
+
 adb shell am start -W -n "$package/.MainActivity"
 sleep 20
 
@@ -35,6 +53,9 @@ diagnose() {
     adb shell dumpsys activity activities | grep -iE "resumed|focused|malasdoh" | head -n 20 || true
     echo "--- window focus"
     adb shell dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true
+    echo "--- who started and closed what"
+    adb logcat -b events -d | grep -E "wm_(create|finish|destroy|resume)_activity|wm_task_removed|am_(kill|crash|proc_died)" \
+        | tail -n 40 || true
     echo "--- system log"
     adb logcat -d -s ActivityTaskManager:I ActivityManager:I WindowManager:W malasdoh:V RustStdoutStderr:V \
         AndroidRuntime:E DEBUG:V libc:F | tail -n 120

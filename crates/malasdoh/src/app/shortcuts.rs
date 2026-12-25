@@ -139,7 +139,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Other lists",
         &[
             ("Transfers: Delete, Space", "Cancel, pause or continue the selected"),
-            ("Hosts to run on: Space, Ctrl+A", "Tick, tick all"),
+            ("Servers to run on: Space, Ctrl+A", "Tick, tick all"),
             ("Find files results: Enter", "Open in the editor"),
         ],
     ),

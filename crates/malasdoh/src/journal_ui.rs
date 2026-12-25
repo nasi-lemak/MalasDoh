@@ -46,7 +46,7 @@ impl JournalWindow {
         }
         let mut open = self.open;
         let mut compare = None;
-        let shown = egui::Window::new("Change journal")
+        let shown = egui::Window::new("Change history")
             .open(&mut open)
             .default_size([980.0, 600.0])
             .resizable(true)

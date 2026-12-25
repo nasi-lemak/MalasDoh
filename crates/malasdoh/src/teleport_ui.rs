@@ -193,8 +193,13 @@ impl TeleportWindow {
                         self.message = Some((
                             match (rows.len(), new) {
                                 (0, _) => "No servers you can log in to.".to_string(),
-                                (n, 0) => format!("{n} server(s); all are in your connection list already."),
-                                (n, new) => format!("{n} server(s), {new} not in your connection list yet (ticked)."),
+                                (n, 0) => {
+                                    format!("{}, all in your connection list already.", crate::dlg::count(n, "server"))
+                                }
+                                (n, new) => {
+                                    let n = crate::dlg::count(n, "server");
+                                    format!("{n}, {new} not in your connection list yet (ticked).")
+                                }
                             },
                             false,
                         ));
@@ -591,7 +596,7 @@ impl TeleportWindow {
                         ui.selectable_value(&mut self.login_choice, l.clone(), l);
                     }
                 });
-                let label = format!("Add {} connection(s)", picked.len());
+                let label = format!("Add {}", crate::dlg::count(picked.len(), "connection"));
                 if ui.add_enabled(!picked.is_empty() && logged_in, egui::Button::new(label)).clicked() {
                     actions.push(TeleportAction::AddServers {
                         cluster: cid,
@@ -677,7 +682,7 @@ impl TeleportWindow {
                     ui.selectable_value(&mut self.desktop_login, l.clone(), l);
                 }
             });
-            let label = format!("Add {} desktop(s)", picked.len());
+            let label = format!("Add {}", crate::dlg::count(picked.len(), "desktop"));
             if ui.add_enabled(!picked.is_empty() && logged_in, egui::Button::new(label)).clicked() {
                 actions.push(TeleportAction::AddDesktops {
                     cluster: cid,

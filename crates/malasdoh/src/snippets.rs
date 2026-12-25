@@ -124,7 +124,7 @@ pub fn menu(ui: &mut egui::Ui, store: &SnippetStore, allow_terminal: bool) -> Op
         ui.horizontal(|ui| {
             ui.label(&sn.name).on_hover_text(RichText::new(&sn.command).monospace());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Many hosts…").clicked() {
+                if ui.small_button("Many servers…").clicked() {
                     chosen = Some((sn.clone(), Use::Multi));
                 }
                 if allow_terminal {

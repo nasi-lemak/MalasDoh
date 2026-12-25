@@ -1,4 +1,4 @@
-//! Run one command on many hosts and compare the results side by side.
+//! Run one command on many servers and compare the results side by side.
 
 use crate::dlg::FitScreen as _;
 use std::collections::{BTreeSet, VecDeque};
@@ -13,6 +13,8 @@ use malasdoh_core::profile::{Profile, ProfileId, ProfileStore};
 use malasdoh_core::ssh::{self, ConnectContext, ExecOutput, shell_quote};
 
 use crate::bridge::{EventKind, MULTI_RUN, Question, UiPrompter};
+use crate::dlg::count;
+use crate::identity::{self, Who};
 use crate::session::Shared;
 use crate::snippets::{self, SnippetStore};
 
@@ -30,7 +32,9 @@ enum HostState {
 }
 
 struct HostRun {
-    name: String,
+    /// Two connections may have the same name.
+    id: ProfileId,
+    who: Who,
     state: HostState,
 }
 
@@ -47,6 +51,11 @@ pub struct MultiRun {
     pub questions: VecDeque<Question>,
     only_problems: bool,
     filter: String,
+    /// What the results below are of: retrying repeats this, whatever has
+    /// been typed since.
+    ran: (String, bool),
+    /// Asking before a run on production servers.
+    confirm: bool,
 }
 
 impl Default for MultiRun {
@@ -64,6 +73,8 @@ impl Default for MultiRun {
             questions: VecDeque::new(),
             only_problems: false,
             filter: String::new(),
+            ran: Default::default(),
+            confirm: false,
         }
     }
 }
@@ -93,38 +104,37 @@ impl MultiRun {
         }
     }
 
+    /// Run on the ticked servers, or again on `only` (rows of the results).
     fn start(&mut self, profiles: &ProfileStore, shared: &Shared, only: Option<Vec<usize>>) {
-        let mut targets: Vec<(String, Vec<Profile>)> = Vec::new();
-        for id in &self.selected {
-            let Some(p) = profiles.get(*id) else { continue };
-            match profiles.chain(*id) {
-                Ok(chain) => targets.push((p.display_name(), chain)),
-                Err(_) => continue,
-            }
-        }
-        targets.sort_by_key(|t| t.0.to_lowercase());
-        // "Retry failed": keep the earlier results, rerun just those hosts.
-        let indices: Vec<usize> = match &only {
-            Some(list) => list.clone(),
+        let indices: Vec<usize> = match only {
+            // The other results stay.
+            Some(list) => list,
             None => {
+                self.ran = (self.command.clone(), self.as_root);
+                let mut picked: Vec<&Profile> = self.selected.iter().filter_map(|id| profiles.get(*id)).collect();
+                picked.sort_by_key(|p| p.display_name().to_lowercase());
                 self.runs =
-                    targets.iter().map(|(n, _)| HostRun { name: n.clone(), state: HostState::Waiting }).collect();
-                (0..targets.len()).collect()
+                    picked.iter().map(|p| HostRun { id: p.id, who: Who::of(p), state: HostState::Waiting }).collect();
+                (0..self.runs.len()).collect()
             }
         };
         self.run_id += 1;
         self.stop = Arc::new(AtomicBool::new(false));
-        let command = if self.as_root {
-            format!("sudo -n -- sh -c {}", shell_quote(&self.command))
-        } else {
-            self.command.clone()
-        };
+        let (command, as_root) = self.ran.clone();
+        let command = if as_root { format!("sudo -n -- sh -c {}", shell_quote(&command)) } else { command };
         let (run, sem) = (self.run_id, Arc::new(tokio::sync::Semaphore::new(self.parallel.max(1))));
         let timeout = Duration::from_secs(self.timeout_secs.max(1));
         for index in indices {
-            let Some(name) = self.runs.get(index).map(|r| r.name.clone()) else { continue };
-            let Some((_, chain)) = targets.iter().find(|(n, _)| *n == name).cloned() else { continue };
-            self.runs[index].state = HostState::Waiting;
+            let Some(r) = self.runs.get_mut(index) else { continue };
+            let chain = match profiles.chain(r.id) {
+                Ok(c) => c,
+                // Said, not left out: a server missing here looks like success.
+                Err(e) => {
+                    r.state = HostState::Failed(format!("Not run: {e:#}"), Duration::ZERO);
+                    continue;
+                }
+            };
+            r.state = HostState::Waiting;
             let (shared2, sem, stop, command) = (shared.clone(), sem.clone(), self.stop.clone(), command.clone());
             shared.rt.spawn(async move {
                 let ev = shared2.events.clone();
@@ -140,15 +150,21 @@ impl MultiRun {
                 let mut ctx = ConnectContext::new(shared2.known_hosts.clone(), shared2.secrets.clone(), prompter);
                 ctx.wireguard = shared2.wireguard.clone();
                 ctx.stored_keys = shared2.stored_keys.clone();
-                let work = async {
-                    let conn = ssh::connect(chain, &ctx).await?;
-                    let out = conn.exec(&command, None).await;
-                    conn.disconnect().await;
-                    out
-                };
-                let result = match tokio::time::timeout(timeout, work).await {
-                    Ok(r) => r.map_err(|e| format!("{e:#}")),
-                    Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+                // Connecting may wait for an answer from the user: only the
+                // command itself is timed.
+                let result = match ssh::connect(chain, &ctx).await {
+                    Err(e) => Err(format!("Not run, could not connect: {e:#}")),
+                    Ok(conn) => {
+                        let r = tokio::time::timeout(timeout, conn.exec(&command, None)).await;
+                        conn.disconnect().await;
+                        match r {
+                            Ok(r) => r.map_err(|e| format!("{e:#}")),
+                            Err(_) => Err(format!(
+                                "No answer after {} s. The command may have run, or still be running there.",
+                                timeout.as_secs()
+                            )),
+                        }
+                    }
                 };
                 send(MultiMsg::Finished { run, index, result, elapsed: t0.elapsed() });
             });
@@ -162,7 +178,7 @@ impl MultiRun {
         let mut open = true;
         let mut start = false;
         let mut retry = None;
-        let shown = egui::Window::new("Run on many hosts")
+        let shown = egui::Window::new("Run a command on many servers")
             .open(&mut open)
             .default_width(900.0)
             .default_height(600.0)
@@ -190,7 +206,7 @@ impl MultiRun {
                 let missing = snippets::placeholders(&self.command);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.as_root, "As root (sudo -n)").on_hover_text(
-                        "Needs passwordless sudo; hosts that need a password fail instead of asking each time",
+                        "Needs passwordless sudo; servers that need a password fail instead of asking each time",
                     );
                     ui.label("Parallel");
                     ui.add(egui::DragValue::new(&mut self.parallel).range(1..=64));
@@ -203,16 +219,25 @@ impl MultiRun {
                         format!("Replace the placeholders first: {}", missing.join(", ")),
                     );
                 }
+                let picked: Vec<Who> = self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of).collect();
+                targets_line(ui, &picked);
                 ui.horizontal(|ui| {
-                    let can =
-                        !busy && !self.selected.is_empty() && !self.command.trim().is_empty() && missing.is_empty();
-                    if ui
-                        .add_enabled(can, egui::Button::new(format!("Run on {} host(s)", self.selected.len())))
-                        .clicked()
-                    {
-                        start = true;
+                    let can = !busy && !picked.is_empty() && !self.command.trim().is_empty() && missing.is_empty();
+                    let label = format!("Run on {}", count(picked.len(), "server"));
+                    if ui.add_enabled(can, crate::look::primary(ui, label)).clicked() {
+                        // Asked only where a slip costs most.
+                        if picked.iter().any(Who::is_production) {
+                            self.confirm = true;
+                        } else {
+                            start = true;
+                        }
                     }
-                    if busy && ui.button("Stop starting new hosts").clicked() {
+                    if busy
+                        && ui
+                            .button("Stop after these")
+                            .on_hover_text("Servers not started yet are left out. Commands already running finish.")
+                            .clicked()
+                    {
                         self.stop.store(true, Ordering::Relaxed);
                     }
                     let failed: Vec<usize> = self
@@ -225,7 +250,13 @@ impl MultiRun {
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    if !busy && !failed.is_empty() && ui.button(format!("Retry {} failed", failed.len())).clicked() {
+                    if !busy
+                        && !failed.is_empty()
+                        && ui
+                            .button(format!("Run again on the {} that failed", failed.len()))
+                            .on_hover_text(format!("Repeats, on those only:\n{}", self.ran.0))
+                            .clicked()
+                    {
                         retry = Some(failed);
                     }
                     ui.checkbox(&mut self.only_problems, "Only show problems");
@@ -239,7 +270,9 @@ impl MultiRun {
                     ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
             });
-        if crate::dlg::closes(ctx, &shown) {
+        if self.confirm {
+            self.confirm_ui(ctx, profiles, &mut start);
+        } else if crate::dlg::closes(ctx, &shown) {
             open = false;
         }
         self.open = open;
@@ -248,6 +281,46 @@ impl MultiRun {
         } else if let Some(list) = retry {
             self.start(profiles, shared, Some(list));
         }
+    }
+
+    fn confirm_ui(&mut self, ctx: &egui::Context, profiles: &ProfileStore, start: &mut bool) {
+        let mut servers: Vec<Who> = self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of).collect();
+        // Production first: they are why it asks.
+        servers.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
+        egui::Modal::new("multi-run-confirm".into()).show(ctx, |ui| {
+            crate::dlg::fit_modal(ui);
+            ui.set_max_width(crate::dlg::at_most(ui, 560.0));
+            let production = servers.iter().filter(|w| w.is_production()).count();
+            ui.heading(format!("Run on {}, {production} of them production?", count(servers.len(), "server")));
+            let root = if self.as_root { "As root:" } else { "The command:" };
+            ui.label(RichText::new(root).weak());
+            egui::ScrollArea::vertical().id_salt("run-command").max_height(120.0).show(ui, |ui| {
+                ui.label(RichText::new(self.command.trim()).monospace());
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("run-servers").max_height(200.0).show(ui, |ui| {
+                for w in &servers {
+                    ui.horizontal(|ui| {
+                        if let Some(e) = &w.env {
+                            identity::small_badge(ui, e);
+                        }
+                        ui.label(&w.name);
+                        ui.label(RichText::new(&w.address).weak());
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                // Not with Enter.
+                if ui.add(crate::look::danger(ui, format!("Run on {}", count(servers.len(), "server")))).clicked() {
+                    self.confirm = false;
+                    *start = true;
+                }
+                if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
+                    self.confirm = false;
+                }
+            });
+        });
     }
 
     fn results_ui(&mut self, ui: &mut egui::Ui) {
@@ -260,7 +333,21 @@ impl MultiRun {
             })
             .count();
         if !self.runs.is_empty() {
-            ui.label(format!("{ok} succeeded · {bad} failed · {} pending", self.runs.len() - ok - bad));
+            let left_out = self.runs.iter().filter(|r| matches!(r.state, HostState::Skipped)).count();
+            let mut text = format!("✔ {ok} succeeded · ✖ {bad} failed");
+            let pending = self.runs.len() - ok - bad - left_out;
+            for (n, what) in [(pending, "to go"), (left_out, "not run")] {
+                if n > 0 {
+                    text.push_str(&format!(" · {n} {what}"));
+                }
+            }
+            ui.label(text);
+            if self.ran.0 != self.command || self.ran.1 != self.as_root {
+                let first = self.ran.0.lines().next().unwrap_or_default();
+                let root = if self.ran.1 { " (as root)" } else { "" };
+                ui.add(egui::Label::new(RichText::new(format!("Results of: {first}{root}")).weak()).truncate())
+                    .on_hover_text(&self.ran.0);
+            }
         }
         egui::ScrollArea::vertical().id_salt("multi-results").auto_shrink([false, false]).show(ui, |ui| {
             for r in &self.runs {
@@ -288,14 +375,21 @@ impl MultiRun {
                     HostState::Failed(_, d) => {
                         (format!("✖ failed after {:.1}s", d.as_secs_f32()), ui.visuals().error_fg_color)
                     }
-                    HostState::Skipped => ("skipped".into(), ui.visuals().weak_text_color()),
+                    HostState::Skipped => ("not run".into(), ui.visuals().weak_text_color()),
                 };
-                let header = egui::text::LayoutJob::simple_singleline(
-                    format!("{}   {status}", r.name),
-                    egui::FontId::proportional(14.0),
-                    color,
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let mut header = egui::text::LayoutJob::default();
+                if let Some(e) = &r.who.env {
+                    identity::append_short(ui, &mut header, e);
+                }
+                header.append(
+                    &r.who.name,
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), ui.visuals().strong_text_color()),
                 );
-                egui::CollapsingHeader::new(header).id_salt(("res", &r.name)).default_open(problem).show(ui, |ui| {
+                header.append(&status, 12.0, egui::TextFormat::simple(font, color));
+                egui::CollapsingHeader::new(header).id_salt(("res", r.id)).default_open(problem).show(ui, |ui| {
+                    ui.label(RichText::new(&r.who.address).weak());
                     match &r.state {
                         HostState::Done(o, _) => {
                             let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -316,13 +410,13 @@ impl MultiRun {
 
     /// Plain-text report of every host's result.
     fn report(&self) -> String {
-        let mut out = format!("$ {}\n\n", self.command);
+        let mut out = format!("$ {}\n\n", self.ran.0);
         for r in &self.runs {
             match &r.state {
                 HostState::Done(o, _) => {
                     out.push_str(&format!(
                         "=== {} (exit {}) ===\n",
-                        r.name,
+                        r.who.name,
                         o.status.map(|s| s.to_string()).unwrap_or("?".into())
                     ));
                     out.push_str(&String::from_utf8_lossy(&o.stdout));
@@ -330,15 +424,15 @@ impl MultiRun {
                         out.push_str(&format!("[stderr]\n{}", String::from_utf8_lossy(&o.stderr)));
                     }
                 }
-                HostState::Failed(e, _) => out.push_str(&format!("=== {} (failed) ===\n{e}\n", r.name)),
-                _ => out.push_str(&format!("=== {} (not run) ===\n", r.name)),
+                HostState::Failed(e, _) => out.push_str(&format!("=== {} (failed) ===\n{e}\n", r.who.name)),
+                _ => out.push_str(&format!("=== {} (not run) ===\n", r.who.name)),
             }
             out.push('\n');
         }
         out
     }
 
-    /// Open with a command, and preselect hosts if none are chosen yet.
+    /// Open with a command, and preselect servers if none are chosen yet.
     pub fn show_with(&mut self, command: String, preselect: Option<ProfileId>) {
         self.open = true;
         if !command.is_empty() {
@@ -360,6 +454,30 @@ fn tick(selected: &mut BTreeSet<ProfileId>, id: ProfileId, on: bool) {
     }
 }
 
+/// "On web-1, web-2 and 3 more", with how many are production.
+pub fn targets_line(ui: &mut egui::Ui, servers: &[Who]) {
+    if servers.is_empty() {
+        ui.label(RichText::new("Tick the servers on the left.").weak());
+        return;
+    }
+    let mut sorted: Vec<&Who> = servers.iter().collect();
+    sorted.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
+    let names: Vec<&str> = sorted.iter().map(|w| w.name.as_str()).collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("On");
+        let production = sorted.iter().filter(|w| w.is_production()).count();
+        if production > 0
+            && let Some(e) = &sorted[0].env
+        {
+            identity::small_badge(ui, e);
+            if production < names.len() {
+                ui.label(format!("{production} of {}:", names.len()));
+            }
+        }
+        ui.label(RichText::new(identity::several(&names, 4)).strong()).on_hover_text(names.join("\n"));
+    });
+}
+
 /// Hosts by group with checkboxes (a group's box ticks all its members).
 /// Once clicked, ↑/↓ (or a name's first letters) move, Space ticks and
 /// Ctrl+A ticks every host shown (or unticks them, if all are ticked).
@@ -369,7 +487,28 @@ pub fn host_picker(
     selected: &mut BTreeSet<ProfileId>,
     filter: &mut String,
 ) {
-    ui.label(RichText::new("Hosts").strong());
+    // A connection deleted meanwhile is not a server to count.
+    selected.retain(|id| profiles.get(*id).is_some());
+    let shows = |p: &Profile, filter: &str| {
+        let f = filter.trim().to_lowercase();
+        f.is_empty() || p.display_name().to_lowercase().contains(&f) || p.group.to_lowercase().contains(&f)
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Servers").strong());
+        if !selected.is_empty() {
+            let hidden = selected.iter().filter_map(|id| profiles.get(*id)).filter(|p| !shows(p, filter)).count();
+            let text = format!("{} ticked", selected.len());
+            // Ticked but filtered away: still a target.
+            if hidden > 0 {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("{text}, {hidden} not shown"));
+            } else {
+                ui.label(RichText::new(text).weak());
+            }
+            if ui.small_button("Untick all").clicked() {
+                selected.clear();
+            }
+        }
+    });
     ui.add(egui::TextEdit::singleline(filter).hint_text("Filter").desired_width(f32::INFINITY));
     let groups: Vec<(String, Vec<&Profile>)> = profiles
         .groups()
@@ -379,7 +518,7 @@ pub fn host_picker(
                 .profiles
                 .iter()
                 .filter(|p| p.group.trim() == group && p.rdp.is_none())
-                .filter(|p| filter.is_empty() || p.display_name().to_lowercase().contains(&filter.to_lowercase()))
+                .filter(|p| shows(p, filter))
                 .collect();
             (group, members)
         })
@@ -420,7 +559,13 @@ pub fn host_picker(
             ui.indent(("g", &group), |ui| {
                 for p in members {
                     let mut on = selected.contains(&p.id);
-                    let r = ui.checkbox(&mut on, p.display_name()).on_hover_text(p.destination());
+                    let mut name = egui::text::LayoutJob::default();
+                    if let Some(e) = p.environment().filter(|_| p.environment.is_some()) {
+                        identity::append_short(ui, &mut name, &e);
+                    }
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    name.append(&p.display_name(), 0.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+                    let r = ui.checkbox(&mut on, name).on_hover_text(p.destination());
                     if r.changed() {
                         tick(selected, p.id, on);
                     }

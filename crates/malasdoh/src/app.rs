@@ -629,7 +629,7 @@ impl App {
             }
         }
         self.save_profiles();
-        let mut msg = format!("Imported {added} connection(s) from {from}.");
+        let mut msg = format!("Imported {} from {from}.", crate::dlg::count(added, "connection"));
         if skipped > 0 {
             msg.push_str(&format!(" {skipped} were already here."));
         }
@@ -666,7 +666,10 @@ impl App {
                     }
                 }
                 self.save_profiles();
-                self.notify(format!("Imported {added} connection(s) from {}", path.display()), false);
+                self.notify(
+                    format!("Imported {} from {}", crate::dlg::count(added, "connection"), path.display()),
+                    false,
+                );
             }
             Err(e) => self.notify(format!("Could not read {}: {e}", path.display()), true),
         }
@@ -1428,41 +1431,58 @@ impl App {
 
     fn cross_copy_ui(&mut self, ctx: &egui::Context) {
         let Some(c) = &mut self.cross else { return };
-        let targets: Vec<(SessionId, String, String)> = self
+        let targets: Vec<(SessionId, Who, String)> = self
             .sessions
             .iter()
             .filter(|s| s.id != c.from && s.state == ConnState::Connected && s.fs().is_some())
-            .map(|s| (s.id, s.profile.display_name(), s.browser.path.clone()))
+            .map(|s| (s.id, Who::of(&s.profile), s.browser.path.clone()))
             .collect();
+        let from = self.sessions.iter().find(|s| s.id == c.from).map(|s| Who::of(&s.profile)).unwrap_or_default();
         let mut result = None;
         egui::Modal::new("cross-copy".into()).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
             ui.set_min_width(crate::dlg::at_most(ui, 460.0));
             ui.heading("Copy to another server");
+            ui.label(RichText::new("From").strong());
+            from.line(ui);
             for p in c.paths.iter().take(8) {
                 ui.monospace(p);
             }
             if c.paths.len() > 8 {
                 ui.label(format!("…and {} more", c.paths.len() - 8));
             }
+            ui.separator();
+            ui.label(RichText::new("To").strong());
             if targets.is_empty() {
                 ui.colored_label(ui.visuals().warn_fg_color, "Connect to the destination server in another tab first.");
             }
-            for (id, name, dir) in &targets {
-                if ui.radio(c.to == Some(*id), name).clicked() {
-                    c.to = Some(*id);
-                    c.dest = dir.clone();
-                }
+            for (id, who, dir) in &targets {
+                ui.horizontal(|ui| {
+                    if ui.radio(c.to == Some(*id), &who.name).clicked() {
+                        c.to = Some(*id);
+                        c.dest = dir.clone();
+                    }
+                    if let Some(e) = &who.env {
+                        crate::identity::small_badge(ui, e);
+                    }
+                    ui.label(RichText::new(&who.address).weak());
+                });
             }
             ui.horizontal(|ui| {
                 ui.label("Into folder");
                 ui.add(egui::TextEdit::singleline(&mut c.dest).desired_width(crate::dlg::field_width(ui, 320.0)));
             });
             ui.checkbox(&mut c.replace, "Replace items that already exist there");
+            if c.replace {
+                ui.colored_label(ui.visuals().warn_fg_color, "What is replaced there is not backed up.");
+            }
             ui.label(RichText::new("Files pass through this computer (a private temporary folder), so both servers only need to reach you.").weak().small());
             ui.horizontal(|ui| {
                 let ok = c.to.is_some() && !c.dest.trim().is_empty();
-                if ui.add_enabled(ok, egui::Button::new("Copy")).clicked() || (ok && crate::dlg::enter(ui, false)) {
+                let name = targets.iter().find(|t| c.to == Some(t.0)).map(|t| t.1.name.as_str());
+                let label = name.map_or("Copy".to_string(), |n| format!("Copy to {n}"));
+                let b = if c.replace { crate::look::danger(ui, label) } else { crate::look::primary(ui, label) };
+                if ui.add_enabled(ok, b).clicked() || (ok && !c.replace && crate::dlg::enter(ui, false)) {
                     result = Some(true);
                 }
                 if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
@@ -1492,7 +1512,9 @@ impl App {
         let tmp_root = self.shared.paths.edit_cache_dir();
         let events = self.shared.events.clone();
         for p in c.paths {
-            let (id, progress) = dst.add_transfer(format!("⬇⬆ {} from {src_name}", malasdoh_core::sftp::file_name(&p)));
+            let name = malasdoh_core::sftp::file_name(&p);
+            let label = format!("Copy {name} from {src_name} to {}:{dest}", dst.profile.display_name());
+            let (id, progress) = dst.add_transfer(label);
             let (src_fs, dst_fs, dest, tmp) = (
                 src_fs.clone(),
                 dst_fs.clone(),
@@ -1564,6 +1586,18 @@ impl App {
                 crate::dlg::fit_modal(ui);
                 ui.heading(format!("Delete the connection {name}?"));
                 ui.label("Its settings and saved passwords are removed from this computer. Nothing on the server is touched.");
+                let through: Vec<String> =
+                    self.profiles.profiles.iter().filter(|p| p.jump == Some(id)).map(|p| p.display_name()).collect();
+                if !through.is_empty() {
+                    let names: Vec<&str> = through.iter().map(String::as_str).collect();
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!(
+                            "It is the jump host of {}: without it, they connect directly.",
+                            crate::identity::several(&names, 4)
+                        ),
+                    );
+                }
                 ui.horizontal(|ui| {
                     if ui.add(crate::look::danger(ui, "Delete connection")).clicked() {
                         let orphaned = self.profiles.remove(id);
@@ -1576,8 +1610,8 @@ impl App {
                         if !orphaned.is_empty() {
                             self.notify(
                                 format!(
-                                    "{} connection(s) used it as a jump host and now connect directly",
-                                    orphaned.len()
+                                    "{} went through it, and will now connect directly",
+                                    crate::dlg::count(orphaned.len(), "connection")
                                 ),
                                 false,
                             );
@@ -1659,6 +1693,9 @@ impl App {
         }
         if self.multi_edit.saving() {
             work.push("Saving a file to many servers".into());
+        }
+        if let Some(path) = self.multi_edit.unsaved() {
+            work.push(format!("Edits to {path} for many servers: not kept"));
         }
         if self.multi.running() {
             work.push("Running a command on many servers".into());
@@ -1775,6 +1812,12 @@ impl App {
             ui.label(RichText::new(text).small().weak());
             // What runs, also behind the tab shown.
             for s in &self.sessions {
+                let failed = s.browser.transfers.failed();
+                if failed > 0 {
+                    let text =
+                        format!("· {}: {} failed", s.profile.display_name(), crate::dlg::count(failed, "transfer"));
+                    ui.label(RichText::new(text).small().color(ui.visuals().warn_fg_color));
+                }
                 if let Some(text) = bar::busy_text(&s.work()) {
                     let text = format!("· {}: {text}", s.profile.display_name());
                     ui.add(egui::Label::new(RichText::new(text).small()).truncate());
@@ -1882,7 +1925,7 @@ impl App {
 
 /// The files that are not saved and the work that would stop, as lists.
 fn pending_ui(ui: &mut egui::Ui, files: &[String], work: &[String]) {
-    for (title, list) in [("Not saved to the server:", files), ("Still running, and stopped by this:", work)] {
+    for (title, list) in [("Not saved to the server:", files), ("Stopped or lost by this:", work)] {
         if list.is_empty() {
             continue;
         }

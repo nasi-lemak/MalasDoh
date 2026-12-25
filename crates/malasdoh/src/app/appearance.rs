@@ -174,8 +174,12 @@ impl App {
                 self.reload_themes();
                 let n = self.themes.iter().filter(|t| t.file.is_some()).count();
                 let msg = match (n, self.theme_errors.len()) {
-                    (n, 0) => format!("{n} theme(s) of your own."),
-                    (n, e) => format!("{n} theme(s) of your own; {e} file(s) could not be read (see Settings)."),
+                    (n, 0) => format!("{} of your own.", crate::dlg::count(n, "theme")),
+                    (n, e) => format!(
+                        "{} of your own; {} could not be read (see Settings).",
+                        crate::dlg::count(n, "theme"),
+                        crate::dlg::count(e, "file")
+                    ),
                 };
                 self.notify(msg, !self.theme_errors.is_empty());
             }

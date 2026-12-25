@@ -756,6 +756,12 @@ async fn replacing_files_is_reviewed_and_backed_up() {
     assert_eq!(item("app.conf").replaces, Some(24), "the size of the copy it replaces");
     assert!(matches!(item("app.conf").action, Action::Upload { .. }));
     assert_eq!(item("stale.conf").replaces, Some(10));
+    // Stopped before it began: said as such, with nothing done.
+    let halted = Progress::default();
+    halted.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = sync::execute(&fs, &tree, &remote, &plan, &halted, &opts, Some(&checker), None).await.unwrap();
+    assert!(r.stopped && r.done == 0 && r.failed.is_empty());
+    assert!(Path::new(&format!("{remote}/stale.conf")).exists());
     let sync_backups = tempfile::tempdir().unwrap();
     let report = sync::execute(
         &fs,

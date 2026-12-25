@@ -251,7 +251,7 @@ impl WireGuardWindow {
                         }
                     }
                     let n = used(e.id);
-                    ui.label(RichText::new(format!("used by {n} connection(s)")).weak());
+                    ui.label(RichText::new(format!("used by {}", crate::dlg::count(n, "connection"))).weak());
                     if self.confirm_remove == Some(e.id) {
                         ui.colored_label(ui.visuals().warn_fg_color, "Remove it and its key?");
                         if ui.small_button("Remove").clicked() {

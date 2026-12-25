@@ -9,6 +9,7 @@
 use crate::dlg::FitScreen as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -22,7 +23,9 @@ use malasdoh_core::ssh::{self, ConnectContext};
 use malasdoh_core::validate::{ValidationRule, find_rule};
 
 use crate::bridge::{EventKind, Events, MULTI_RUN, UiPrompter};
-use crate::multirun::host_picker;
+use crate::dlg::count;
+use crate::identity::{self, Who};
+use crate::multirun::{host_picker, targets_line};
 use crate::session::{Session, Shared};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -60,7 +63,7 @@ enum Check {
 
 struct Host {
     id: ProfileId,
-    name: String,
+    who: Who,
     check: Check,
     saved: Option<Result<String, String>>,
 }
@@ -77,6 +80,12 @@ pub struct MultiEdit {
     original: Option<String>,
     /// The server `original` came from.
     loaded_from: Option<ProfileId>,
+    /// The path `original` was read from.
+    loaded_path: String,
+    /// Another file was asked for while this one has unsaved changes.
+    next: Option<(String, ProfileId, bool)>,
+    /// Stop before the next server.
+    stop: Arc<AtomicBool>,
     text: String,
     loading: bool,
     load_error: Option<String>,
@@ -100,6 +109,9 @@ impl Default for MultiEdit {
             mode: Mode::Change,
             original: None,
             loaded_from: None,
+            loaded_path: String::new(),
+            next: None,
+            stop: Arc::default(),
             text: String::new(),
             loading: false,
             load_error: None,
@@ -141,14 +153,31 @@ pub fn carry_change(original: &str, edited: &str, have: &str, path: &str) -> Res
 impl MultiEdit {
     /// Open on a file, with the server it came from as the reference.
     pub fn show_with(&mut self, path: String, from: ProfileId, sudo: bool) {
+        self.open = true;
         if self.path != path || self.reference != Some(from) {
-            self.reset();
-            self.path = path;
-            self.reference = Some(from);
-            self.as_root = sudo;
+            if self.saving || self.unsaved().is_some() {
+                self.next = Some((path, from, sudo));
+                return;
+            }
+            self.switch_to(path, from, sudo);
         }
         self.selected.insert(from);
-        self.open = true;
+    }
+
+    fn switch_to(&mut self, path: String, from: ProfileId, sudo: bool) {
+        self.reset();
+        self.path = path;
+        self.reference = Some(from);
+        self.as_root = sudo;
+        self.selected.insert(from);
+    }
+
+    /// The path of the file whose edits are not on every server yet.
+    pub fn unsaved(&self) -> Option<&str> {
+        let changed = self.original.as_deref().is_some_and(|o| o != self.text);
+        let everywhere = !self.hosts.is_empty()
+            && self.hosts.iter().all(|h| matches!(h.saved, Some(Ok(_))) || matches!(h.check, Check::Already(_)));
+        (changed && !everywhere).then_some(self.loaded_path.as_str())
     }
 
     fn reset(&mut self) {
@@ -182,6 +211,7 @@ impl MultiEdit {
                         self.text = t.clone();
                         self.original = Some(t);
                         self.loaded_from = Some(from);
+                        self.loaded_path = self.path.trim().to_string();
                         self.load_error = None;
                     }
                     Err(e) => self.load_error = Some(e),
@@ -293,10 +323,10 @@ impl MultiEdit {
         let mut hosts: Vec<(Host, Vec<Profile>)> = Vec::new();
         for id in &self.selected {
             let (Some(p), Ok(chain)) = (profiles.get(*id), profiles.chain(*id)) else { continue };
-            let host = Host { id: *id, name: p.display_name(), check: Check::Waiting, saved: None };
+            let host = Host { id: *id, who: Who::of(p), check: Check::Waiting, saved: None };
             hosts.push((host, chain));
         }
-        hosts.sort_by_key(|(h, _)| h.name.to_lowercase());
+        hosts.sort_by_key(|(h, _)| h.who.name.to_lowercase());
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
         let original = self.original.clone().unwrap_or_default();
         for (index, (_, chain)) in hosts.iter().enumerate() {
@@ -355,10 +385,15 @@ impl MultiEdit {
             return;
         }
         self.saving = true;
+        self.stop = Arc::default();
+        let stop = self.stop.clone();
         let (run, keep_going, events) = (self.run, self.keep_going, shared.events.clone());
         let journal = Journal::new(shared.paths.journal_file());
         shared.rt.spawn(async move {
             for (index, io, session, text, opts, entry) in jobs {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let result = match session {
                     Some(mut session) => {
                         let saved = io.save(&mut session, &text, &opts).await;
@@ -404,6 +439,10 @@ impl MultiEdit {
             .fit_to_screen(ctx)
             .show(ctx, |ui| {
                 let busy = self.busy();
+                if self.next.is_some() {
+                    self.next_ui(ui);
+                    ui.separator();
+                }
                 egui::Panel::left("multi-edit-hosts").resizable(true).default_size(230.0).show(ui, |ui| {
                     ui.add_enabled_ui(!busy, |ui| host_picker(ui, profiles, &mut self.selected, &mut self.filter));
                 });
@@ -423,7 +462,7 @@ impl MultiEdit {
                                 .desired_width(crate::dlg::field_width(ui, 320.0)),
                         );
                         if r.changed() {
-                            self.reset();
+                            self.clear_hosts();
                         }
                         if ui
                             .checkbox(&mut self.as_root, "As root (sudo)")
@@ -446,17 +485,25 @@ impl MultiEdit {
                             }
                         });
                         let can = self.reference.is_some() && !self.path.trim().is_empty();
-                        let label = if self.original.is_some() { "Load again" } else { "Load" };
-                        if ui.add_enabled(can, egui::Button::new(label)).clicked() {
+                        // Loading replaces what was typed: the button says so.
+                        let b = match (&self.original, self.unsaved().is_some()) {
+                            (None, _) => crate::look::primary(ui, "Load"),
+                            (Some(_), false) => egui::Button::new("Load again"),
+                            (Some(_), true) => crate::look::danger(ui, "Discard my changes and load again"),
+                        };
+                        if ui.add_enabled(can, b).clicked() {
                             load = true;
                         }
                         if self.loading {
                             ui.spinner();
                         } else if let Some(from) = self.loaded_from
                             && self.original.is_some()
-                            && self.reference != Some(from)
+                            && (self.reference != Some(from) || self.path.trim() != self.loaded_path)
                         {
-                            ui.label(RichText::new(format!("(the text below is from {})", name(from))).weak());
+                            ui.label(
+                                RichText::new(format!("The text below is {} from {}", self.loaded_path, name(from)))
+                                    .weak(),
+                            );
                         }
                     });
                     ui.horizontal(|ui| {
@@ -489,18 +536,26 @@ impl MultiEdit {
                     });
                 }
                 let changed = self.original.as_deref().is_some_and(|o| o != self.text);
-                ui.horizontal(|ui| {
+                let same_file = self.path.trim() == self.loaded_path;
+                let picked: Vec<Who> = self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of).collect();
+                targets_line(ui, &picked);
+                ui.horizontal_wrapped(|ui| {
                     let can_preview = !busy
+                        && same_file
                         && !self.selected.is_empty()
                         && self.original.is_some()
                         && (changed || self.mode == Mode::Replace);
+                    let ready = self.hosts.iter().filter(|h| matches!(h.check, Check::Ready { .. })).count();
+                    let any_saved = self.hosts.iter().any(|h| h.saved.is_some());
+                    let can_save = !busy && ready > 0 && !any_saved;
+                    let label = format!("Preview on {}", count(self.selected.len(), "server"));
+                    let b = if can_save { egui::Button::new(label) } else { crate::look::primary(ui, label) };
                     let b = ui
-                        .add_enabled(
-                            can_preview,
-                            egui::Button::new(format!("Preview on {} server(s)", self.selected.len())),
-                        )
+                        .add_enabled(can_preview, b)
                         .on_hover_text("Read each server's copy and work out the change, without writing");
-                    let b = if self.original.is_some() && !changed && self.mode == Mode::Change {
+                    let b = if !same_file && self.original.is_some() {
+                        b.on_disabled_hover_text("The path has changed: load the file first")
+                    } else if self.original.is_some() && !changed && self.mode == Mode::Change {
                         b.on_disabled_hover_text("Change the text first")
                     } else {
                         b
@@ -508,16 +563,17 @@ impl MultiEdit {
                     if b.clicked() {
                         preview = true;
                     }
-                    let ready = self.hosts.iter().filter(|h| matches!(h.check, Check::Ready { .. })).count();
-                    let any_saved = self.hosts.iter().any(|h| h.saved.is_some());
-                    if ui
-                        .add_enabled(
-                            !busy && ready > 0 && !any_saved,
-                            egui::Button::new(format!("Save to {ready} server(s)")),
-                        )
-                        .clicked()
-                    {
+                    let label = format!("Save to {}", count(ready, "server"));
+                    if can_save && ui.add(crate::look::primary(ui, label)).clicked() {
                         save = true;
+                    }
+                    if self.saving
+                        && ui
+                            .button("Stop after this server")
+                            .on_hover_text("The servers not reached yet are left as they are")
+                            .clicked()
+                    {
+                        self.stop.store(true, Ordering::Relaxed);
                     }
                     ui.checkbox(&mut self.keep_going, "Keep going past failures")
                         .on_hover_text("Otherwise saving stops at the first server that fails");
@@ -532,6 +588,10 @@ impl MultiEdit {
         if self.hosts.is_empty() && crate::dlg::closes(ctx, &shown) {
             open = false;
         }
+        // Closing would cut the connections it is saving over.
+        if self.saving {
+            open = true;
+        }
         if !open {
             self.clear_hosts();
         }
@@ -543,6 +603,26 @@ impl MultiEdit {
         } else if save {
             self.save(profiles, shared, rules);
         }
+    }
+
+    /// Another file was asked for: what about the changes to this one?
+    fn next_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((path, from, sudo)) = self.next.clone() else { return };
+        let saving = self.saving;
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{} has changes that are not on every server. Open {path} instead?", self.loaded_path),
+            );
+            if ui.button("Keep editing this one").clicked() {
+                self.next = None;
+            }
+            let b = crate::look::danger(ui, "Discard the changes and open it");
+            if ui.add_enabled(!saving, b).clicked() {
+                self.next = None;
+                self.switch_to(path, from, sudo);
+            }
+        });
     }
 
     fn results_ui(&mut self, ui: &mut egui::Ui) {
@@ -560,13 +640,24 @@ impl MultiEdit {
         let weak = ui.visuals().weak_text_color();
         let warn = ui.visuals().warn_fg_color;
         let count = |f: fn(&Check) -> bool| self.hosts.iter().filter(|h| f(&h.check)).count();
-        ui.label(format!(
-            "{} to change · {} already done · {} failed · {} reading",
-            count(|c| matches!(c, Check::Ready { .. })),
-            count(|c| matches!(c, Check::Already(_))),
-            count(|c| matches!(c, Check::Failed(_))),
-            count(|c| matches!(c, Check::Waiting)),
-        ));
+        let saved_ok = self.hosts.iter().filter(|h| matches!(h.saved, Some(Ok(_)))).count();
+        let saved_bad = self.hosts.iter().filter(|h| matches!(h.saved, Some(Err(_)))).count();
+        let started = self.saving || saved_ok + saved_bad > 0;
+        let ready = count(|c| matches!(c, Check::Ready { .. }));
+        let parts = [
+            (saved_ok, "✔", "saved"),
+            (saved_bad, "✖", "not saved"),
+            (ready - (saved_ok + saved_bad).min(ready), "", if started { "not tried" } else { "to change" }),
+            (count(|c| matches!(c, Check::Already(_))), "", "already like this"),
+            (count(|c| matches!(c, Check::Failed(_))), "✖", "left out"),
+            (count(|c| matches!(c, Check::Waiting)), "", "being read"),
+        ];
+        let text: Vec<String> = parts
+            .iter()
+            .filter(|p| p.0 > 0)
+            .map(|(n, mark, what)| format!("{mark} {n} {what}").trim().into())
+            .collect();
+        ui.label(text.join(" · "));
         let mut toggle = None;
         egui::ScrollArea::vertical().id_salt("multi-edit-results").auto_shrink([false, false]).show(ui, |ui| {
             for (i, h) in self.hosts.iter().enumerate() {
@@ -586,7 +677,10 @@ impl MultiEdit {
                     {
                         toggle = Some(i);
                     }
-                    ui.strong(&h.name);
+                    if let Some(e) = &h.who.env {
+                        identity::small_badge(ui, e);
+                    }
+                    ui.strong(&h.who.name).on_hover_text(&h.who.address);
                     ui.colored_label(color, text);
                     match &h.saved {
                         Some(Ok(m)) => {
@@ -594,6 +688,10 @@ impl MultiEdit {
                         }
                         Some(Err(m)) => {
                             ui.colored_label(err, format!("✖ {m}"));
+                        }
+                        None if started && matches!(h.check, Check::Ready { .. }) => {
+                            let text = if self.saving { "waiting" } else { "not tried: unchanged" };
+                            ui.label(RichText::new(text).weak());
                         }
                         None => {}
                     }
@@ -615,13 +713,14 @@ impl MultiEdit {
         if let Some(i) = toggle {
             self.expanded = if self.expanded == Some(i) { None } else { Some(i) };
         }
-        let saved = self.hosts.iter().filter(|h| h.saved.is_some()).count();
-        let failed = self.hosts.iter().any(|h| matches!(h.saved, Some(Err(_))));
-        let ready = self.hosts.iter().filter(|h| matches!(h.check, Check::Ready { .. })).count();
-        if failed && !self.saving && saved < ready {
+        if started && !self.saving && saved_ok + saved_bad < ready {
+            let why = if saved_bad > 0 { "at the first server that could not be saved" } else { "as asked" };
             ui.colored_label(
-                err,
-                "Stopped at the first server that could not be saved; the servers before it are changed (each has a backup and a journal entry).",
+                warn,
+                format!(
+                    "Stopped {why}. The servers marked saved are changed (each has a backup, and is in the change \
+                     history); the others are not. Preview again to go on with the rest."
+                ),
             );
         }
     }

@@ -143,8 +143,8 @@ impl App {
             self.save_profiles();
         }
         let mut msg = match &proxy {
-            Proxy::None => format!("{changed} connection(s) back to direct."),
-            p => format!("{changed} connection(s) now use {}.", p.label()),
+            Proxy::None => format!("{} back to direct.", crate::dlg::count(changed, "connection")),
+            p => format!("{} set to use {}.", crate::dlg::count(changed, "connection"), p.label()),
         };
         if !replaced.is_empty() {
             msg.push_str(&format!(" Replaced the proxy they had: {}.", replaced.join(", ")));

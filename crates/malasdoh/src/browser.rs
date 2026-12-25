@@ -799,7 +799,8 @@ impl Browser {
                     actions.push(Action::ShowBackups(e.path.clone()));
                     ui.close();
                 }
-                if ui.button("Change history…").on_hover_text("Saves of this file in the change journal").clicked() {
+                if ui.button("Change history…").on_hover_text("Every save of this file made from MalasDoh").clicked()
+                {
                     actions.push(Action::History(e.path.clone()));
                     ui.close();
                 }

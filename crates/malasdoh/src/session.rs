@@ -657,7 +657,7 @@ impl Session {
 
     pub fn forget_host_key(&mut self, shared: &Shared) {
         match shared.known_hosts.forget(&self.profile.host, self.profile.port) {
-            Ok(n) => self.notify(format!("Removed {n} old key(s) for {}", self.profile.host), false),
+            Ok(n) => self.notify(format!("Removed {} for {}", count(n, "old host key"), self.profile.host), false),
             Err(e) => self.notify(format!("Could not update known_hosts: {e:#}"), true),
         }
     }
@@ -936,7 +936,7 @@ impl Session {
             SessionMsg::PatchApplied(results) => {
                 self.patch.busy = false;
                 let n = results.iter().filter(|(_, r)| r.is_ok()).count();
-                self.notify(format!("Patch applied to {n} of {} file(s)", results.len()), n < results.len());
+                self.notify(format!("Patch applied to {n} of {}", count(results.len(), "file")), n < results.len());
                 self.patch.applied = results;
                 self.refresh(shared);
             }
@@ -1356,7 +1356,7 @@ impl Session {
                 if failed > 0 {
                     self.notify(
                         format!(
-                            "{failed} file(s) were left as they are: their copy on the server could not be backed \
+                            "{failed} not replaced: the copy on the server could not be backed \
                              up first (Details in the transfer list)."
                         ),
                         true,
@@ -1364,7 +1364,7 @@ impl Session {
                 } else if too_big > 0 {
                     self.notify(
                         format!(
-                            "Backed up {n} file(s) before replacing them; {too_big} over {} replaced without a backup.",
+                            "Backed up {n} before replacing them; {too_big} over {} replaced without a backup.",
                             sftp::human_size(malasdoh_core::replace::BACKUP_MAX)
                         ),
                         false,
@@ -1844,7 +1844,7 @@ impl Session {
             [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             many => format!("{} items", many.len()),
         };
-        let id = self.browser.transfers.add(format!("⬆ {what} to {dir}"), None);
+        let id = self.browser.transfers.add(format!("Upload {what} to {}:{dir}", self.profile.display_name()), None);
         let opts = shared.transfer.read().unwrap().clone();
         let (events, sid) = (shared.events.clone(), self.id);
         let checker = self.conn.clone().map(|c| transfer::Checker::new(c, self.checker_sudo()));
@@ -1876,7 +1876,10 @@ impl Session {
             [one] => sftp::file_name(one).to_string(),
             many => format!("{} items", many.len()),
         };
-        let id = self.browser.transfers.add(format!("⬇ {what} to {}", dir.display()), None);
+        let id = self
+            .browser
+            .transfers
+            .add(format!("Download {what} from {} to {}", self.profile.display_name(), dir.display()), None);
         let opts = shared.transfer.read().unwrap().clone();
         let (events, sid) = (shared.events.clone(), self.id);
         let checker = self.conn.clone().map(|c| transfer::Checker::new(c, self.checker_sudo()));
@@ -2939,13 +2942,13 @@ impl Session {
             .unwrap()
             .backup
             .then(|| edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port));
-        self.sync.ui(ui.ctx(), self.fs.as_ref(), checker, backups, shared, self.id);
+        self.sync.ui(ui.ctx(), &Who::of(&self.profile), self.fs.as_ref(), checker, backups, shared, self.id);
         if let Some((path, backup)) = self.backups_ui(ui.ctx()) {
             self.restore_backup(path, backup, shared);
         }
         self.reviews_ui(ui.ctx(), shared);
         self.close_ask_ui(ui.ctx(), shared, settings);
-        match self.patch.ui(ui.ctx(), self.id) {
+        match self.patch.ui(ui.ctx(), &Who::of(&self.profile), self.id) {
             Some(crate::patch_ui::PatchAction::Check { text, base, strip, sudo }) => {
                 self.patch_check(text, base, strip, sudo, shared)
             }
@@ -2970,8 +2973,9 @@ impl Session {
     /// "Replace files?" for the first transfer waiting for it.
     fn reviews_ui(&mut self, ctx: &egui::Context, shared: &Shared) {
         use crate::replace_ui::ReviewAction;
+        let who = Who::of(&self.profile);
         let Some(r) = self.reviews.first_mut() else { return };
-        let Some(action) = r.ui(ctx, egui::Id::new(("replace-files", self.id, r.id))) else { return };
+        let Some(action) = r.ui(ctx, &who, egui::Id::new(("replace-files", self.id, r.id))) else { return };
         match action {
             ReviewAction::Load(i, slot) => {
                 let Some(fs) = self.fs.clone() else {

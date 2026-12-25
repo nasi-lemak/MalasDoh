@@ -60,7 +60,10 @@ impl App {
             crate::dlg::fit_modal(ui);
             ui.set_max_width(crate::dlg::at_most(ui, 460.0));
             ui.heading("Export connections");
-            ui.label(format!("{} saved connection(s), encrypted with a passphrase.", self.profiles.profiles.len()));
+            ui.label(format!(
+                "{}, encrypted with a passphrase.",
+                crate::dlg::count(self.profiles.profiles.len(), "saved connection")
+            ));
             ui.checkbox(&mut d.snippets, "Include snippets");
             ui.checkbox(&mut d.known_hosts, "Include the host keys you accepted");
             egui::Grid::new("export-pass").num_columns(2).show(ui, |ui| {
@@ -179,7 +182,7 @@ impl App {
         let incoming: ProfileStore = toml::from_str(&b.profiles)?;
         let added = self.profiles.merge(incoming);
         self.save_profiles();
-        let mut msg = format!("Imported {added} connection(s)");
+        let mut msg = format!("Imported {}", crate::dlg::count(added, "connection"));
         if let Some(s) = b.snippets
             && let Ok(store) = toml::from_str::<SnippetStore>(&s)
         {
@@ -193,7 +196,7 @@ impl App {
             if n > 0 {
                 self.snippets.save(&self.shared.paths.config_dir.join("snippets.toml"))?;
             }
-            msg.push_str(&format!(", {n} snippet(s)"));
+            msg.push_str(&format!(", {}", crate::dlg::count(n, "snippet")));
         }
         if let Some(kh) = b.known_hosts {
             let path = self.shared.paths.known_hosts_file();
@@ -213,7 +216,7 @@ impl App {
             if n > 0 {
                 malasdoh_core::paths::write_atomic(&path, current.as_bytes())?;
             }
-            msg.push_str(&format!(", {n} host key(s)"));
+            msg.push_str(&format!(", {}", crate::dlg::count(n, "host key")));
         }
         msg.push('.');
         Ok(msg)

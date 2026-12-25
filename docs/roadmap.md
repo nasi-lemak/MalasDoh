@@ -40,6 +40,9 @@
 - Crash recovery: drafts of unsaved edits, restored through conflict checks
 - Reopen last session; startup command per connection; browser follows the
   terminal's folder
+- Quick connect from the search box (`user@host:port` or a pasted ssh
+  command), recent connections on the start page, connection form with the
+  essentials first
 - Snippets, and running commands on many hosts
 - Editing one file on many servers (per-server preview, safe saves)
 - Saved sudo passwords in the OS keychain (forgotten when rejected), optional sudo with the saved login password

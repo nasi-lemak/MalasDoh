@@ -231,12 +231,30 @@ impl Browser {
             if ui.add_enabled(!self.root_pending, egui::Button::new(label)).on_hover_text(tip).clicked() {
                 actions.push(Action::ToggleRoot);
             }
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.path_input)
-                    .id(egui::Id::new(("path", self.session)))
+            // A long path shows its end, which says where you are, until the
+            // box is clicked: then all of it, selected.
+            let id = egui::Id::new(("path", self.session));
+            let mut short = None;
+            if !ui.memory(|m| m.has_focus(id)) {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let room = ui.available_width() - 10.0;
+                let width =
+                    |t: &str| ui.painter().layout_no_wrap(t.into(), font.clone(), egui::Color32::WHITE).size().x;
+                short = path_end(&self.path_input, |t| width(t) <= room);
+            }
+            let cut = short.is_some();
+            let mut r = ui.add(
+                egui::TextEdit::singleline(short.as_mut().unwrap_or(&mut self.path_input))
+                    .id(id)
                     .desired_width(f32::INFINITY)
                     .hint_text("/path"),
             );
+            if cut {
+                if r.gained_focus() {
+                    crate::shortcut::focus_select(ui.ctx(), id, self.path_input.chars().count());
+                }
+                r = r.on_hover_text(&self.path_input);
+            }
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 actions.push(Action::Navigate(self.path_input.trim().to_string()));
             }
@@ -901,8 +919,38 @@ pub(crate) fn name_dialog(ctx: &egui::Context, title: &str, value: &mut String) 
     result
 }
 
+/// The end of a path too long to show, from a folder's start (`…/app/config`);
+/// `None` if all of it fits.
+fn path_end(path: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    if fits(path) {
+        return None;
+    }
+    let mut cut = None;
+    for (i, _) in path.match_indices('/').skip(1) {
+        // The last folder at least, even if it does not fit.
+        if path[i..].len() > 1 {
+            let end = format!("…{}", &path[i..]);
+            let done = fits(&end);
+            cut = Some(end);
+            if done {
+                break;
+            }
+        }
+    }
+    cut
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_paths_show_their_end() {
+        let end = |p: &str, n: usize| super::path_end(p, |t| t.chars().count() <= n);
+        assert_eq!(end("/etc/nginx", 20), None);
+        assert_eq!(end("/var/www/site/config", 15).as_deref(), Some("…/site/config"));
+        assert_eq!(end("/var/www/site/config", 3).as_deref(), Some("…/config"));
+        assert_eq!(end("/averylongname", 5), None);
+    }
+
     use super::*;
 
     fn entry(name: &str, dir: bool, size: u64, mtime: u32) -> RemoteEntry {

@@ -220,6 +220,28 @@ pub fn is_touch(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp(touch_id())).unwrap_or(false)
 }
 
+/// A status dot. In the monospace font: the others have only a small one.
+pub fn dot(color: Color32, size: f32) -> egui::RichText {
+    egui::RichText::new("●").color(color).font(egui::FontId::monospace(size))
+}
+
+/// The label of a connection's tab or row: its status dot, if it is open,
+/// then its name.
+pub fn status_label(ui: &egui::Ui, status: Option<Color32>, name: &str, selected: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let body = egui::TextStyle::Button.resolve(ui.style());
+    if let Some(color) = status {
+        let format = egui::TextFormat {
+            valign: egui::Align::Center,
+            ..egui::TextFormat::simple(egui::FontId::monospace(body.size - 2.0), color)
+        };
+        job.append("● ", 0.0, format);
+    }
+    let text = if selected { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+    job.append(name, 0.0, egui::TextFormat::simple(body, text));
+    job
+}
+
 /// The main button of a dialog (Save, Connect…): in the accent colour.
 pub fn primary(ui: &egui::Ui, text: impl Into<String>) -> egui::Button<'static> {
     let s = sem(ui.ctx());
@@ -251,6 +273,9 @@ pub struct Semantic {
     pub good: Color32,
     pub warn: Color32,
     pub bad: Color32,
+    /// The dot of a connection that is up: green in every theme (some
+    /// themes' own green is nearly their yellow).
+    pub online: Color32,
     /// Changed lines, information.
     pub info: Color32,
     /// Behind added and removed lines of a diff.
@@ -325,6 +350,7 @@ impl Semantic {
             good,
             warn,
             bad,
+            online: readable(mix(green, c(0x2ea043), 0.5)),
             info,
             add_bg: alpha(green, add_al),
             del_bg: alpha(red, del_al),

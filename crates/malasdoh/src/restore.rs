@@ -61,9 +61,56 @@ impl LastSession {
     }
 }
 
+/// Connections used lately, the last one first, for the start page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recent {
+    pub ids: Vec<ProfileId>,
+}
+
+/// How many are kept: more than are shown, as some may be deleted.
+const RECENT: usize = 20;
+
+impl Recent {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        malasdoh_core::paths::write_atomic(path, toml::to_string(self)?.as_bytes())
+    }
+
+    /// `id` was just used. Returns whether that changed anything.
+    pub fn used(&mut self, id: ProfileId) -> bool {
+        if self.ids.first() == Some(&id) {
+            return false;
+        }
+        self.ids.retain(|x| *x != id);
+        self.ids.insert(0, id);
+        self.ids.truncate(RECENT);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_keeps_the_last_used_first() {
+        let ids: Vec<ProfileId> = (0..RECENT + 5).map(|_| ProfileId::new()).collect();
+        let mut r = Recent::default();
+        assert!(ids.iter().all(|id| r.used(*id)));
+        assert_eq!((r.ids.len(), r.ids[0]), (RECENT, ids[RECENT + 4]));
+        assert!(!r.used(r.ids[0]));
+        let third = r.ids[2];
+        assert!(r.used(third));
+        assert_eq!((r.ids.len(), r.ids[0]), (RECENT, third));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recent.toml");
+        r.save(&path).unwrap();
+        assert_eq!(Recent::load(&path), r);
+    }
 
     #[test]
     fn round_trip_and_missing_profiles() {

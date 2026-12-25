@@ -7,7 +7,8 @@ use crate::dlg::FitScreen as _;
 use egui::{Key, Modifiers};
 use malasdoh_core::profile::Profile;
 
-use super::{App, ProfileForm};
+use super::App;
+use super::form::ProfileForm;
 use crate::session::ConnState;
 
 /// The connection list's search box.
@@ -80,7 +81,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous connection"),
             ("Ctrl+PgDn / Ctrl+PgUp", "Next / previous terminal or file tab"),
             ("Ctrl+Shift+T", "New terminal"),
-            ("Ctrl+Shift+W", "Close the terminal or file tab (not with unsaved changes)"),
+            (
+                "Ctrl+Shift+W",
+                "Close the terminal or file tab (asks about unsaved changes); so does a middle click on it",
+            ),
             ("Ctrl+Shift+P", "Find a connection"),
             ("Ctrl+N, Ctrl+K", "New connection, find a connection (not while typing in a terminal or box)"),
             ("F1", "This list (not while in a terminal)"),
@@ -102,7 +106,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("F2", "Edit"),
             ("Delete", "Delete (asks first)"),
             ("Shift+F10", "Its menu"),
-            ("Enter in the search box", "Connect to the first match"),
+            ("Enter in the search box", "Connect to the first match, or to a server typed as user@host:port"),
         ],
     ),
     (

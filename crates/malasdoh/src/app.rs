@@ -7,11 +7,14 @@ use crate::listsel::KeyAction;
 mod appearance;
 mod backup;
 mod compact;
+mod form;
 mod keys;
 mod lasting;
 mod rdp;
 mod shortcuts;
+mod tabs;
 mod teleport;
+mod welcome;
 mod wireguard;
 
 use std::sync::{Arc, mpsc};
@@ -19,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Layout, RichText};
 use malasdoh_core::known_hosts::KnownHosts;
-use malasdoh_core::profile::{AuthMethod, Profile, ProfileId, ProfileStore};
+use malasdoh_core::profile::{Profile, ProfileId, ProfileStore};
 use malasdoh_core::secrets::{OsKeychain, SecretKey, SecretStore};
 use malasdoh_core::ssh::{SecretAnswer, SecretPrompt};
 use malasdoh_core::validate::{CheckWhen, ValidationRule, builtin_rules};
@@ -31,10 +34,11 @@ use crate::journal_ui::JournalWindow;
 use crate::keys_ui::KeysWindow;
 use crate::multiedit::MultiEdit;
 use crate::multirun::MultiRun;
-use crate::restore::LastSession;
+use crate::restore::{LastSession, Recent};
 use crate::session::{ConnState, Pane, Session, Shared};
 use crate::settings::Settings;
 use crate::snippets::{self, Snippet, SnippetStore, Use};
+use form::ProfileForm;
 use malasdoh_core::journal::Journal;
 
 pub struct App {
@@ -55,10 +59,14 @@ pub struct App {
     form: Option<ProfileForm>,
     confirm_delete: Option<ProfileId>,
     confirm_close: Option<SessionId>,
+    /// The tab in front last frame: a new one is scrolled into view.
+    tab_seen: Option<SessionId>,
     show_settings: bool,
     answer: AnswerState,
     toast: Option<(String, bool, Instant)>,
-    close_warned: Option<Instant>,
+    /// Asking whether to quit with unsaved changes; `quit`: yes, go.
+    confirm_quit: bool,
+    quit: bool,
     settings_tab: SettingsTab,
     snippets: SnippetStore,
     show_snippets: bool,
@@ -103,6 +111,8 @@ pub struct App {
     broadcast: Option<Vec<SessionId>>,
     /// What was open when MalasDoh last closed, until it is reopened.
     last: LastSession,
+    /// Connections used lately, for the start page.
+    recent: Recent,
     /// The last state written to disk, so it is only written when it changes.
     last_written: String,
     last_persist: Instant,
@@ -111,6 +121,9 @@ pub struct App {
     /// is left alone so quitting at the start screen does not lose it.
     touched: bool,
 }
+
+/// The connections used lately, in the settings folder.
+const RECENT_FILE: &str = "recent.toml";
 
 /// "Copy to another server": what, from where, and to where.
 struct CrossCopy {
@@ -320,17 +333,6 @@ struct AnswerState {
     fields: Vec<String>,
 }
 
-struct ProfileForm {
-    profile: Profile,
-    port: String,
-    is_new: bool,
-    error: Option<String>,
-    forget_password: bool,
-    forget_sudo: bool,
-    /// Just opened: the cursor goes to Name (on a phone, with the keyboard).
-    focus_name: bool,
-}
-
 impl App {
     /// The app in eframe's desktop window.
     #[cfg(feature = "desktop")]
@@ -380,6 +382,7 @@ impl App {
             wireguard: Arc::new(std::sync::RwLock::new(wg_store.configs())),
             stored_keys: Arc::new(std::sync::RwLock::new(key_store.map())),
         };
+        let recent = Recent::load(&shared.paths.config_dir.join(RECENT_FILE));
         let mut app = Self {
             shared,
             _rt: rt,
@@ -396,10 +399,12 @@ impl App {
             form: None,
             confirm_delete: None,
             confirm_close: None,
+            tab_seen: None,
             show_settings: false,
             answer: AnswerState::default(),
             toast,
-            close_warned: None,
+            confirm_quit: false,
+            quit: false,
             settings_tab: SettingsTab::General,
             snippets: SnippetStore::load(&snippets_path),
             show_snippets: false,
@@ -432,6 +437,7 @@ impl App {
             export_dlg: None,
             import_dlg: None,
             last: LastSession::default(),
+            recent,
             last_written: String::new(),
             last_persist: Instant::now(),
             last_draft_save: Instant::now(),
@@ -453,7 +459,7 @@ impl App {
         let last = std::mem::take(&mut self.last);
         let mut active = None;
         for (i, tab) in last.tabs.into_iter().enumerate() {
-            self.connect(tab.profile);
+            self.open_tab(tab.profile);
             if let Some(s) = self.sessions.last_mut()
                 && s.profile.id == tab.profile
             {
@@ -502,23 +508,6 @@ impl App {
         }
     }
 
-    fn connect(&mut self, id: ProfileId) {
-        if self.profiles.get(id).is_some_and(|p| p.rdp.is_some()) {
-            return self.open_desktop(id);
-        }
-        let chain = match self.profiles.chain(id) {
-            Ok(c) => c,
-            Err(e) => return self.notify(format!("{e:#}"), true),
-        };
-        let sid = self.next_session;
-        self.next_session += 1;
-        let mut s = Session::new(sid, chain);
-        s.connect(&self.shared);
-        self.sessions.push(s);
-        self.active = Some(sid);
-        self.touched = true;
-    }
-
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             let ev = match ev {
@@ -562,7 +551,14 @@ impl App {
                     }
                 }
                 EventKind::Question(q) => s.questions.push_back(q),
-                EventKind::Session(msg) => s.handle(msg, &self.shared, &self.settings),
+                EventKind::Session(msg) => {
+                    s.handle(msg, &self.shared, &self.settings);
+                    if std::mem::take(&mut s.just_connected) {
+                        let profile = s.profile.clone();
+                        let quick = std::mem::take(&mut s.quick);
+                        self.connected(profile, quick);
+                    }
+                }
                 EventKind::Multi(_)
                 | EventKind::MultiEdit(_)
                 | EventKind::Compare(_)
@@ -777,48 +773,8 @@ impl App {
                 }
             });
             ui.separator();
-            let mut switch = None;
-            let mut close = None;
-            for s in &self.sessions {
-                let selected = self.active == Some(s.id);
-                let mut job = egui::text::LayoutJob::default();
-                let body = egui::TextStyle::Button.resolve(ui.style());
-                job.append("• ", 0.0, egui::TextFormat::simple(body.clone(), s.status_color(ui.ctx())));
-                let name =
-                    if s.has_unsaved() { format!("{} *", s.profile.display_name()) } else { s.profile.display_name() };
-                job.append(&name, 0.0, egui::TextFormat::simple(body, ui.visuals().text_color()));
-                if ui
-                    .selectable_label(selected, job)
-                    .on_hover_text("Ctrl+Tab / Ctrl+Shift+Tab: next or previous connection")
-                    .clicked()
-                {
-                    switch = Some(s.id);
-                }
-                if selected && ui.small_button("✖").on_hover_text("Close this connection").clicked() {
-                    close = Some(s.id);
-                }
-            }
-            if let Some(id) = switch {
-                self.active = Some(id);
-            }
-            if let Some(id) = close {
-                if self.sessions.iter().any(|s| s.id == id && s.has_unsaved()) {
-                    self.confirm_close = Some(id);
-                } else {
-                    self.close_session(id);
-                }
-            }
+            self.tabs_ui(ui);
         });
-    }
-
-    fn close_session(&mut self, id: SessionId) {
-        if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
-            self.sessions[i].disconnect(&self.shared);
-            self.sessions.remove(i);
-        }
-        if self.active == Some(id) {
-            self.active = self.sessions.last().map(|s| s.id);
-        }
     }
 
     fn sidebar_ui(&mut self, ui: &mut egui::Ui) {
@@ -833,16 +789,12 @@ impl App {
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.filter)
                 .id(egui::Id::new(shortcuts::SEARCH_ID))
-                .hint_text("Search (Ctrl+K)")
+                .hint_text("Search, or user@host (Ctrl+K)")
                 .desired_width(f32::INFINITY),
         );
         // Enter connects to the first match; ↓ goes down into the list.
-        if search.lost_focus()
-            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            && !self.filter.trim().is_empty()
-            && let Some(&first) = self.side_order.first()
-        {
-            self.connect(first);
+        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.filter.trim().is_empty() {
+            self.search_enter();
         }
         if search.has_focus()
             && let Some(&first) = self.side_order.first()
@@ -853,6 +805,9 @@ impl App {
             self.side_sel.focused = true;
         }
         ui.separator();
+        if self.quick_connect_ui(ui) {
+            return;
+        }
         if self.profiles.profiles.is_empty() {
             ui.label("No saved connections yet.");
             if ui.button("New connection…").clicked() {
@@ -863,8 +818,8 @@ impl App {
             }
             return;
         }
-        let filter = self.filter.to_lowercase();
         let mut connect = None;
+        let mut another = None;
         let mut edit = None;
         // The list's keys, once it was clicked: arrows, letters, Enter, F2, Delete.
         let profiles = &self.profiles;
@@ -895,18 +850,17 @@ impl App {
         let mut rdp_via = None;
         let mut group_proxy = None;
         let tunnels: Vec<(uuid::Uuid, String)> = self.wg_store.tunnels.iter().map(|t| (t.id, t.name.clone())).collect();
-        let list = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // A line stays free below the list for the hint.
+        let hint_height = ui.text_style_height(&egui::TextStyle::Small) + 2.0 * ui.spacing().item_spacing.y;
+        let list_height = (ui.available_height() - hint_height).max(60.0);
+        let list = egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(list_height).show(ui, |ui| {
             for group in self.profiles.groups() {
                 let mut members: Vec<&Profile> = self
                     .profiles
                     .profiles
                     .iter()
                     .filter(|p| p.group.trim() == group)
-                    .filter(|p| {
-                        filter.is_empty()
-                            || p.display_name().to_lowercase().contains(&filter)
-                            || p.host.to_lowercase().contains(&filter)
-                    })
+                    .filter(|p| tabs::matches(p, &self.filter))
                     .collect();
                 if members.is_empty() {
                     continue;
@@ -934,13 +888,11 @@ impl App {
                         order.push(p.id);
                         // A dot in its status colour when it is open in a tab.
                         let open = self.sessions.iter().find(|s| s.profile.id == p.id);
-                        let mut job = egui::text::LayoutJob::default();
-                        let body = egui::TextStyle::Button.resolve(ui.style());
-                        if let Some(s) = open {
-                            job.append("• ", 0.0, egui::TextFormat::simple(body.clone(), s.status_color(ui.ctx())));
-                        }
-                        job.append(&label, 0.0, egui::TextFormat::simple(body, ui.visuals().text_color()));
-                        let r = ui.selectable_label(self.side_sel.contains(&p.id), job).on_hover_text(format!(
+                        let open_already = open.is_some();
+                        let selected = self.side_sel.contains(&p.id);
+                        let status = open.map(|s| s.status_color(ui.ctx()));
+                        let job = crate::look::status_label(ui, status, &label, selected);
+                        let r = ui.selectable_label(selected, job).on_hover_text(format!(
                             "{what}{}{}",
                             if open.is_some() { "\nOpen in a tab" } else { "" },
                             if p.notes.is_empty() { String::new() } else { format!("\n{}", p.notes) }
@@ -959,9 +911,22 @@ impl App {
                             self.side_scroll = None;
                         }
                         self.side_sel.menu_popup(&r, &p.id).show(|ui| {
-                            let open = if rdp { "Open Remote Desktop" } else { "Connect" };
+                            let open = match (rdp, open_already) {
+                                (true, _) => "Open Remote Desktop",
+                                (false, true) => "Show its tab",
+                                (false, false) => "Connect",
+                            };
                             if ui.add(egui::Button::new(open).shortcut_text("Enter")).clicked() {
                                 connect = Some(p.id);
+                                ui.close();
+                            }
+                            if open_already
+                                && ui
+                                    .button("Open another tab")
+                                    .on_hover_text("A second connection to the same server")
+                                    .clicked()
+                            {
+                                another = Some(p.id);
                                 ui.close();
                             }
                             if ui.add(egui::Button::new("Edit…").shortcut_text("F2")).clicked() {
@@ -1019,14 +984,25 @@ impl App {
                 });
             }
         });
+        if order.is_empty() && !self.filter.trim().is_empty() {
+            ui.label(RichText::new("No connection matches.").weak());
+        }
         self.side_order = order;
         self.side_sel.track_focus(ui, list.inner_rect);
         if let Some((group, proxy)) = group_proxy {
             self.set_group_proxy(&group, proxy);
         }
-        ui.label(RichText::new("Double-click or Enter to connect").weak().small());
+        let hint = if crate::look::is_touch(ui.ctx()) {
+            "Tap to connect, hold for more"
+        } else {
+            "Double-click or Enter to connect"
+        };
+        ui.label(RichText::new(hint).weak().small());
         if let Some(id) = connect {
-            self.connect(id);
+            self.open(id);
+        }
+        if let Some(id) = another {
+            self.open_tab(id);
         }
         if let Some(p) = edit.and_then(|id| self.profiles.get(id).cloned()) {
             self.form = Some(ProfileForm::new(p, false));
@@ -1054,7 +1030,6 @@ impl App {
         };
         let shared = self.shared.clone();
         let settings = self.settings.clone();
-        let mut forget = false;
         let s = &mut self.sessions[idx];
         s.check_alive();
         // Files picked for an upload (on phones, the picker answers later).
@@ -1063,51 +1038,10 @@ impl App {
         }
         s.poll_external(&shared, &settings);
 
-        // Connection status bar.
-        let mut reconnect = false;
-        match &s.state {
-            ConnState::Connecting(msg) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(msg);
-                });
-            }
-            ConnState::Connected => {}
-            ConnState::Failed { error, forgettable_key } => {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, RichText::new("Connection failed").strong());
-                    ui.label(error);
-                    ui.horizontal(|ui| {
-                        reconnect = ui.button("Try again").clicked();
-                        if *forgettable_key
-                            && ui
-                                .button("Remove the old key and try again")
-                                .on_hover_text("Only do this if you know the server's key really changed")
-                                .clicked()
-                        {
-                            forget = true;
-                            reconnect = true;
-                        }
-                    });
-                });
-            }
-            ConnState::Disconnected => {
-                ui.horizontal(|ui| {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Disconnected. Open files keep your edits.");
-                    reconnect = ui.button("Reconnect").clicked();
-                });
-            }
-        }
-        if forget {
-            s.forget_host_key(&shared);
-        }
-        if reconnect {
-            s.connect(&shared);
-        }
-
-        if s.state != ConnState::Connected && s.terms.is_empty() && s.editors.is_empty() {
+        if self.state_ui(ui, idx) {
             return;
         }
+        let s = &mut self.sessions[idx];
 
         let compact = self.compact;
         let mut chosen_snippet = None;
@@ -1162,9 +1096,12 @@ impl App {
         }
         // Pane tabs: terminals, then open files.
         if !compact {
+            // Clear of the line beside the file list.
+            let room = ui.available_rect_before_wrap();
+            let room = room.with_min_x(room.min.x + 8.0);
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(room));
             ui.horizontal_wrapped(|ui| {
-                let mut close_term = None;
-                let mut close_editor = None;
+                let mut close = None;
                 let mut activate = None;
                 for (n, t) in s.terms.iter().enumerate() {
                     let label = if t.lasting.is_some() {
@@ -1183,42 +1120,37 @@ impl App {
                     if r.clicked() {
                         activate = Some(Pane::Term(t.id));
                     }
-                    if s.active == Some(Pane::Term(t.id))
-                        && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked()
+                    if r.middle_clicked()
+                        || (s.active == Some(Pane::Term(t.id))
+                            && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked())
                     {
-                        close_term = Some(t.id);
+                        close = Some(Pane::Term(t.id));
                     }
                 }
-                let mut close_log = None;
                 for l in &s.logs {
-                    if ui
-                        .selectable_label(s.active == Some(Pane::Log(l.id)), l.title())
-                        .on_hover_text(&l.path)
-                        .clicked()
-                    {
+                    let r = ui.selectable_label(s.active == Some(Pane::Log(l.id)), l.title()).on_hover_text(&l.path);
+                    if r.clicked() {
                         activate = Some(Pane::Log(l.id));
                     }
-                    if s.active == Some(Pane::Log(l.id))
-                        && ui.small_button("✖").on_hover_text("Stop following").clicked()
+                    if r.middle_clicked()
+                        || (s.active == Some(Pane::Log(l.id))
+                            && ui.small_button("✖").on_hover_text("Stop following").clicked())
                     {
-                        close_log = Some(l.id);
+                        close = Some(Pane::Log(l.id));
                     }
-                }
-                if let Some(id) = close_log {
-                    s.close_log(id);
                 }
                 for e in &s.editors {
-                    if ui
+                    let r = ui
                         .selectable_label(s.active == Some(Pane::Editor(e.id)), format!("📝 {}", e.title()))
-                        .on_hover_text(&e.session.path)
-                        .clicked()
-                    {
+                        .on_hover_text(&e.session.path);
+                    if r.clicked() {
                         activate = Some(Pane::Editor(e.id));
                     }
-                    if s.active == Some(Pane::Editor(e.id))
-                        && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked()
+                    if r.middle_clicked()
+                        || (s.active == Some(Pane::Editor(e.id))
+                            && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked())
                     {
-                        close_editor = Some(e.id);
+                        close = Some(Pane::Editor(e.id));
                     }
                 }
                 // Clicking the pane shown on the split side swaps the two.
@@ -1227,6 +1159,7 @@ impl App {
                         s.split = s.active;
                     }
                     s.active = Some(p);
+                    s.focus_active();
                 }
                 if !compact
                     && ui
@@ -1274,19 +1207,8 @@ impl App {
                         chosen_snippet = Some((sn, how));
                     }
                 });
-                if let Some(id) = close_term {
-                    s.close_terminal(id);
-                }
-                if let Some(id) = close_editor {
-                    if s.editors.iter().any(|e| e.id == id && e.is_modified()) {
-                        s.toast = Some((
-                            "This file has unsaved changes. Save or reload it before closing.".into(),
-                            true,
-                            Instant::now(),
-                        ));
-                    } else {
-                        s.close_editor(id);
-                    }
+                if let Some(p) = close {
+                    s.close_pane(p);
                 }
             });
             ui.separator();
@@ -1431,58 +1353,6 @@ impl App {
             Some(false) => self.pending_snippet = None,
             None => {}
         }
-    }
-
-    fn welcome_ui(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(60.0);
-            ui.label(RichText::new("MalasDoh").size(28.0).strong());
-            ui.label(RichText::new("SSH terminal, file browser and safe remote editing.").weak());
-            ui.add_space(24.0);
-            if !self.last.tabs.is_empty() {
-                let names: Vec<String> = self
-                    .last
-                    .tabs
-                    .iter()
-                    .filter_map(|t| self.profiles.get(t.profile).map(|p| p.display_name()))
-                    .collect();
-                if ui
-                    .add(crate::look::primary(ui, "Reopen last session"))
-                    .on_hover_text("Reconnect and reopen the folders, files and terminals you had open")
-                    .clicked()
-                {
-                    self.reopen_last();
-                }
-                ui.label(RichText::new(names.join(", ")).weak());
-                ui.add_space(10.0);
-            }
-            if ui.button("New connection…").clicked() {
-                self.form = Some(ProfileForm::new(Profile::default(), true));
-            }
-            if ui.button("Import from ~/.ssh/config").clicked() {
-                self.import_ssh_config();
-            }
-            ui.add_space(24.0);
-            ui.label(
-                RichText::new("Every save shows a diff, checks nobody else changed the file, and keeps a backup.")
-                    .weak(),
-            );
-            ui.add_space(16.0);
-            // The hints as a centred block, keys lined up.
-            ui.allocate_ui_with_layout(egui::vec2(220.0, 0.0), Layout::top_down(Align::Min), |ui| {
-                egui::Grid::new("welcome-keys").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    for (k, what) in [
-                        ("Ctrl+K", "find a connection"),
-                        ("Ctrl+N", "new connection"),
-                        ("F1", "all keyboard shortcuts"),
-                    ] {
-                        ui.label(RichText::new(k).monospace().strong());
-                        ui.label(RichText::new(what).weak());
-                        ui.end_row();
-                    }
-                });
-            });
-        });
     }
 
     // -----------------------------------------------------------------------
@@ -1640,358 +1510,6 @@ impl App {
         }
     }
 
-    fn form_ui(&mut self, ctx: &egui::Context) {
-        let stored: Vec<(uuid::Uuid, String)> = self.key_store.keys.iter().map(|k| (k.id, k.name.clone())).collect();
-        let tunnels: Vec<(uuid::Uuid, String)> = self.wg_store.tunnels.iter().map(|t| (t.id, t.name.clone())).collect();
-        let Some(form) = &mut self.form else { return };
-        let mut result: Option<bool> = None;
-        // SSH connections only: what a jump host or a Remote Desktop route can be.
-        let others: Vec<(ProfileId, String)> = self
-            .profiles
-            .profiles
-            .iter()
-            .filter(|p| p.id != form.profile.id && p.rdp.is_none())
-            .map(|p| (p.id, p.display_name()))
-            .collect();
-        let groups = self.profiles.groups();
-        egui::Modal::new("profile-form".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
-            // On a phone: as wide as the screen, each label above its field.
-            let screen = ctx.content_rect();
-            let compact = screen.width() < COMPACT_WIDTH;
-            if compact {
-                ui.set_width(screen.width() - 40.0);
-            } else {
-                ui.set_min_width(crate::dlg::at_most(ui, 460.0));
-            }
-            ui.heading(if form.is_new { "New connection" } else { "Edit connection" });
-            // Save and Cancel stay in view below the fields.
-            egui::ScrollArea::vertical().max_height((screen.height() - 160.0).max(200.0)).show(ui, |ui| {
-            let mut body = |ui: &mut egui::Ui| {
-                let p = &mut form.profile;
-                ui.label("Type");
-                ui.horizontal(|ui| {
-                    let rdp = p.rdp.is_some();
-                    if ui.selectable_label(!rdp, "SSH").clicked() && rdp {
-                        p.rdp = None;
-                        if form.port.trim() == "3389" {
-                            form.port = "22".into();
-                        }
-                    }
-                    if ui.selectable_label(rdp, "Remote Desktop").clicked() && !rdp {
-                        p.rdp = Some(Default::default());
-                        if form.port.trim() == "22" {
-                            form.port = "3389".into();
-                        }
-                    }
-                });
-                ui.end_row();
-                ui.label("Name");
-                let name = ui.add(egui::TextEdit::singleline(&mut p.name).hint_text("prod-web-1"));
-                if std::mem::take(&mut form.focus_name) {
-                    name.request_focus();
-                }
-                ui.end_row();
-                ui.label("Host");
-                ui.add(egui::TextEdit::singleline(&mut p.host).hint_text("10.0.0.5 or web.example.com"));
-                ui.end_row();
-                ui.label("Port");
-                ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(60.0));
-                ui.end_row();
-                ui.label(if p.rdp.is_some() { "Windows user" } else { "User" });
-                ui.add(egui::TextEdit::singleline(&mut p.user).hint_text(if p.rdp.is_some() {
-                    "e.g. Administrator, or DOMAIN\\name (empty: asked)"
-                } else {
-                    ""
-                }));
-                ui.end_row();
-                if let Some(rd) = &mut p.rdp {
-                    ui.label("Through");
-                    ui.vertical(|ui| {
-                        let none = if p.teleport.is_some() {
-                            "Any Teleport server here that reaches it"
-                        } else {
-                            "Directly (or through the Proxy below)"
-                        };
-                        let current = rd
-                            .via
-                            .and_then(|j| others.iter().find(|(id, _)| *id == j))
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| none.into());
-                        egui::ComboBox::from_id_salt("rdp-via").selected_text(current).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut rd.via, None, none);
-                            for (id, name) in &others {
-                                ui.selectable_value(&mut rd.via, Some(*id), name);
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                "MalasDoh forwards a local port through this SSH connection's server to the \
-                                 desktop, then opens your Remote Desktop program on it.",
-                            )
-                            .weak()
-                            .small(),
-                        );
-                    });
-                    ui.end_row();
-                }
-                if p.rdp.is_none() {
-                ui.label("Authentication");
-                ui.vertical(|ui| {
-                    egui::ComboBox::from_id_salt("auth").selected_text(p.auth.label()).show_ui(ui, |ui| {
-                        let first_stored = stored
-                            .first()
-                            .map(|(id, n)| AuthMethod::Stored { id: *id, name: n.clone() })
-                            .unwrap_or(AuthMethod::Stored { id: uuid::Uuid::nil(), name: String::new() });
-                        for option in [
-                            AuthMethod::Auto,
-                            AuthMethod::Agent,
-                            AuthMethod::Key { path: String::new() },
-                            first_stored,
-                            AuthMethod::Password,
-                        ] {
-                            let same = std::mem::discriminant(&option) == std::mem::discriminant(&p.auth);
-                            if ui.selectable_label(same, option.label()).clicked() && !same {
-                                p.auth = option;
-                            }
-                        }
-                    });
-                    match &mut p.auth {
-                        AuthMethod::Key { path } => {
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(path)
-                                        .hint_text("~/.ssh/id_ed25519")
-                                        .desired_width(crate::dlg::field_width(ui, 260.0)),
-                                );
-                                if (ui.button("Browse…").clicked() || crate::dialogs::ready("profile-key"))
-                                    && let Some(f) = crate::dialogs::FileDialog::new()
-                                        .id("profile-key")
-                                        .set_title("Choose a private key")
-                                        .pick_file()
-                                {
-                                    *path = f.display().to_string();
-                                }
-                            });
-                            ui.label(RichText::new("OpenSSH, PEM or PuTTY .ppk keys").weak().small());
-                        }
-                        AuthMethod::Auto => {
-                            ui.label(RichText::new("SSH agent, then ~/.ssh/id_* keys, then password").weak().small());
-                        }
-                        AuthMethod::Stored { id, name } => {
-                            if stored.is_empty() {
-                                ui.label(
-                                    RichText::new("No stored keys yet: paste one in Tools → SSH keys.")
-                                        .small()
-                                        .color(ui.visuals().warn_fg_color),
-                                );
-                            } else {
-                                let shown = if name.is_empty() { "Choose a key".to_string() } else { name.clone() };
-                                egui::ComboBox::from_id_salt("stored-key").selected_text(shown).show_ui(ui, |ui| {
-                                    for (sid, sname) in &stored {
-                                        if ui.selectable_label(*id == *sid, sname).clicked() {
-                                            *id = *sid;
-                                            *name = sname.clone();
-                                        }
-                                    }
-                                });
-                                if !stored.iter().any(|(sid, _)| sid == id) && !id.is_nil() {
-                                    ui.label(
-                                        RichText::new("That key was removed: choose another.")
-                                            .small()
-                                            .color(ui.visuals().warn_fg_color),
-                                    );
-                                }
-                            }
-                            ui.label(RichText::new("A key pasted into MalasDoh, kept in the keychain").weak().small());
-                        }
-                        _ => {}
-                    }
-                    if matches!(p.auth, AuthMethod::Password | AuthMethod::Auto) {
-                        ui.checkbox(&mut p.sudo_uses_login_password, "Use the saved password for sudo too")
-                            .on_hover_text(
-                                "Tried before asking for the sudo password. Leave off if they differ: \
-                                 a wrong sudo password is logged on the server.",
-                            );
-                    }
-                    if !form.is_new {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut form.forget_password, "Forget saved password");
-                            ui.checkbox(&mut form.forget_sudo, "Forget saved sudo password");
-                        });
-                    }
-                });
-                ui.end_row();
-                ui.label("Jump host");
-                let current = p
-                    .jump
-                    .and_then(|j| others.iter().find(|(id, _)| *id == j))
-                    .map(|(_, n)| n.clone())
-                    .unwrap_or_else(|| "None (direct)".into());
-                egui::ComboBox::from_id_salt("jump").selected_text(current).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut p.jump, None, "None (direct)");
-                    for (id, name) in &others {
-                        ui.selectable_value(&mut p.jump, Some(*id), name);
-                    }
-                });
-                ui.end_row();
-                }
-                ui.label("Group");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut p.group).hint_text("Production").desired_width(200.0));
-                    egui::ComboBox::from_id_salt("groups").selected_text("…").width(30.0).show_ui(ui, |ui| {
-                        for g in groups.iter().filter(|g| !g.is_empty()) {
-                            if ui.selectable_label(false, g).clicked() {
-                                p.group = g.clone();
-                            }
-                        }
-                    });
-                });
-                ui.end_row();
-                if p.rdp.is_none() {
-                ui.label("Start folder");
-                ui.add(egui::TextEdit::singleline(&mut p.start_dir).hint_text("home directory"));
-                ui.end_row();
-                ui.label("Startup command");
-                ui.add(egui::TextEdit::singleline(&mut p.startup_command).hint_text("e.g. sudo -i, or cd /var/www"))
-                    .on_hover_text("Typed into each new terminal after login");
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut p.follow_terminal, "File browser follows the terminal's folder").on_hover_text(
-                    "After each command the browser moves to the terminal's current folder (bash and zsh, or shells that report it themselves)",
-                );
-                ui.end_row();
-                ui.label("");
-                ui.checkbox(&mut p.lasting_terminals, "Terminals keep running if the connection drops").on_hover_text(
-                    "Terminals run in tmux (or screen) on the server: what runs in them keeps going while the connection is down, and they come back when it reconnects, even after restarting MalasDoh. Closing a tab leaves its terminal running; end it from the terminal menu, or type exit. Where the server has neither tmux nor screen, terminals are ordinary ones.",
-                );
-                ui.end_row();
-                ui.label("Backups");
-                ui.checkbox(&mut p.remote_backup, "Also keep a .bak copy next to edited files on the server");
-                ui.end_row();
-                }
-                // A Remote Desktop route through a server needs no proxy of its own.
-                if p.rdp.as_ref().is_none_or(|r| r.via.is_none() && p.teleport.is_none()) {
-                    ui.label("Proxy");
-                    proxy_editor(ui, &mut p.proxy, &tunnels);
-                    ui.end_row();
-                }
-                if p.rdp.is_none() {
-                ui.label("Keepalive");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut p.keepalive_secs).range(0..=3600).suffix(" s"));
-                    ui.label(RichText::new("0 = off. Keeps idle sessions open through firewalls.").weak());
-                });
-                ui.end_row();
-                ui.label("Compression");
-                ui.checkbox(&mut p.compression, "Compress the connection (ssh -C)").on_hover_text(
-                    "Helps with text and logs over a slow link. Costs CPU on both ends and does nothing \
-                     for files that are already compressed (images, archives).",
-                );
-                ui.end_row();
-                ui.label("Agent");
-                ui.checkbox(&mut p.forward_agent, "Forward my SSH agent (ssh -A)").on_hover_text(
-                    "Lets programs on this server use your keys, e.g. git pull. Only for servers you trust: \
-                     while you are connected, anyone with root there can use your keys too.",
-                );
-                ui.end_row();
-                }
-                ui.label("Notes");
-                ui.add(egui::TextEdit::multiline(&mut p.notes).id(egui::Id::new("profile-notes")).desired_rows(2));
-                ui.end_row();
-            };
-            if compact {
-                body(ui);
-            } else {
-                egui::Grid::new("profile-grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| body(ui));
-            }
-            let p = &mut form.profile;
-            if p.rdp.is_none() {
-            egui::CollapsingHeader::new(format!("Port forwards ({})", p.forwards.len())).show(ui, |ui| {
-                let mut remove = None;
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for (i, f) in p.forwards.iter_mut().enumerate() {
-                        egui::Grid::new(("fwd", i)).num_columns(2).show(ui, |ui| crate::forwards::spec_editor(ui, f));
-                        if let Err(e) = f.validate() {
-                            ui.colored_label(ui.visuals().warn_fg_color, e.to_string());
-                        }
-                        if ui.small_button("Remove this forward").clicked() {
-                            remove = Some(i);
-                        }
-                        ui.separator();
-                    }
-                });
-                if let Some(i) = remove {
-                    p.forwards.remove(i);
-                }
-                if ui.button("+ Add forward").clicked() {
-                    p.forwards.push(Default::default());
-                }
-            });
-            }
-            });
-            if let Some(e) = &form.error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-            ui.horizontal(|ui| {
-                let in_notes = ui.memory(|m| m.has_focus(egui::Id::new("profile-notes")));
-                if ui.add(crate::look::primary(ui, if form.is_new { "Save" } else { "Save changes" })).clicked()
-                    || (!in_notes && crate::dlg::enter(ui, false))
-                {
-                    result = Some(true);
-                }
-                if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
-                    result = Some(false);
-                }
-            });
-        });
-        match result {
-            Some(false) => self.form = None,
-            Some(true) => {
-                let form = self.form.as_mut().unwrap();
-                match form.port.trim().parse::<u16>() {
-                    Ok(port) => form.profile.port = port,
-                    Err(_) => {
-                        form.error = Some("Port must be a number between 1 and 65535".into());
-                        return;
-                    }
-                }
-                if matches!(&form.profile.auth, AuthMethod::Stored { id, .. } if id.is_nil()) {
-                    form.error = Some("Choose which stored key to log in with.".into());
-                    return;
-                }
-                form.profile.host = form.profile.host.trim().to_string();
-                form.profile.user = form.profile.user.trim().to_string();
-                let profile = form.profile.clone();
-                let (forget, forget_sudo) = (form.forget_password, form.forget_sudo);
-                match self.profiles.upsert(profile.clone()) {
-                    Ok(()) => {
-                        // Open connections take the kind of terminal at once.
-                        for s in self.sessions.iter_mut().filter(|s| s.profile.id == profile.id) {
-                            s.profile.lasting_terminals = profile.lasting_terminals;
-                            s.profile.lasting_offered = profile.lasting_offered;
-                            if profile.lasting_terminals {
-                                s.offer_lasting = false;
-                            }
-                        }
-                        if forget {
-                            let secrets = self.shared.secrets.clone();
-                            self.shared.rt.spawn_blocking(move || secrets.delete(&SecretKey::Password(profile.id)));
-                        }
-                        if forget_sudo {
-                            let secrets = self.shared.secrets.clone();
-                            self.shared.rt.spawn_blocking(move || secrets.delete(&SecretKey::SudoPassword(profile.id)));
-                        }
-                        self.form = None;
-                        self.save_profiles();
-                    }
-                    Err(e) => form.error = Some(format!("{e:#}")),
-                }
-            }
-            None => {}
-        }
-    }
-
     fn cross_copy_ui(&mut self, ctx: &egui::Context) {
         let Some(c) = &mut self.cross else { return };
         let targets: Vec<(SessionId, String, String)> = self
@@ -2089,6 +1607,43 @@ impl App {
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context) {
+        if self.confirm_quit {
+            let files: Vec<String> = self
+                .sessions
+                .iter()
+                .flat_map(|s| {
+                    let on = s.profile.display_name();
+                    s.editors
+                        .iter()
+                        .filter(|e| e.is_modified())
+                        .map(move |e| format!("{} on {on}", malasdoh_core::sftp::file_name(&e.session.path)))
+                })
+                .collect();
+            egui::Modal::new("confirm-quit".into()).show(ctx, |ui| {
+                crate::dlg::fit_modal(ui);
+                ui.heading("Quit with unsaved changes?");
+                for f in files.iter().take(8) {
+                    ui.label(format!("• {f}"));
+                }
+                if files.len() > 8 {
+                    ui.label(format!("and {} more", files.len() - 8));
+                }
+                ui.label("The edits are kept on this computer and offered the next time you connect.");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add(crate::look::primary(ui, "Quit, keep the edits")).clicked()
+                        || crate::dlg::enter(ui, false)
+                    {
+                        self.quit = true;
+                        self.confirm_quit = false;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
+                        self.confirm_quit = false;
+                    }
+                });
+            });
+        }
         if let Some(id) = self.confirm_delete {
             let name = self.profiles.get(id).map(|p| p.display_name()).unwrap_or_default();
             let mut close = false;
@@ -2257,7 +1812,7 @@ impl App {
         ui.horizontal(|ui| {
             match self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id)) {
                 Some(s) => {
-                    ui.colored_label(s.status_color(ui.ctx()), "•");
+                    ui.label(crate::look::dot(s.status_color(ui.ctx()), 9.0));
                     let p = &s.profile;
                     let port = if p.port == 22 { String::new() } else { format!(":{}", p.port) };
                     let who = if p.user.is_empty() {
@@ -2329,20 +1884,6 @@ impl App {
     }
 }
 
-impl ProfileForm {
-    fn new(profile: Profile, is_new: bool) -> Self {
-        Self {
-            port: profile.port.to_string(),
-            profile,
-            is_new,
-            error: None,
-            forget_password: false,
-            forget_sudo: false,
-            focus_name: true,
-        }
-    }
-}
-
 impl App {
     fn broadcast_ui(&mut self, ui: &mut egui::Ui) {
         let Some(set) = &mut self.broadcast else { return };
@@ -2391,88 +1932,6 @@ impl App {
             }
         }
     }
-}
-
-/// Direct, SOCKS5, HTTP CONNECT, a command (OpenSSH's ProxyCommand), or one
-/// of MalasDoh's WireGuard tunnels.
-fn proxy_editor(ui: &mut egui::Ui, proxy: &mut malasdoh_core::proxy::Proxy, tunnels: &[(uuid::Uuid, String)]) {
-    use malasdoh_core::proxy::Proxy;
-    ui.vertical(|ui| {
-        let kind = match proxy {
-            Proxy::None => "Direct",
-            Proxy::Socks5 { .. } => "SOCKS5",
-            Proxy::Http { .. } => "HTTP CONNECT",
-            Proxy::Command { .. } => "Command",
-            Proxy::TeleportTls { .. } => "Teleport",
-            Proxy::WireGuard { .. } => "WireGuard",
-        };
-        egui::ComboBox::from_id_salt("proxy-kind").selected_text(kind).show_ui(ui, |ui| {
-            if ui.selectable_label(kind == "Direct", "Direct").clicked() {
-                *proxy = Proxy::None;
-            }
-            if ui.selectable_label(kind == "SOCKS5", "SOCKS5").clicked() && kind != "SOCKS5" {
-                *proxy = Proxy::Socks5 { host: String::new(), port: 1080, user: String::new() };
-            }
-            if ui.selectable_label(kind == "HTTP CONNECT", "HTTP CONNECT").clicked() && kind != "HTTP CONNECT" {
-                *proxy = Proxy::Http { host: String::new(), port: 3128, user: String::new() };
-            }
-            if ui.selectable_label(kind == "Command", "Command (ProxyCommand)").clicked() && kind != "Command" {
-                *proxy = Proxy::Command { command: "nc -X connect -x proxy:3128 %h %p".into() };
-            }
-            if ui.selectable_label(kind == "WireGuard", "WireGuard").clicked()
-                && kind != "WireGuard"
-                && let Some((id, name)) = tunnels.first()
-            {
-                *proxy = Proxy::WireGuard { tunnel: *id, name: name.clone() };
-            }
-        });
-        match proxy {
-            Proxy::None => {}
-            Proxy::Socks5 { host, port, user } | Proxy::Http { host, port, user } => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(host).hint_text("proxy host").desired_width(160.0));
-                    ui.add(egui::DragValue::new(port).range(1..=65535));
-                    ui.add(egui::TextEdit::singleline(user).hint_text("user (optional)").desired_width(110.0))
-                        .on_hover_text("The password is asked for when connecting, and kept in the OS keychain if you tick remember");
-                });
-            }
-            Proxy::Command { command } => {
-                ui.add(egui::TextEdit::singleline(command).desired_width(crate::dlg::field_width(ui, 320.0))).on_hover_text(
-                    "Run on this computer; its input and output carry the SSH connection. %h, %p, %r: host, port, user",
-                );
-            }
-            Proxy::TeleportTls { host, port, .. } => {
-                ui.label(format!("Teleport proxy at {host}:{port} (set up from the Connection menu, Teleport…)"));
-            }
-            Proxy::WireGuard { tunnel, name } => {
-                let shown = tunnels.iter().find(|(id, _)| id == tunnel).map(|(_, n)| n.clone());
-                egui::ComboBox::from_id_salt("wg-tunnel")
-                    .selected_text(shown.clone().unwrap_or_else(|| format!("{name} (missing)")))
-                    .show_ui(ui, |ui| {
-                        for (id, n) in tunnels {
-                            if ui.selectable_label(id == tunnel, n).clicked() {
-                                *tunnel = *id;
-                                *name = n.clone();
-                            }
-                        }
-                    });
-                if shown.is_none() {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        "That configuration is not on this computer: import it (Connection menu, WireGuard…).",
-                    );
-                }
-            }
-        }
-        if tunnels.is_empty() && matches!(proxy, Proxy::None) {
-            ui.label(
-                RichText::new("For WireGuard, import a configuration first (Connection menu, WireGuard…).").weak().small(),
-            );
-        }
-        if !proxy.is_none() {
-            ui.label(RichText::new("Used when this is the first hop (a jump host's own proxy is used otherwise).").weak().small());
-        }
-    });
 }
 
 /// Use `file` as the monospace font (terminal, editor), or the built-in one.
@@ -2680,18 +2139,11 @@ impl App {
         self.drain_events();
         let ctx = ui.ctx().clone();
 
-        // Closing the window with unsaved edits needs a second click.
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.sessions.iter().any(|s| s.has_unsaved())
-            && self.close_warned.is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+        // Closing the window with unsaved edits asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.sessions.iter().any(|s| s.has_unsaved())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_warned = Some(Instant::now());
-            self.notify(
-                "Some files have unsaved changes. Close the window again to quit; they are kept as drafts and offered \
-                 next time you connect.",
-                true,
-            );
+            self.confirm_quit = true;
         }
 
         self.shortcuts(&ctx);

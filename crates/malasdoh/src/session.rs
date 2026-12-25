@@ -379,6 +379,16 @@ pub struct Session {
     pub typed: Vec<(u64, Vec<u8>)>,
     /// Unsaved edits from an earlier run, offered once connected.
     pub found_drafts: Vec<Draft>,
+    /// Typed in the search box and not in the connection list (yet).
+    pub quick: bool,
+    /// The connection just came up; the app takes note.
+    pub just_connected: bool,
+    /// The attempt to connect, to stop it.
+    connecting: Option<tokio::task::AbortHandle>,
+    /// A changed file asked to close: save it first?
+    close_ask: Option<u64>,
+    /// Close this file once its save is done.
+    close_after_save: Option<u64>,
     /// Your own file access, kept while browsing as root.
     fs_user: Option<RemoteFs>,
     pub patch: crate::patch_ui::PatchWindow,
@@ -439,6 +449,11 @@ impl Session {
             compact_seen: None,
             typed: Vec::new(),
             found_drafts: Vec::new(),
+            quick: false,
+            just_connected: false,
+            connecting: None,
+            close_ask: None,
+            close_after_save: None,
             fs_user: None,
             patch: Default::default(),
         }
@@ -452,7 +467,7 @@ impl Session {
     pub fn status_color(&self, ctx: &egui::Context) -> egui::Color32 {
         let sem = crate::look::sem(ctx);
         match self.state {
-            ConnState::Connected => sem.good,
+            ConnState::Connected => sem.online,
             ConnState::Connecting(_) => sem.warn,
             _ => sem.bad,
         }
@@ -466,7 +481,25 @@ impl Session {
         self.toast = Some((msg.into(), error, Instant::now()));
     }
 
+    /// Nothing is open in it.
+    pub fn is_blank(&self) -> bool {
+        self.terms.is_empty() && self.editors.is_empty() && self.logs.is_empty()
+    }
+
+    /// Use the connection as it is set up now (it was edited) from the next
+    /// connect on.
+    pub fn set_chain(&mut self, chain: Vec<Profile>) {
+        let Some(profile) = chain.last().cloned() else { return };
+        if profile.forwards != self.profile.forwards {
+            self.forwards = Forwards::new(&profile.forwards);
+        }
+        self.browser.bookmarks = profile.bookmarks.clone();
+        self.profile = profile;
+        self.chain = chain;
+    }
+
     pub fn connect(&mut self, shared: &Shared) {
+        self.stop_connecting();
         self.after_drop = !self.disconnected_by_user && !self.terms.is_empty();
         self.disconnected_by_user = false;
         self.state = ConnState::Connecting("Connecting…".into());
@@ -475,7 +508,7 @@ impl Session {
         let id = self.id;
         let start_dir = self.profile.start_dir.clone();
         let current_dir = self.browser.path.clone();
-        shared.rt.spawn(async move {
+        let task = shared.rt.spawn(async move {
             let prompter = Arc::new(UiPrompter { events: shared2.events.clone(), session: id });
             let mut ctx = ConnectContext::new(shared2.known_hosts.clone(), shared2.secrets.clone(), prompter);
             ctx.wireguard = shared2.wireguard.clone();
@@ -512,6 +545,17 @@ impl Session {
             };
             shared2.events.session(id, msg);
         });
+        self.connecting = Some(task.abort_handle());
+    }
+
+    /// Give up on connecting, if it is; its questions go too.
+    fn stop_connecting(&mut self) {
+        if let Some(t) = self.connecting.take() {
+            t.abort();
+        }
+        if matches!(self.state, ConnState::Connecting(_)) {
+            self.questions.clear();
+        }
     }
 
     pub fn forget_host_key(&mut self, shared: &Shared) {
@@ -522,6 +566,7 @@ impl Session {
     }
 
     pub fn disconnect(&mut self, shared: &Shared) {
+        self.stop_connecting();
         if let Some(conn) = self.conn.take() {
             shared.rt.spawn(async move { conn.disconnect().await });
         }
@@ -813,6 +858,13 @@ impl Session {
                 self.refresh(shared);
             }
             SessionMsg::Connected { conn, fs } => {
+                // It came up just as it was cancelled.
+                if !matches!(self.state, ConnState::Connecting(_)) {
+                    shared.rt.spawn(async move { conn.disconnect().await });
+                    return;
+                }
+                self.connecting = None;
+                self.just_connected = true;
                 // A new connection starts as your own user.
                 self.fs_user = None;
                 self.browser.root = false;
@@ -907,6 +959,9 @@ impl Session {
                 }
             }
             SessionMsg::Failed { error, forgettable_key } => {
+                if !matches!(self.state, ConnState::Connecting(_)) {
+                    return;
+                }
                 self.state = ConnState::Failed { error, forgettable_key };
             }
             SessionMsg::ShellOutput { term, data } => {
@@ -1066,7 +1121,10 @@ impl Session {
                                 None => {}
                             }
                         }
-                        ed.message = Some((msg, warn));
+                        // Stays open if there is something to read about it.
+                        let close = self.close_after_save == Some(editor) && !ed.is_modified() && !warn;
+                        let title = ed.title();
+                        ed.message = Some((msg.clone(), warn));
                         let refresh = sftp::parent(&ed.session.path) == self.browser.path;
                         // Keep a watched external file in step with what was saved.
                         if let Some(x) = self.externals.iter_mut().find(|x| Some(&x.local) == ed.external.as_ref()) {
@@ -1074,6 +1132,12 @@ impl Session {
                         }
                         if refresh {
                             self.refresh(shared);
+                        }
+                        if close {
+                            self.close_after_save = None;
+                            self.close_editor(editor);
+                            self.focus_active();
+                            self.notify(format!("{title}: {msg}"), false);
                         }
                     }
                     Err(SaveFailure::Conflict(current)) => {
@@ -1359,10 +1423,8 @@ impl Session {
     }
 
     pub fn close_log(&mut self, id: u64) {
+        self.leave(Pane::Log(id));
         self.logs.retain(|l| l.id != id);
-        if self.active == Some(Pane::Log(id)) {
-            self.active = self.terms.first().map(|t| Pane::Term(t.id));
-        }
     }
 
     fn fs_op<F, Fut>(&self, shared: &Shared, done: String, f: F)
@@ -2098,15 +2160,100 @@ impl Session {
             ),
             false,
         ));
+        // In place of the file as it was reopened, unless that was edited too.
+        self.editors.retain(|e| {
+            e.is_modified() || e.session.path != ed.session.path || e.access.is_sudo() != ed.access.is_sudo()
+        });
         self.editors.push(ed);
         self.active = Some(Pane::Editor(id));
     }
 
-    pub fn close_editor(&mut self, id: u64) {
+    /// Close a file, asking first if it has unsaved changes.
+    pub fn close_file(&mut self, id: u64) {
+        if self.editors.iter().any(|e| e.id == id && e.is_modified()) {
+            self.active = Some(Pane::Editor(id));
+            self.close_ask = Some(id);
+        } else {
+            self.close_editor(id);
+        }
+    }
+
+    fn close_editor(&mut self, id: u64) {
+        self.leave(Pane::Editor(id));
         self.editors.retain(|e| e.id != id);
-        if self.active == Some(Pane::Editor(id)) {
-            self.active =
-                self.terms.first().map(|t| Pane::Term(t.id)).or(self.editors.first().map(|e| Pane::Editor(e.id)));
+    }
+
+    /// `pane` is about to close: if it is the one shown, the tab after it
+    /// (or before, for the last one) is shown instead.
+    fn leave(&mut self, pane: Pane) {
+        if self.active != Some(pane) {
+            return;
+        }
+        let tabs: Vec<Pane> = self.panes().into_iter().map(|(p, _)| p).collect();
+        self.active = next_shown(&tabs, pane);
+        if self.active == self.split {
+            self.split = None;
+        }
+    }
+
+    /// "Save the changes?" for a file asked to close.
+    fn close_ask_ui(&mut self, ctx: &egui::Context, shared: &Shared, settings: &Settings) {
+        // A save that was called off (or failed) does not close it later.
+        if let Some(id) = self.close_after_save
+            && !self.editors.iter().any(|e| e.id == id && !matches!(e.state, EditorState::Ready))
+        {
+            self.close_after_save = None;
+        }
+        let Some(id) = self.close_ask else { return };
+        let Some(ed) = self.editors.iter_mut().find(|e| e.id == id) else {
+            self.close_ask = None;
+            return;
+        };
+        enum Answer {
+            Save,
+            Discard,
+            Cancel,
+        }
+        let connected = self.state == ConnState::Connected;
+        let mut answer = None;
+        egui::Modal::new(egui::Id::new(("close-file", self.id))).show(ctx, |ui| {
+            crate::dlg::fit_modal(ui);
+            ui.heading(format!("Save the changes to {}?", sftp::file_name(&ed.session.path)));
+            ui.label(if connected {
+                "They are not on the server yet."
+            } else {
+                "They are not on the server yet, and it is not connected. Reconnect to save them."
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let save = ui.add_enabled(connected, crate::look::primary(ui, "Save and close"));
+                if save.clicked() || (connected && crate::dlg::enter(ui, false)) {
+                    answer = Some(Answer::Save);
+                }
+                if ui.button("Close without saving").clicked() {
+                    answer = Some(Answer::Discard);
+                }
+                if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
+                    answer = Some(Answer::Cancel);
+                }
+            });
+        });
+        let Some(answer) = answer else { return };
+        self.close_ask = None;
+        match answer {
+            Answer::Cancel => self.focus_active(),
+            Answer::Discard => {
+                shared.drafts.remove(self.profile.id, &ed.session.path, ed.access.is_sudo());
+                self.close_editor(id);
+                self.focus_active();
+            }
+            Answer::Save => {
+                let action = ed.request_save(settings.review_before_save);
+                self.close_after_save = Some(id);
+                if let Some(a) = action {
+                    self.editor_action(id, a, shared, settings);
+                }
+            }
         }
     }
 
@@ -2125,11 +2272,8 @@ impl Session {
                 false,
             );
         }
+        self.leave(Pane::Term(id));
         self.terms.retain(|t| t.id != id);
-        if self.active == Some(Pane::Term(id)) {
-            self.active =
-                self.terms.first().map(|t| Pane::Term(t.id)).or(self.editors.first().map(|e| Pane::Editor(e.id)));
-        }
     }
 
     /// Give the keyboard to the pane shown (after switching to it).
@@ -2164,22 +2308,25 @@ impl Session {
         self.focus_active();
     }
 
-    /// Close the pane shown: a terminal, a followed log, or a file without
-    /// unsaved changes.
+    /// Close the pane shown, as [`Self::close_pane`].
     pub fn close_active(&mut self) {
-        match self.active {
-            Some(Pane::Term(id)) => self.close_terminal(id),
-            Some(Pane::Log(id)) => self.close_log(id),
-            Some(Pane::Editor(id)) => {
-                if self.editors.iter().any(|e| e.id == id && e.is_modified()) {
-                    self.notify("This file has unsaved changes. Save or reload it before closing.".to_string(), true);
-                } else {
-                    self.close_editor(id);
-                }
-            }
-            None => {}
+        if let Some(p) = self.active {
+            self.close_pane(p);
         }
-        self.focus_active();
+    }
+
+    /// Close a terminal, a followed log, or a file (asking about unsaved
+    /// changes). If it was shown, the keyboard goes to what is shown next.
+    pub fn close_pane(&mut self, pane: Pane) {
+        let shown = self.active == Some(pane);
+        match pane {
+            Pane::Term(id) => self.close_terminal(id),
+            Pane::Log(id) => self.close_log(id),
+            Pane::Editor(id) => self.close_file(id),
+        }
+        if shown {
+            self.focus_active();
+        }
     }
 
     /// Draw the active pane (terminal or editor).
@@ -2220,18 +2367,23 @@ impl Session {
         egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
             ui.label(RichText::new("Unsaved edits from last time").strong());
             for (i, d) in self.found_drafts.iter().enumerate() {
+                // The path is cut to leave room for the buttons.
                 ui.horizontal(|ui| {
-                    ui.monospace(&d.session.path);
-                    if d.sudo {
-                        ui.label(RichText::new("as root").weak());
-                    }
-                    ui.label(RichText::new(journal::format_time(d.saved)).weak());
-                    if ui.button("Restore").clicked() {
-                        restore = Some(i);
-                    }
-                    if ui.button("Discard").on_hover_text("Delete these edits for good").clicked() {
-                        discard = Some(i);
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Discard").on_hover_text("Delete these edits for good").clicked() {
+                            discard = Some(i);
+                        }
+                        if ui.button("Restore").clicked() {
+                            restore = Some(i);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let root = if d.sudo { " as root" } else { "" };
+                            let when = journal::format_time(d.saved);
+                            let name = sftp::file_name(&d.session.path);
+                            ui.add(egui::Label::new(format!("{name}{root}, {when}")).truncate())
+                                .on_hover_text(&d.session.path);
+                        });
+                    });
                 });
             }
         });
@@ -2406,6 +2558,7 @@ impl Session {
             self.restore_backup(path, backup, shared);
         }
         self.reviews_ui(ui.ctx(), shared);
+        self.close_ask_ui(ui.ctx(), shared, settings);
         match self.patch.ui(ui.ctx(), self.id) {
             Some(crate::patch_ui::PatchAction::Check { text, base, strip, sudo }) => {
                 self.patch_check(text, base, strip, sudo, shared)
@@ -2640,6 +2793,12 @@ impl Session {
     }
 }
 
+/// Which of `tabs` to show once `closing` is gone.
+fn next_shown(tabs: &[Pane], closing: Pane) -> Option<Pane> {
+    let i = tabs.iter().position(|p| *p == closing)?;
+    tabs.get(i + 1).or_else(|| tabs[..i].last()).copied()
+}
+
 /// Start the user's editor on a local file without waiting for it.
 fn launch_editor(command: &str, file: &std::path::Path) -> std::io::Result<()> {
     let command = command.trim();
@@ -2673,6 +2832,15 @@ fn launch_editor(command: &str, file: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closing_a_tab_shows_its_neighbour() {
+        use super::{Pane, next_shown};
+        let tabs = [Pane::Term(1), Pane::Editor(2), Pane::Editor(3)];
+        assert_eq!(next_shown(&tabs, Pane::Editor(2)), Some(Pane::Editor(3)));
+        assert_eq!(next_shown(&tabs, Pane::Editor(3)), Some(Pane::Editor(2)));
+        assert_eq!(next_shown(&tabs[..1], Pane::Term(1)), None);
+    }
+
     use super::*;
 
     #[test]

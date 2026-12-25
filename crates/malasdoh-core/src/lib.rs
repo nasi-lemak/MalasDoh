@@ -3,6 +3,7 @@
 //! async calls and answers its questions (host keys, passwords) via [`Prompter`].
 
 pub mod commands;
+pub mod destination;
 pub mod diff;
 pub mod drafts;
 pub mod edit;

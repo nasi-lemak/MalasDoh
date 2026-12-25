@@ -202,7 +202,7 @@ tap 70 175 # New connection…
 shot form
 alive
 if [ "$wide" = 0 ]; then
-    tap 160 232 # Host
+    # The form opens with the cursor in Host.
     adb shell input text "example.com"
     sleep 2
     shot form-typing

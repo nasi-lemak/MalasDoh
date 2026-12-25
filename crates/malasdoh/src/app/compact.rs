@@ -4,7 +4,6 @@
 //! rest.
 
 use egui::RichText;
-use std::time::Instant;
 
 use crate::session::{CompactView as V, ConnState, Pane, Session, Shared};
 use crate::settings::Settings;
@@ -157,22 +156,7 @@ fn menu(
         if let Some(label) = close {
             ui.separator();
             if ui.button(label).clicked() {
-                match s.active {
-                    Some(Pane::Term(id)) => s.close_terminal(id),
-                    Some(Pane::Log(id)) => s.close_log(id),
-                    Some(Pane::Editor(id)) => {
-                        if s.editors.iter().any(|e| e.id == id && e.is_modified()) {
-                            s.toast = Some((
-                                "This file has unsaved changes. Save or reload it before closing.".into(),
-                                true,
-                                Instant::now(),
-                            ));
-                        } else {
-                            s.close_editor(id);
-                        }
-                    }
-                    None => {}
-                }
+                s.close_active();
                 ui.close();
             }
         }

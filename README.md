@@ -30,7 +30,13 @@ remote-editing loop, where they are weakest:
 
 ## Features
 
-- **Connections**: saved profiles with groups and search; jump hosts
+- **Quick to connect**: type `user@host:port` (or paste an `ssh` command) in
+  the search box and press Enter; it joins your list once it connects. The
+  start page has the connections you used last. Opening one that is already
+  open goes to its tab, and a failed one says what to check, with Edit and
+  Try again beside it.
+- **Connections**: saved profiles with groups and search (names, addresses,
+  users, groups and notes); jump hosts
   (ProxyJump) with chains; import from `~/.ssh/config`; duplicate; copy as an
   `ssh` command.
 - **Teleport** (Connection → Teleport…): add your cluster by its web address,
@@ -185,9 +191,10 @@ remote-editing loop, where they are weakest:
 - **Keyboard**: F1 (or Tools → Keyboard shortcuts) lists every key.
   Ctrl+Tab and Ctrl+Shift+Tab switch connections, Ctrl+PgUp/PgDn switch
   terminal and file tabs, Ctrl+Shift+T opens a terminal and Ctrl+Shift+W
-  closes the tab. Ctrl+K (or Ctrl+Shift+P) jumps to the connection search:
-  type part of a name and Enter connects, or ↓ goes into the list, where the
-  arrows, letters, Enter, F2 (edit) and Delete work. Ctrl+N is a new
+  closes the tab, as a middle click does, asking about unsaved changes.
+  Ctrl+K (or Ctrl+Shift+P) jumps to the connection search: type part of a
+  name (or `user@host`) and Enter connects, or ↓ goes into the list, where
+  the arrows, letters, Enter, F2 (edit) and Delete work. Ctrl+N is a new
   connection. Plain Ctrl+letter keys stay with the terminal while you type
   in it (Ctrl+K and Ctrl+N mean something to the shell); the Ctrl+Shift
   ones work everywhere.

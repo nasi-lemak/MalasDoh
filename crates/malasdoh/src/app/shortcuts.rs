@@ -1,6 +1,6 @@
 //! App-wide keys: switching tabs, new and closing terminals, a new
 //! connection, and finding one. Those with Ctrl+Shift work everywhere; plain
-//! Ctrl ones (Ctrl+N, Ctrl+K) only while you are not typing in a terminal or
+//! Ctrl ones (Ctrl+N; Ctrl+K, also Ctrl+Shift+K) only while you are not typing in a terminal or
 //! a text box, where the shell or the box has a use for them.
 
 use crate::dlg::FitScreen as _;
@@ -32,7 +32,8 @@ impl App {
                 let close = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::W);
                 let cmds = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
                 let max = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
-                let find = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::K);
+                let find = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::K)
+                    || !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::K);
                 let new_conn = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::N);
                 // F1 means help to programs in the terminal too.
                 let help = !typing && i.consume_key(Modifiers::NONE, Key::F1);
@@ -95,7 +96,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("Ctrl+Shift+P", "All commands: also finds open tabs and files, and connections"),
             ("Ctrl+Shift+M", "Only the terminal or file, and back (so does a double click on its tab)"),
-            ("Ctrl+N, Ctrl+K", "New connection, find a connection (not while typing in a terminal or box)"),
+            ("Ctrl+Shift+K", "Find a connection, or type user@host"),
+            ("Ctrl+K, Ctrl+N", "Find a connection, new connection (not while typing in a terminal or box)"),
             ("F1", "This list (not while in a terminal)"),
         ],
     ),

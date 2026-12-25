@@ -89,6 +89,8 @@ pub struct App {
     layout_written: layout::Layout,
     palette: Option<palette::Palette>,
     had_windows: bool,
+    /// The file list that had the keyboard when the first of them opened.
+    list_before: Option<(SessionId, crate::session::List)>,
     /// The window is narrow (a phone): one thing at a time, not side by side.
     compact: bool,
     /// Text for the field with this id, from the touch-screen Paste button.
@@ -344,6 +346,8 @@ fn checks_ui(ui: &mut egui::Ui, rules: &mut Vec<ValidationRule>) {
 /// Text typed into the current question dialog.
 #[derive(Default)]
 struct AnswerState {
+    /// When this question came up.
+    shown: Option<Instant>,
     /// The question this answers: another one starts empty.
     of: Option<(SessionId, String)>,
     /// When it came up, or the last key typed before it was `ready`.
@@ -442,6 +446,7 @@ impl App {
             layout_written: layout,
             palette: None,
             had_windows: false,
+            list_before: None,
             compact: false,
             paste_into: None,
             locked: false,
@@ -635,7 +640,7 @@ impl App {
             };
             if ev.session == MULTI_RUN {
                 match ev.kind {
-                    EventKind::Question(q) => self.multi.questions.push_back(q),
+                    EventKind::Question(q, asker) => self.multi.questions.push_back((q, asker)),
                     EventKind::Multi(m) => self.multi.handle(m),
                     EventKind::MultiEdit(m) => self.multi_edit.handle(m),
                     _ => {}
@@ -649,7 +654,7 @@ impl App {
                         s.state = ConnState::Connecting(msg);
                     }
                 }
-                EventKind::Question(q) => s.questions.push_back(q),
+                EventKind::Question(q, asker) => s.questions.push_back((q, asker)),
                 EventKind::Session(msg) => {
                     // Copied from another server's tab, which is likely still
                     // the one shown. A failure is not hidden by a later success.
@@ -840,10 +845,16 @@ impl App {
                 }
             });
         });
+        // With a terminal open, the one that also works from there: Ctrl+K
+        // stays the shell's, and a name typed after it would be run.
+        let hint = match self.sessions.is_empty() {
+            true => "Search, or user@host (Ctrl+K)",
+            false => "Search (Ctrl+Shift+K)",
+        };
         let search = ui.add(
             egui::TextEdit::singleline(&mut self.filter)
                 .id(egui::Id::new(shortcuts::SEARCH_ID))
-                .hint_text("Search, or user@host (Ctrl+K)")
+                .hint_text(hint)
                 .desired_width(f32::INFINITY),
         );
         // Enter connects to the first match; ↓ goes down into the list.
@@ -1334,22 +1345,34 @@ impl App {
             return;
         }
         let session_id = target.map_or(MULTI_RUN, |i| self.sessions[i].id);
-        let who = target.map(|i| Who::of(&self.sessions[i].profile));
-        let session_name = match &who {
-            Some(w) => w.name.clone(),
-            None => "many servers".to_string(),
-        };
         let in_front = target.is_some_and(|i| Some(self.sessions[i].id) == self.active);
-        let q = match target {
+        let (q, asker) = match target {
             Some(i) => self.sessions[i].questions.front().unwrap(),
             None => self.multi.questions.front().unwrap(),
         };
         let mut done: Option<bool> = None;
-        let what = (session_id, question_key(q));
+        // Who asks: a jump host asks for itself, not for the server behind it.
+        let who = match (asker, target) {
+            (Some(a), _) => Some(a.who.clone()),
+            (None, Some(i)) => Some(Who::of(&self.sessions[i].profile)),
+            (None, None) => None,
+        };
+        let on_the_way_to = asker.as_ref().and_then(|a| a.on_the_way_to.as_deref());
+        let what = (session_id, format!("{who:?} {}", question_key(q)));
         if self.answer.of.as_ref() != Some(&what) {
-            self.answer = AnswerState { of: Some(what), ..Default::default() };
+            // The button of the question before, in the same place, may still
+            // have the keyboard or be in the middle of a double click.
+            ctx.memory_mut(|m| m.stop_text_input());
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            self.answer = AnswerState { of: Some(what), shown: Some(Instant::now()), ..Default::default() };
         }
         let a = &mut self.answer;
+        let settled = a.shown.is_none_or(|t| t.elapsed() > SETTLE);
+        if !settled {
+            ctx.request_repaint_after(SETTLE);
+        }
         // The terminal may have been typed in when this came up: what is
         // typed next was meant for it. Wait for a pause, or for a click if
         // this is about another server than the one in front.
@@ -1368,10 +1391,15 @@ impl App {
         egui::Modal::new("question".into()).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
             ui.set_max_width(crate::dlg::at_most(ui, 520.0));
-            let named = |ui: &mut egui::Ui| match &who {
-                Some(w) => w.line(ui),
-                None => {
-                    ui.label(RichText::new("For the command or file on many servers").weak());
+            let named = |ui: &mut egui::Ui| {
+                if let Some(w) = &who {
+                    w.line(ui);
+                }
+                if let Some(t) = on_the_way_to {
+                    ui.label(format!("This is the jump host on the way to {t}, not {t} itself."));
+                }
+                if session_id == MULTI_RUN {
+                    ui.label(RichText::new("For work on several servers").weak());
                 }
             };
             // A box to type a secret in; and a click says it is meant.
@@ -1388,7 +1416,7 @@ impl App {
                 Question::HostKey(p, _) => {
                     ui.heading("New server");
                     named(ui);
-                    ui.label(format!("This is the first time you connect to {}:{} ({session_name}).", p.host, p.port));
+                    ui.label(format!("This is the first time you connect to {}:{}.", p.host, p.port));
                     ui.label("Check that this fingerprint is the server's before trusting it:");
                     ui.add_space(4.0);
                     ui.monospace(&p.algorithm);
@@ -1406,7 +1434,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Trust and connect").clicked() {
+                        if ui.add_enabled(settled, egui::Button::new("Trust and connect")).clicked() {
                             done = Some(true);
                         }
                         if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
@@ -1493,7 +1521,7 @@ impl App {
             }
         });
         let Some(ok) = done else { return };
-        let q = match target {
+        let (q, _) = match target {
             Some(i) => self.sessions[i].questions.pop_front().unwrap(),
             None => self.multi.questions.pop_front().unwrap(),
         };
@@ -2046,6 +2074,10 @@ fn pending_ui(ui: &mut egui::Ui, files: &[String], work: &[String]) {
     }
 }
 
+/// How long a new host key is shown before it can be trusted: longer than a
+/// double click on the one before.
+const SETTLE: Duration = Duration::from_millis(600);
+
 /// Tells one question from the next.
 fn question_key(q: &Question) -> String {
     match q {
@@ -2340,8 +2372,15 @@ impl App {
         self.toast_ui(&ctx);
         self.multi.ui(&ctx, &self.profiles, &self.snippets, &self.shared);
         self.multi_edit.ui(&ctx, &self.profiles, &self.shared, &self.settings.validation_rules);
-        if let Some((a, b)) = self.journal_win.ui(&ctx, &self.journal, &self.sessions) {
-            self.compares.open(a, b, &self.sessions, &self.shared);
+        match self.journal_win.ui(&ctx, &self.journal, &self.sessions) {
+            Some(crate::journal_ui::Asked::Compare(a, b)) => self.compares.open(a, b, &self.sessions, &self.shared),
+            Some(crate::journal_ui::Asked::Restore { session, path, backup }) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
+                    s.restore_backup(path, backup, &self.shared);
+                    self.active = Some(session);
+                }
+            }
+            None => {}
         }
         self.compares.ui(&ctx, &self.sessions, &self.shared);
         let profiles = &self.profiles;
@@ -2376,18 +2415,24 @@ impl App {
         self.question_ui(&ctx);
         // The last window or dialog closed: the keyboard goes back to where it was.
         let windows = crate::dlg::any_window(&ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
-        if std::mem::replace(&mut self.had_windows, windows)
-            && !windows
-            && !self.compact
-            && !crate::look::is_touch(&ctx)
-            && !crate::shortcut::typing(&ctx)
-            && !self.side_sel.focused
-            && let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id))
-            // Not to a terminal, after a dialog about a file: what is typed
-            // next is meant for the list.
-            && !s.list_has_keyboard()
-        {
-            s.focus_active();
+        let had = std::mem::replace(&mut self.had_windows, windows);
+        let active = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id));
+        if windows && !had {
+            self.list_before = active.and_then(|s| Some((s.id, s.focused_list()?)));
+        } else if had && !windows {
+            let list = self.list_before.take();
+            if !self.compact
+                && !crate::look::is_touch(&ctx)
+                && !crate::shortcut::typing(&ctx)
+                && !self.side_sel.focused
+                && let Some(s) = active
+                && s.focused_list().is_none()
+                // To the list a dialog about a file was opened from, not to a
+                // terminal: what is typed next is not meant for that.
+                && !list.is_some_and(|(id, l)| id == s.id && s.focus_list(l))
+            {
+                s.focus_active();
+            }
         }
 
         if self.last_persist.elapsed() > Duration::from_secs(5) {

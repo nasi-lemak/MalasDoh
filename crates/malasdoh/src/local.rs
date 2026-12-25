@@ -121,6 +121,10 @@ impl LocalBrowser {
         self.sel.focused
     }
 
+    pub fn take_keyboard(&mut self) {
+        self.sel.focused = true;
+    }
+
     pub fn new(start: Option<PathBuf>) -> Self {
         let path = start.filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut b = Self {
@@ -464,14 +468,16 @@ impl LocalBrowser {
                     }
                 }
             });
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .id(egui::Id::new(("local-path", session)))
-                    .desired_width(f32::INFINITY),
-            );
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let to = malasdoh_core::paths::expand_tilde(self.input.trim());
-                self.navigate(to);
+            let id = egui::Id::new(("local-path", session));
+            let r = crate::browser::path_field(ui, id, &mut self.input, "");
+            if r.lost_focus() {
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let to = malasdoh_core::paths::expand_tilde(self.input.trim());
+                    self.navigate(to);
+                } else {
+                    // Left without Enter: the box says where the list is.
+                    self.input = self.path.display().to_string();
+                }
             }
         });
         ui.horizontal(|ui| {
@@ -641,6 +647,7 @@ impl LocalBrowser {
         });
         self.list_view = view;
         self.sel.track_focus(ui, pane);
+        self.sel.mark_focus(ui, pane);
         if let Some(d) = open_dir {
             self.navigate(d);
         }

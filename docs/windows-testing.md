@@ -210,7 +210,7 @@ Paste `%APPDATA%\MalasDoh` into the Explorer address bar to open it.
   and you can type in the terminal straight away. **Ctrl+Shift+T** opens a
   terminal, **Ctrl+PgUp**/**Ctrl+PgDn** move between tabs, **Ctrl+Shift+W**
   closes one. In the terminal, **Ctrl+K** and **Ctrl+N** still do what bash
-  does with them.
+  does with them, and **Ctrl+Shift+K** finds a connection.
 - [ ] 8.0d Upload a big file; click its row in Transfers: **Space** pauses,
   **Space** again continues, **Delete** cancels.
 - [ ] 8.0e **Tools → Run on many hosts**: click a host, **↓**, **Space**

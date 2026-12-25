@@ -69,6 +69,9 @@ pub trait Prompter: Send + Sync + 'static {
     fn confirm_host_key(&self, prompt: HostKeyPrompt) -> impl Future<Output = bool> + Send;
     fn ask_secret(&self, prompt: SecretPrompt) -> impl Future<Output = Option<SecretAnswer>> + Send;
     fn keyboard_interactive(&self, prompt: KbdPrompt) -> impl Future<Output = Option<Vec<String>>> + Send;
+    /// The next questions are from `hop`, which is `target` itself or a jump
+    /// host on the way to it. Default: ignored.
+    fn reaching(&self, _hop: &Profile, _target: &Profile) {}
     /// Progress text ("Authenticating…"). Default: ignored.
     fn status(&self, _message: &str) {}
 }
@@ -348,6 +351,7 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
     for hop in &chain {
         let via =
             if hops.is_empty() { String::new() } else { format!(" via {}", chain[hops.len() - 1].display_name()) };
+        ctx.prompter.reaching(hop, &target);
         ctx.prompter.status(&format!("Connecting to {}{via}…", hop.destination()));
         let verdict = Arc::new(Mutex::new(None));
         // Each hop gets its own table; only the target's is ever filled.
@@ -413,6 +417,7 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
 /// A connection to `p.host:p.port` the way `p` is reached as a first hop:
 /// through its Proxy (WireGuard, SOCKS, HTTP, a command), or directly.
 pub async fn dial<P: Prompter>(p: &Profile, ctx: &ConnectContext<P>) -> Result<Box<dyn crate::proxy::Stream>> {
+    ctx.prompter.reaching(p, p);
     if p.proxy.is_none() {
         let tcp =
             tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((p.host.as_str(), p.port)))

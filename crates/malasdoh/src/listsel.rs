@@ -347,6 +347,14 @@ impl<T: Clone + PartialEq> Selection<T> {
         }
     }
 
+    /// Outlines the list when the arrow keys and Delete go to it.
+    pub fn mark_focus(&self, ui: &egui::Ui, list: egui::Rect) {
+        if self.focused {
+            let line = egui::Stroke::new(1.0, crate::look::sem(ui.ctx()).accent);
+            ui.painter().rect_stroke(list, 2.0, line, egui::StrokeKind::Inside);
+        }
+    }
+
     /// Forgets items no longer in the list (after a refresh).
     pub fn retain(&mut self, keep: impl Fn(&T) -> bool) {
         self.selected.retain(&keep);

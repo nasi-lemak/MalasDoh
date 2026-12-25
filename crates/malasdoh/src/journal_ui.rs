@@ -5,8 +5,18 @@ use crate::dlg::FitScreen as _;
 use egui::RichText;
 use malasdoh_core::journal::{self, Entry, Journal};
 
+use crate::bridge::SessionId;
 use crate::compare::Side;
 use crate::session::{ConnState, Session};
+
+/// What was asked for in the window.
+pub enum Asked {
+    /// A backup against the server's file now.
+    Compare(Side, Side),
+    /// Open this file of this session with a backup's contents, to review and
+    /// save.
+    Restore { session: SessionId, path: String, backup: std::path::PathBuf },
+}
 
 #[derive(Default)]
 pub struct JournalWindow {
@@ -39,28 +49,28 @@ impl JournalWindow {
         self.selected = None;
     }
 
-    /// Returns a comparison to open (a backup against the server's file now).
-    pub fn ui(&mut self, ctx: &egui::Context, journal: &Journal, sessions: &[Session]) -> Option<(Side, Side)> {
+    pub fn ui(&mut self, ctx: &egui::Context, journal: &Journal, sessions: &[Session]) -> Option<Asked> {
         if !self.open {
             return None;
         }
         let mut open = self.open;
-        let mut compare = None;
+        let mut asked = None;
         let shown = egui::Window::new("Change history")
             .open(&mut open)
             .default_size([980.0, 600.0])
             .resizable(true)
             .fit_to_screen(ctx)
-            .show(ctx, |ui| compare = self.body(ui, journal, sessions));
+            .show(ctx, |ui| asked = self.body(ui, journal, sessions));
         if crate::dlg::closes(ctx, &shown) {
             open = false;
         }
-        self.open = open;
-        compare
+        // The file is shown behind the window.
+        self.open = open && !matches!(asked, Some(Asked::Restore { .. }));
+        asked
     }
 
-    fn body(&mut self, ui: &mut egui::Ui, journal: &Journal, sessions: &[Session]) -> Option<(Side, Side)> {
-        let mut compare = None;
+    fn body(&mut self, ui: &mut egui::Ui, journal: &Journal, sessions: &[Session]) -> Option<Asked> {
+        let mut asked = None;
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
@@ -162,16 +172,23 @@ impl JournalWindow {
                         && s.profile.port == e.port
                         && s.profile.user == e.user
                 });
-                let r = ui.add_enabled(live.is_some(), egui::Button::new("Compare with the server now"));
-                let r = if live.is_none() {
-                    r.on_disabled_hover_text(format!("Connect to {} first", e.connection))
-                } else {
-                    r
-                };
+                let first = format!("Connect to {} first", e.connection);
+                let r = ui
+                    .add_enabled(live.is_some(), egui::Button::new("Restore the version before this save…"))
+                    .on_hover_text("Opens it in the editor. Nothing is written until you review and save it.")
+                    .on_disabled_hover_text(&first);
                 if r.clicked()
                     && let Some(s) = live
                 {
-                    compare = Some((Side::Local(b.clone()), Side::remote(s, &e.path)));
+                    asked = Some(Asked::Restore { session: s.id, path: e.path.clone(), backup: b.clone() });
+                }
+                let r = ui
+                    .add_enabled(live.is_some(), egui::Button::new("Compare it with the server now"))
+                    .on_disabled_hover_text(&first);
+                if r.clicked()
+                    && let Some(s) = live
+                {
+                    asked = Some(Asked::Compare(Side::Local(b.clone()), Side::remote(s, &e.path)));
                 }
                 if ui.button("Copy backup path").clicked() {
                     ui.ctx().copy_text(b.display().to_string());
@@ -195,7 +212,7 @@ impl JournalWindow {
             }
         });
         patch_ui(ui, &e.patch);
-        compare
+        asked
     }
 }
 

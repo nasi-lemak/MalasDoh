@@ -22,7 +22,7 @@ use malasdoh_core::validate::find_rule;
 use malasdoh_core::{AppPaths, text};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::bridge::{Events, Question, SessionId, UiPrompter};
+use crate::bridge::{Events, SessionId, UiPrompter};
 use crate::browser::{self, Browser};
 use crate::compare::{CompareRequest, Side};
 use crate::dlg::count;
@@ -343,6 +343,13 @@ pub enum CompactView {
 /// The upload's file dialog, whose answer may come later (phones).
 pub const UPLOAD_ID: &str = "upload";
 
+/// The file lists of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum List {
+    Server,
+    Local,
+}
+
 pub struct Session {
     pub id: SessionId,
     pub profile: Profile,
@@ -370,7 +377,7 @@ pub struct Session {
     pub editors: Vec<Editor>,
     pub active: Option<Pane>,
     pub browser: Browser,
-    pub questions: VecDeque<Question>,
+    pub questions: VecDeque<crate::bridge::Asked>,
     /// sudo access once it has been checked; kept in memory only.
     sudo: Option<Access>,
     /// Files copied at once by this connection's transfers.
@@ -609,7 +616,7 @@ impl Session {
         let start_dir = self.profile.start_dir.clone();
         let current_dir = self.browser.path.clone();
         let task = shared.rt.spawn(async move {
-            let prompter = Arc::new(UiPrompter { events: shared2.events.clone(), session: id });
+            let prompter = Arc::new(UiPrompter::new(shared2.events.clone(), id));
             let mut ctx = ConnectContext::new(shared2.known_hosts.clone(), shared2.secrets.clone(), prompter);
             ctx.wireguard = shared2.wireguard.clone();
             ctx.stored_keys = shared2.stored_keys.clone();
@@ -1645,7 +1652,7 @@ impl Session {
     }
 
     /// Open `path` with a backup's contents in the editor, ready to review and save.
-    fn restore_backup(&mut self, path: String, backup: PathBuf, shared: &Shared) {
+    pub fn restore_backup(&mut self, path: String, backup: PathBuf, shared: &Shared) {
         let text = match std::fs::read(&backup)
             .map_err(|e| e.to_string())
             .and_then(|b| text::decode(&b).map(|(t, _)| t).map_err(|e| e.to_string()))
@@ -2032,7 +2039,10 @@ impl Session {
         match action {
             A::Navigate(p) => self.navigate(p, shared),
             A::Refresh => self.refresh(shared),
-            A::OpenSync => self.sync.show_for(&self.browser.path.clone()),
+            A::OpenSync => {
+                let here = self.local.as_ref().map(|l| l.path.display().to_string());
+                self.sync.show_for(&self.browser.path, here.as_deref());
+            }
             A::Edit { path, sudo } => self.open_file(path, sudo, shared),
             A::ExternalEdit(path) => {
                 // As root while browsing as root, so checks also run as root.
@@ -2610,9 +2620,23 @@ impl Session {
         }
     }
 
-    /// One of the file lists has the keyboard.
-    pub fn list_has_keyboard(&self) -> bool {
-        self.browser.has_keyboard() || self.local.as_ref().is_some_and(|l| l.has_keyboard())
+    /// The file list that has the keyboard, for after a window or a dialog.
+    pub fn focused_list(&self) -> Option<List> {
+        if self.browser.has_keyboard() {
+            Some(List::Server)
+        } else {
+            self.local.as_ref().filter(|l| l.has_keyboard()).map(|_| List::Local)
+        }
+    }
+
+    /// Give the keyboard to a file list, if it is still shown.
+    pub fn focus_list(&mut self, list: List) -> bool {
+        match (list, &mut self.local) {
+            (List::Server, _) => self.browser.take_keyboard(),
+            (List::Local, Some(l)) => l.take_keyboard(),
+            (List::Local, None) => return false,
+        }
+        true
     }
 
     /// Give the keyboard to the pane shown (after switching to it).

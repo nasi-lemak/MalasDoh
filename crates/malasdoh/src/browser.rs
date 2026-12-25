@@ -174,6 +174,10 @@ impl Browser {
         self.sel.focused
     }
 
+    pub fn take_keyboard(&mut self) {
+        self.sel.focused = true;
+    }
+
     pub fn new(session: crate::bridge::SessionId) -> Self {
         Self { session, ..Default::default() }
     }
@@ -325,11 +329,7 @@ impl Browser {
         }
         self.list_view = view;
         self.sel.track_focus(ui, pane);
-        if self.sel.focused {
-            // The arrow keys and Delete go here.
-            let line = egui::Stroke::new(1.0, crate::look::sem(ui.ctx()).accent);
-            ui.painter().rect_stroke(pane, 2.0, line, egui::StrokeKind::Inside);
-        }
+        self.sel.mark_focus(ui, pane);
         // Files dragged from this computer (its pane, or another program)
         // upload into this folder; say so before they are let go.
         let into = pane;
@@ -434,29 +434,7 @@ impl Browser {
     }
 
     fn path_box(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        // A long path shows its end, which says where you are, until the
-        // box is clicked: then all of it, selected.
-        let id = egui::Id::new(("path", self.session));
-        let mut short = None;
-        if !ui.memory(|m| m.has_focus(id)) {
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let room = ui.available_width() - 10.0;
-            let width = |t: &str| ui.painter().layout_no_wrap(t.into(), font.clone(), egui::Color32::WHITE).size().x;
-            short = path_end(&self.path_input, |t| width(t) <= room);
-        }
-        let cut = short.is_some();
-        let mut r = ui.add(
-            egui::TextEdit::singleline(short.as_mut().unwrap_or(&mut self.path_input))
-                .id(id)
-                .desired_width(f32::INFINITY)
-                .hint_text("/path"),
-        );
-        if cut {
-            if r.gained_focus() {
-                crate::shortcut::focus_select(ui.ctx(), id, self.path_input.chars().count());
-            }
-            r = r.on_hover_text(&self.path_input);
-        }
+        let r = path_field(ui, egui::Id::new(("path", self.session)), &mut self.path_input, "/path");
         if r.lost_focus() {
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 actions.push(Action::Navigate(self.path_input.trim().to_string()));
@@ -1296,6 +1274,29 @@ pub(crate) fn name_dialog(
     result
 }
 
+/// A box with a folder's path. A long one shows its end, which says where you
+/// are, until the box is clicked: then all of it, selected.
+pub fn path_field(ui: &mut egui::Ui, id: egui::Id, path: &mut String, hint: &str) -> egui::Response {
+    let mut short = None;
+    if !ui.memory(|m| m.has_focus(id)) {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let room = ui.available_width() - 10.0;
+        let width = |t: &str| ui.painter().layout_no_wrap(t.into(), font.clone(), egui::Color32::WHITE).size().x;
+        short = path_end(path, |t| width(t) <= room);
+    }
+    let cut = short.is_some();
+    let r = ui.add(
+        egui::TextEdit::singleline(short.as_mut().unwrap_or(path)).id(id).desired_width(f32::INFINITY).hint_text(hint),
+    );
+    if !cut {
+        return r;
+    }
+    if r.gained_focus() {
+        crate::shortcut::focus_select(ui.ctx(), id, path.chars().count());
+    }
+    r.on_hover_text(path.as_str())
+}
+
 /// The end of a path too long to show, from a folder's start (`…/app/config`);
 /// `None` if all of it fits.
 fn path_end(path: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
@@ -1303,7 +1304,7 @@ fn path_end(path: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
         return None;
     }
     let mut cut = None;
-    for (i, _) in path.match_indices('/').skip(1) {
+    for (i, _) in path.match_indices(['/', '\\']).skip(1) {
         // The last folder at least, even if it does not fit.
         if path[i..].len() > 1 {
             let end = format!("…{}", &path[i..]);
@@ -1326,6 +1327,7 @@ mod tests {
         assert_eq!(end("/var/www/site/config", 15).as_deref(), Some("…/site/config"));
         assert_eq!(end("/var/www/site/config", 3).as_deref(), Some("…/config"));
         assert_eq!(end("/averylongname", 5), None);
+        assert_eq!(end(r"C:\Users\me\site\config", 14).as_deref(), Some(r"…\site\config"));
     }
 
     use super::*;

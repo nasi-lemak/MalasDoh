@@ -81,10 +81,8 @@ impl Review {
                 who.line(ui);
                 let n = self.replaced.len();
                 let are = if n == 1 { "is" } else { "are" };
-                let to = if self.job.way == Way::Up { "on the server" } else { "on this computer" };
                 ui.label(
-                    RichText::new(format!("{} {are} already in {} {to}", crate::dlg::count(n, "file"), self.place))
-                        .strong(),
+                    RichText::new(format!("{} {are} already in {}", crate::dlg::count(n, "file"), self.place)).strong(),
                 );
                 let mut parts = Vec::new();
                 if differ > 0 {

@@ -12,7 +12,7 @@ use crate::listsel::{KeyAction, Selection};
 use malasdoh_core::profile::{Profile, ProfileId, ProfileStore};
 use malasdoh_core::ssh::{self, ConnectContext, ExecOutput, shell_quote};
 
-use crate::bridge::{EventKind, MULTI_RUN, Question, UiPrompter};
+use crate::bridge::{EventKind, MULTI_RUN, UiPrompter};
 use crate::dlg::count;
 use crate::identity::{self, Who};
 use crate::session::Shared;
@@ -48,7 +48,7 @@ pub struct MultiRun {
     runs: Vec<HostRun>,
     run_id: u64,
     stop: Arc<AtomicBool>,
-    pub questions: VecDeque<Question>,
+    pub questions: VecDeque<crate::bridge::Asked>,
     only_problems: bool,
     filter: String,
     /// What the results below are of: retrying repeats this, whatever has
@@ -146,7 +146,7 @@ impl MultiRun {
                 }
                 send(MultiMsg::Started { run, index });
                 let t0 = Instant::now();
-                let prompter = Arc::new(UiPrompter { events: ev.clone(), session: MULTI_RUN });
+                let prompter = Arc::new(UiPrompter::new(ev.clone(), MULTI_RUN));
                 let mut ctx = ConnectContext::new(shared2.known_hosts.clone(), shared2.secrets.clone(), prompter);
                 ctx.wireguard = shared2.wireguard.clone();
                 ctx.stored_keys = shared2.stored_keys.clone();

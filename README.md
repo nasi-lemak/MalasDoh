@@ -192,14 +192,16 @@ remote-editing loop, where they are weakest:
   Ctrl+Tab and Ctrl+Shift+Tab switch connections, Ctrl+PgUp/PgDn switch
   terminal and file tabs, Ctrl+Shift+T opens a terminal and Ctrl+Shift+W
   closes the tab, as a middle click does, asking about unsaved changes.
-  Ctrl+K (or Ctrl+Shift+P) jumps to the connection search: type part of a
+  Ctrl+Shift+P lists every command. Ctrl+Shift+K (or Ctrl+K outside a
+  terminal) jumps to the connection search: type part of a
   name (or `user@host`) and Enter connects, or ↓ goes into the list, where
   the arrows, letters, Enter, F2 (edit) and Delete work. Ctrl+N is a new
   connection. Plain Ctrl+letter keys stay with the terminal while you type
   in it (Ctrl+K and Ctrl+N mean something to the shell); the Ctrl+Shift
   ones work everywhere.
-  In dialogs Enter presses the main button (OK, Save, Rename, Delete…) and
-  Esc cancels; in a box where Enter starts a new line (pasting a key,
+  In dialogs Enter presses the main button (OK, Save, Rename…), except where
+  it deletes or overwrites, and saving to production takes Ctrl+Enter. Esc
+  cancels; in a box where Enter starts a new line (pasting a key,
   editing a WireGuard configuration) it is Ctrl+Enter. The host key
   question has no Enter on purpose: you choose with the mouse. Esc also
   closes the window you are using (SSH keys, Teleport, Find files…).

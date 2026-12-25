@@ -60,10 +60,15 @@ impl SyncWindow {
         (self.local.clone(), self.remote.clone(), self.opts.clone(), self.exclude_text.clone())
     }
 
-    pub fn show_for(&mut self, remote_dir: &str) {
+    /// Opens it for the folders shown: the server's, and this computer's when
+    /// its files are shown too.
+    pub fn show_for(&mut self, remote_dir: &str, local_dir: Option<&str>) {
         self.open = true;
         if self.remote.is_empty() || matches!(self.phase, Phase::Idle | Phase::Done(_) | Phase::Failed(_)) {
             self.remote = remote_dir.to_string();
+            if let Some(dir) = local_dir {
+                self.local = dir.to_string();
+            }
         }
         if self.exclude_text.is_empty() {
             self.exclude_text = self.opts.exclude.join(", ");
@@ -614,5 +619,17 @@ mod tests {
         assert!(w.planned_for.as_ref() == Some(&w.asked()));
         w.opts.delete_extra = !w.opts.delete_extra;
         assert!(w.planned_for.as_ref() != Some(&w.asked()));
+    }
+
+    #[test]
+    fn opens_for_the_folders_shown() {
+        let mut w = SyncWindow::default();
+        w.show_for("/srv/www", None);
+        assert_eq!((w.local.as_str(), w.remote.as_str()), ("", "/srv/www"));
+        w.show_for("/srv/app", Some("/home/me/app"));
+        assert_eq!((w.local.as_str(), w.remote.as_str()), ("/home/me/app", "/srv/app"));
+        // One picked by hand stays when this computer's files are not shown.
+        w.show_for("/srv/app", None);
+        assert_eq!(w.local, "/home/me/app");
     }
 }

@@ -1234,11 +1234,17 @@ impl Editor {
                 egui::Modal::new(egui::Id::new(("sudo", self.id))).show(ctx, |ui| {
                     head(ui, format!("No permission to change {name}"), 560.0);
                     ui.label("Nothing was written. Your edits are still in the editor.");
-                    ui.label("Root can change it. The file keeps its owner and permissions.");
+                    let root = at.who.is_root();
+                    ui.label(if root {
+                        "You are root there, so it is not about the file's owner: it may be marked immutable (see \
+                         lsattr), or be on a file system mounted read-only."
+                    } else {
+                        "Root can change it. The file keeps its owner and permissions."
+                    });
                     ui.collapsing("Details", |ui| ui.monospace(err));
                     ui.horizontal_wrapped(|ui| {
                         // No Enter: it would raise privileges by habit.
-                        if ui.add_enabled(at.connected, egui::Button::new("Save as root (sudo)")).clicked() {
+                        if !root && ui.add_enabled(at.connected, egui::Button::new("Save as root (sudo)")).clicked() {
                             action = Some(EditorAction::RetryWithSudo);
                         }
                         if ui.button("Keep editing").on_hover_text("Esc").clicked() || escape(ui) {

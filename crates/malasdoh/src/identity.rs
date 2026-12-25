@@ -24,6 +24,11 @@ impl Who {
         self.env.as_ref().is_some_and(|e| e.kind == Kind::Production)
     }
 
+    /// Logged in as root: sudo gives nothing more.
+    pub fn is_root(&self) -> bool {
+        self.address.starts_with("root@")
+    }
+
     /// The first line of a dialog: `on [Production] web-1 (root@10.0.0.1)`.
     pub fn line(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {

@@ -84,7 +84,7 @@ impl Cmd {
     fn info(self) -> Info {
         match self {
             Cmd::NewConnection => ("New connection…", "Ctrl+N", ""),
-            Cmd::FindConnection => ("Find a connection…", "Ctrl+K", ""),
+            Cmd::FindConnection => ("Find a connection…", "Ctrl+Shift+K", ""),
             Cmd::Commands => ("All commands…", "Ctrl+Shift+P", "Search commands, open tabs and files, and connections"),
             Cmd::ImportSshConfig => ("Import from ~/.ssh/config", "", ""),
             Cmd::ImportPutty => ("Import from PuTTY", "", ""),

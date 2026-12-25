@@ -60,14 +60,16 @@ Paste `%APPDATA%\MalasDoh` into the Explorer address bar to open it.
   the file lands where you chose (try the Desktop).
 - [ ] 4.2 Drag a file from Explorer onto the server's file list: it uploads.
   Try a name with spaces and one with non-English letters.
-- [ ] 4.3 **Local files**: your computer's folders appear next to the
+- [ ] 4.3 **This computer**: your computer's folders appear next to the
   server's; its **Drives** menu lists `C:\`, `D:\`…; drag files both ways.
 - [ ] 4.3b Click a file in the server's list, then **Ctrl+A**: everything is
   selected (the terminal gets nothing). **Shift+click** another file: the
   range between. **↓**/**Shift+↓** move and extend; **F2** renames;
   **Delete** asks first; **Enter** on a folder opens it; **Backspace** goes
-  back up; **Esc** clears. The same keys work in **Local files**.
-- [ ] 4.3c In **Local files**, right-click a file: **Rename…** and
+  back up; **Esc** clears. The same keys work in **This computer**.
+  From a terminal, **Ctrl+Shift+E** goes to the server's list, then to
+  **This computer** if it is shown, then back.
+- [ ] 4.3c In **This computer**, right-click a file: **Rename…** and
   **Delete…** are there. **F2**, type a new name, **Enter**: renamed. Rename
   it to the name of another file in the folder: refused, nothing is
   replaced. Select two files, **Delete**, **Enter**: both go to the
@@ -111,7 +113,7 @@ Paste `%APPDATA%\MalasDoh` into the Explorer address bar to open it.
   (lines removed in red, added in green). Untick another file: it stays as
   it was on the server.
 - [ ] 4.10 After 4.9, right-click the replaced file → **Backups…**: the version
-  from before the upload is there. **Tools → Change journal** has the upload
+  from before the upload is there. **Tools → Change history** has the upload
   with what changed.
 - [ ] 4.11 Edit a file in Notepad so it has Windows line endings, then upload
   it over the server's copy: **Show changes** says the line endings change
@@ -213,7 +215,7 @@ Paste `%APPDATA%\MalasDoh` into the Explorer address bar to open it.
   does with them, and **Ctrl+Shift+K** finds a connection.
 - [ ] 8.0d Upload a big file; click its row in Transfers: **Space** pauses,
   **Space** again continues, **Delete** cancels.
-- [ ] 8.0e **Tools → Run on many hosts**: click a host, **↓**, **Space**
+- [ ] 8.0e **Tools → Run a command on many servers**: click a host, **↓**, **Space**
   ticks the next one, **Ctrl+A** ticks all (again: none).
 
 ## 9. Safety nets

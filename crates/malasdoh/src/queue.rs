@@ -224,6 +224,21 @@ impl Queue {
         }
     }
 
+    /// The connection goes to another server now: what was left to copy is
+    /// not for that one.
+    pub fn abandon(&mut self) {
+        for t in &mut self.items {
+            if matches!(t.state, State::Paused | State::Interrupted | State::Reviewing) {
+                t.state = State::Finished;
+                t.job = None;
+                t.result = Some(Err(
+                    "Not finished: the connection goes to another server now. Start it again if it is for that one."
+                        .into(),
+                ));
+            }
+        }
+    }
+
     /// Rows a reconnect should continue.
     pub fn interrupted(&self) -> Vec<u64> {
         self.items.iter().filter(|t| t.state == State::Interrupted).map(|t| t.id).collect()
@@ -482,6 +497,17 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transfer_is_not_continued_on_another_server() {
+        let mut q = Queue::default();
+        let (a, _) = q.add_external("Upload a".into());
+        q.get_mut(a).unwrap().state = State::Interrupted;
+        assert_eq!(q.interrupted(), [a]);
+        q.abandon();
+        assert!(q.interrupted().is_empty() && q.started(a).is_none());
+        assert_eq!(q.failed(), 1);
+    }
 
     #[test]
     fn a_failed_copy_is_not_called_cancelled() {

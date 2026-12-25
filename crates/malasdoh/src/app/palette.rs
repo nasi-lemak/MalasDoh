@@ -26,6 +26,7 @@ pub(super) enum Cmd {
     Settings,
     Quit,
     Connections,
+    GoToFiles,
     Files,
     LocalFiles,
     Split,
@@ -98,6 +99,9 @@ impl Cmd {
             Cmd::Settings => ("Settings…", "", ""),
             Cmd::Quit => ("Quit", "", ""),
             Cmd::Connections => ("Connection list", "", "Show or hide it"),
+            Cmd::GoToFiles => {
+                ("Go to the files", "Ctrl+Shift+E", "The arrow keys then work in the list; again to go back")
+            }
             Cmd::Files => ("Server's files", "", "Show or hide the file list"),
             Cmd::LocalFiles => ("This computer's files", "", "Show or hide them beside the server's"),
             Cmd::Split => ("Split", "", "Two terminals or files side by side"),
@@ -136,6 +140,7 @@ const ALL: &[Cmd] = &[
     Cmd::NewTerminal,
     Cmd::Maximise,
     Cmd::Split,
+    Cmd::GoToFiles,
     Cmd::Files,
     Cmd::LocalFiles,
     Cmd::Connections,
@@ -223,7 +228,7 @@ impl App {
         match cmd {
             Cmd::NewTerminal | Cmd::FindFiles | Cmd::Sync | Cmd::Patch | Cmd::Root | Cmd::Disconnect => up,
             Cmd::Split | Cmd::CloseTab => s.is_some_and(|s| s.active.is_some()),
-            Cmd::Maximise | Cmd::Files | Cmd::LocalFiles => s.is_some() && !self.compact,
+            Cmd::Maximise | Cmd::GoToFiles | Cmd::Files | Cmd::LocalFiles => s.is_some() && !self.compact,
             Cmd::Forwards | Cmd::CloseConnection | Cmd::EditConnection => s.is_some(),
             Cmd::Reconnect => s.is_some_and(|s| matches!(s.state, ConnState::Failed { .. } | ConnState::Disconnected)),
             Cmd::TypeIntoMany => self.sessions.iter().filter(|s| s.state == ConnState::Connected).count() > 1,
@@ -261,6 +266,17 @@ impl App {
             Cmd::Connections => {
                 self.layout.show_connections = self.layout.maximised || !self.layout.show_connections;
                 self.layout.maximised = false;
+            }
+            Cmd::GoToFiles => {
+                let Some(s) = session else { return };
+                if self.layout.maximised || !self.layout.show_files {
+                    self.layout.maximised = false;
+                    self.layout.show_files = true;
+                    s.focus_list(ctx, crate::session::List::Server);
+                } else {
+                    s.next_list(ctx);
+                }
+                self.side_sel.focused = false;
             }
             Cmd::Files => {
                 self.layout.show_files = self.layout.maximised || !self.layout.show_files;

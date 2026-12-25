@@ -24,6 +24,7 @@ use malasdoh_core::validate::{ValidationRule, find_rule};
 
 use crate::bridge::{EventKind, Events, MULTI_RUN, UiPrompter};
 use crate::dlg::count;
+use crate::editor::SaveNote;
 use crate::identity::{self, Who};
 use crate::multirun::{host_picker, targets_line};
 use crate::session::{Session, Shared};
@@ -33,7 +34,7 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 pub enum EditMsg {
     Loaded { run: u64, from: ProfileId, result: Result<String, String> },
     Checked { run: u64, index: usize, result: Result<Prepared, String> },
-    Saved { run: u64, index: usize, result: Result<String, String> },
+    Saved { run: u64, index: usize, result: Result<SaveNote, String> },
     SaveDone { run: u64 },
 }
 
@@ -65,7 +66,7 @@ struct Host {
     id: ProfileId,
     who: Who,
     check: Check,
-    saved: Option<Result<String, String>>,
+    saved: Option<Result<SaveNote, String>>,
 }
 
 pub struct MultiEdit {
@@ -191,8 +192,18 @@ impl MultiEdit {
         self.clear_hosts();
     }
 
+    /// Other servers were picked: a preview of the ones before must not be
+    /// saved. Results of a save stay to be read.
+    fn picked_others(&mut self) {
+        if self.hosts.iter().all(|h| h.saved.is_none()) {
+            self.clear_hosts();
+        }
+    }
+
     fn clear_hosts(&mut self) {
         self.run += 1;
+        // Answers to earlier runs are ignored from here on.
+        self.loading = false;
         self.saving = false;
         self.expanded = None;
         for h in self.hosts.drain(..) {
@@ -394,6 +405,7 @@ impl MultiEdit {
         let journal = Journal::new(shared.paths.journal_file());
         shared.rt.spawn(async move {
             for (index, io, session, text, opts, entry) in jobs {
+                let server = entry.connection.clone();
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -403,10 +415,7 @@ impl MultiEdit {
                         if let Some(e) = journal::entry_for(entry, &saved, &session.base_text, &text) {
                             let _ = journal.append(&e);
                         }
-                        saved.map(|rep| match rep.check {
-                            Some(c) => format!("saved, {} check passed", c.rule),
-                            None => "saved".to_string(),
-                        })
+                        saved.map(|rep| SaveNote::new(rep, &server))
                     }
                     None => {
                         let made = io.create_new(&path, text.as_bytes(), 0o644).await;
@@ -414,7 +423,7 @@ impl MultiEdit {
                             let e = journal::Entry { time: journal::now(), ..entry }.with_change("", &text);
                             let _ = journal.append(&e);
                         }
-                        made.map(|_| "created".to_string())
+                        made.map(|_| SaveNote::created())
                     }
                 };
                 let failed = result.is_err();
@@ -455,7 +464,11 @@ impl MultiEdit {
                     ui.separator();
                 }
                 egui::Panel::left("multi-edit-hosts").resizable(true).default_size(230.0).show(ui, |ui| {
+                    let was = self.selected.clone();
                     ui.add_enabled_ui(!busy, |ui| host_picker(ui, profiles, &mut self.selected, &mut self.filter));
+                    if self.selected != was {
+                        self.picked_others();
+                    }
                 });
                 // Clear of the line beside the list.
                 let left = egui::Margin { left: 8, ..Default::default() };
@@ -782,9 +795,7 @@ impl MultiEdit {
                     ui.strong(&h.who.name).on_hover_text(&h.who.address);
                     ui.colored_label(color, text);
                     match &h.saved {
-                        Some(Ok(m)) => {
-                            ui.colored_label(ok, format!("✔ {m}"));
-                        }
+                        Some(Ok(m)) => m.label(ui),
                         Some(Err(m)) => {
                             ui.colored_label(err, format!("✖ {m}"));
                         }
@@ -831,6 +842,24 @@ impl MultiEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_does_not_outlive_the_choice_of_servers() {
+        let host = |name: &str| Host {
+            id: ProfileId::new(),
+            who: Who { name: name.into(), address: name.into(), env: None },
+            check: Check::Waiting,
+            saved: None,
+        };
+        let mut m = MultiEdit { hosts: vec![host("web-1"), host("web-3")], loading: true, ..Default::default() };
+        m.picked_others();
+        assert!(m.hosts.is_empty() && !m.busy());
+        // What a save did stays on screen.
+        m.hosts = vec![host("web-1")];
+        m.hosts[0].saved = Some(Ok(SaveNote::created()));
+        m.picked_others();
+        assert_eq!(m.hosts.len(), 1);
+    }
 
     #[test]
     fn carries_only_the_changed_lines() {

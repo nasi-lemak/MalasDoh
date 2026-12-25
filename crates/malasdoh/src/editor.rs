@@ -166,6 +166,39 @@ impl Saved {
     }
 }
 
+/// What a save did, in a few words, for a list of files or servers.
+#[derive(Debug, Clone)]
+pub struct SaveNote {
+    pub text: String,
+    /// Saved, but there is something to look at.
+    pub warn: bool,
+}
+
+impl SaveNote {
+    pub fn new(report: SaveReport, server: &str) -> Self {
+        let saved = Saved::new(report, server);
+        match saved.warning {
+            Some(w) => Self { text: format!("saved. {w}"), warn: true },
+            // The first two steps are the same for every one of them.
+            None => {
+                let rest = saved.steps.iter().skip(2).map(|s| format!(", {s}")).collect::<String>();
+                Self { text: format!("saved{rest}"), warn: false }
+            }
+        }
+    }
+
+    pub fn created() -> Self {
+        Self { text: "created".into(), warn: false }
+    }
+
+    /// For showing it: the mark and colour.
+    pub fn label(&self, ui: &mut egui::Ui) {
+        let (mark, color) =
+            if self.warn { ("⚠", ui.visuals().warn_fg_color) } else { ("✔", look::sem(ui.ctx()).good) };
+        ui.colored_label(color, format!("{mark} {}", self.text));
+    }
+}
+
 pub enum EditorAction {
     /// Write now. `force` overwrites a newer server copy, or makes a deleted
     /// file again.
@@ -210,8 +243,13 @@ pub struct Editor {
     pub trouble: Option<Trouble>,
     /// The trouble's dialog was put away; its banner stays.
     pub trouble_seen: bool,
-    /// Edits thrown away by a reload, to bring back.
-    pub discarded: Option<String>,
+    /// Edits thrown away by a reload or a restored backup, to bring back,
+    /// with the version they were made on: saving them later still notices
+    /// what changed on the server since.
+    pub discarded: Option<(EditSession, String)>,
+    /// The connection goes to another server than the one this was opened
+    /// from (its address was edited): the next save is always reviewed.
+    pub moved: bool,
     /// Break long lines to fit the window.
     pub wrap: bool,
     /// Edits made in an external editor arrive here; true once uploaded.
@@ -273,6 +311,7 @@ impl Editor {
             trouble: None,
             trouble_seen: false,
             discarded: None,
+            moved: false,
             wrap: true,
             external: None,
             find: Find::default(),
@@ -341,8 +380,17 @@ impl Editor {
     /// Put `text` in place of the current one (a backup, or edits brought
     /// back). What was there can be brought back in turn.
     pub fn replace_text(&mut self, text: String) {
+        self.replace(self.session.clone(), text);
+    }
+
+    /// [`Self::replace_text`], as an edit of `session`: the file as it was
+    /// just read.
+    pub fn replace(&mut self, session: EditSession, text: String) {
         let old = std::mem::replace(&mut self.text, text);
-        self.discarded = (self.session.is_modified(&old) && old != self.text).then_some(old);
+        let was = std::mem::replace(&mut self.session, session);
+        if was.is_modified(&old) && old != self.text {
+            self.discarded = Some((was, old));
+        }
     }
 
     /// Start a save, through review if the user wants one.
@@ -351,7 +399,7 @@ impl Editor {
             self.message = Some(("No changes to save.".into(), false));
             return None;
         }
-        if review {
+        if review || self.moved {
             self.state = State::Review(diff::diff(&self.session.base_text, &self.text, 3));
             None
         } else {
@@ -963,9 +1011,9 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Your earlier edits are kept until this file is closed.");
                 if ui.small_button("Bring them back").clicked()
-                    && let Some(old) = self.discarded.take()
+                    && let Some((session, old)) = self.discarded.take()
                 {
-                    self.replace_text(old);
+                    self.replace(session, old);
                 }
                 if ui.small_button("✖").on_hover_text("Forget them").clicked() {
                     self.discarded = None;
@@ -1505,11 +1553,53 @@ mod tests {
     fn edits_given_up_can_be_brought_back() {
         let mut e = editor("a\n", "mine\n");
         e.replace_text("a\n".into());
-        assert_eq!(e.discarded.as_deref(), Some("mine\n"));
+        assert_eq!(e.discarded.as_ref().map(|d| d.1.as_str()), Some("mine\n"));
+        // Undoing or reloading after that keeps them.
+        e.replace_text("a\n".into());
+        assert!(e.discarded.is_some());
         // Nothing of the user's was lost: nothing to bring back.
         let mut e = editor("a\n", "a\n");
         e.replace_text("backup\n".into());
-        assert_eq!(e.discarded, None);
+        assert!(e.discarded.is_none());
+    }
+
+    #[test]
+    fn a_backup_is_compared_with_what_was_just_read() {
+        // Opened as v1, with an edit; the server has v2 by now.
+        let mut e = editor("v1\n", "v1 edited\n");
+        let now = EditSession::new("/etc/x.conf", b"v2\n").unwrap();
+        e.replace(now, "v1\n".into());
+        assert!(e.is_modified(), "the backup differs from the server's version");
+        // Brought back, the edit is still one of v1: saving it finds v2.
+        let (session, text) = e.discarded.take().unwrap();
+        assert_eq!((session.base_text.as_str(), text.as_str()), ("v1\n", "v1 edited\n"));
+    }
+
+    #[test]
+    fn a_check_that_did_not_run_is_not_called_passed() {
+        let report = |outcome, reload| SaveReport {
+            bytes: 1,
+            local_backup: None,
+            remote_backup: None,
+            check: Some(malasdoh_core::edit::CheckReport { rule: "nginx".into(), outcome, reload, note: None }),
+            previous: String::new(),
+        };
+        let output = String::new;
+        let passed = SaveNote::new(report(CheckOutcome::Passed { output: output() }, None), "web-1");
+        assert_eq!((passed.text.as_str(), passed.warn), ("saved, nginx check passed", false));
+        let missing = SaveNote::new(report(CheckOutcome::Unavailable { output: output() }, None), "web-1");
+        assert!(missing.warn && missing.text.starts_with("saved. Not checked"), "{}", missing.text);
+        let failed = Some((false, "no such unit".to_string()));
+        let reload = SaveNote::new(report(CheckOutcome::Passed { output: output() }, failed), "web-1");
+        assert!(reload.warn && reload.text.contains("reloading the service failed"), "{}", reload.text);
+    }
+
+    #[test]
+    fn a_file_of_another_server_is_always_reviewed() {
+        let mut e = editor("a\n", "b\n");
+        e.moved = true;
+        assert!(e.request_save(false).is_none());
+        assert!(matches!(e.state, State::Review(_)));
     }
 
     #[test]

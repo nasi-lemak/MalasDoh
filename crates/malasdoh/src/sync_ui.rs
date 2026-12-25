@@ -277,15 +277,15 @@ impl SyncWindow {
                             let deleted: Vec<_> = r.backups.iter().filter(|(_, _, up)| !*up).collect();
                             if !deleted.is_empty() {
                                 ui.label(RichText::new("Backups of the deleted files:").weak());
-                                for (rel, path, _) in deleted {
-                                    ui.horizontal(|ui| {
-                                        ui.monospace(rel);
-                                        ui.add(
-                                            egui::Label::new(RichText::new(path.display().to_string()).weak().small())
-                                                .selectable(true),
-                                        );
-                                    });
-                                }
+                                egui::ScrollArea::vertical().id_salt("sync-backups").max_height(160.0).show(ui, |ui| {
+                                    for (rel, path, _) in deleted {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.monospace(rel);
+                                            let path = RichText::new(path.display().to_string()).weak().small();
+                                            ui.add(egui::Label::new(path).selectable(true));
+                                        });
+                                    }
+                                });
                             }
                         }
                         if !r.too_big.is_empty() {
@@ -307,9 +307,11 @@ impl SyncWindow {
                         if let Some(why) = &r.unverified {
                             ui.label(RichText::new(format!("Not compared by checksum: {why}.")).weak());
                         }
-                        for (path, e) in &r.failed {
-                            ui.colored_label(ui.visuals().error_fg_color, format!("✖ {path}: {e}"));
-                        }
+                        egui::ScrollArea::vertical().id_salt("sync-failed").max_height(160.0).show(ui, |ui| {
+                            for (path, e) in &r.failed {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("✖ {path}: {e}"));
+                            }
+                        });
                     }
                     Phase::Failed(e) => {
                         ui.colored_label(ui.visuals().error_fg_color, e.as_str());

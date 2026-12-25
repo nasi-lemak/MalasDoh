@@ -22,7 +22,7 @@ impl App {
         }
         let typing = crate::shortcut::typing(ctx);
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
-        let (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, find, new_conn, help) = ctx
+        let (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, files, find, new_conn, help) = ctx
             .input_mut(|i| {
                 let prev_tab = crate::shortcut::consume(i, ctrl_shift, Key::Tab);
                 let next_tab = crate::shortcut::consume(i, Modifiers::CTRL, Key::Tab);
@@ -32,12 +32,13 @@ impl App {
                 let close = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::W);
                 let cmds = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
                 let max = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+                let files = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
                 let find = crate::shortcut::consume(i, Modifiers::COMMAND | Modifiers::SHIFT, Key::K)
                     || !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::K);
                 let new_conn = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::N);
                 // F1 means help to programs in the terminal too.
                 let help = !typing && i.consume_key(Modifiers::NONE, Key::F1);
-                (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, find, new_conn, help)
+                (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, files, find, new_conn, help)
             });
         if help {
             self.show_keys_help = !self.show_keys_help;
@@ -56,6 +57,9 @@ impl App {
         }
         if max && self.active.is_some() && !self.compact {
             self.run(ctx, Cmd::Maximise);
+        }
+        if files && self.active.is_some() && !self.compact {
+            self.run(ctx, Cmd::GoToFiles);
         }
         let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) else { return };
         if next_pane || prev_pane {
@@ -95,6 +99,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
                 "Close the terminal or file tab (asks about unsaved changes); so does a middle click on it",
             ),
             ("Ctrl+Shift+P", "All commands: also finds open tabs and files, and connections"),
+            ("Ctrl+Shift+E", "To the server's files, this computer's if shown, and back to the terminal or file"),
             ("Ctrl+Shift+M", "Only the terminal or file, and back (so does a double click on its tab)"),
             ("Ctrl+Shift+K", "Find a connection, or type user@host"),
             ("Ctrl+K, Ctrl+N", "Find a connection, new connection (not while typing in a terminal or box)"),
@@ -121,7 +126,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "File lists (after a click)",
+        "File lists (after a click, or Ctrl+Shift+E)",
         &[
             ("↑ ↓ Home End PgUp PgDn", "Move (Shift extends)"),
             ("Letters", "Jump to a name"),

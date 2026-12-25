@@ -164,17 +164,27 @@ impl JournalWindow {
             ui.label(journal::format_time(e.time));
         });
         if let Some(b) = &e.local_backup {
-            ui.horizontal(|ui| {
-                // The same server, connected now?
-                let live = sessions.iter().find(|s| {
+            let mut other = None;
+            ui.horizontal_wrapped(|ui| {
+                // The same server, connected now? By the connection's name
+                // first: two sites may use the same private address.
+                let same = |s: &&Session| {
                     s.state == ConnState::Connected
                         && s.profile.host == e.host
                         && s.profile.port == e.port
                         && s.profile.user == e.user
-                });
+                };
+                let named = sessions.iter().filter(same).find(|s| s.profile.display_name() == e.connection);
+                let live = named.or_else(|| sessions.iter().find(same));
+                other = live.filter(|_| named.is_none()).map(|s| s.profile.display_name());
+                let to = live.map(|s| format!(" to {}", s.profile.display_name())).unwrap_or_default();
+                let on = live.map(|s| format!(" on {}", s.profile.display_name())).unwrap_or_default();
                 let first = format!("Connect to {} first", e.connection);
                 let r = ui
-                    .add_enabled(live.is_some(), egui::Button::new("Restore the version before this save…"))
+                    .add_enabled(
+                        live.is_some(),
+                        egui::Button::new(format!("Restore the version before this save{to}…")),
+                    )
                     .on_hover_text("Opens it in the editor. Nothing is written until you review and save it.")
                     .on_disabled_hover_text(&first);
                 if r.clicked()
@@ -183,7 +193,7 @@ impl JournalWindow {
                     asked = Some(Asked::Restore { session: s.id, path: e.path.clone(), backup: b.clone() });
                 }
                 let r = ui
-                    .add_enabled(live.is_some(), egui::Button::new("Compare it with the server now"))
+                    .add_enabled(live.is_some(), egui::Button::new(format!("Compare it with the file{on} now")))
                     .on_disabled_hover_text(&first);
                 if r.clicked()
                     && let Some(s) = live
@@ -196,6 +206,13 @@ impl JournalWindow {
                 ui.add(egui::Label::new(RichText::new(b.display().to_string()).monospace().weak()).truncate())
                     .on_hover_text("The file as it was before this save");
             });
+            if let Some(name) = other {
+                let was = &e.connection;
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("⚠ This was saved through “{was}”. “{name}” has the same address; check that it is the same server."),
+                );
+            }
         }
         if let Some(b) = &e.remote_backup {
             ui.horizontal(|ui| {

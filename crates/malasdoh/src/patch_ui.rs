@@ -52,7 +52,7 @@ pub struct PatchWindow {
     pub busy: bool,
     pub checked: Option<Result<Vec<FileCheck>, String>>,
     /// Per file, after applying: what happened.
-    pub applied: Vec<(String, Result<String, String>)>,
+    pub applied: Vec<(String, Result<crate::editor::SaveNote, String>)>,
     expanded: Option<usize>,
     error: Option<String>,
 }
@@ -86,7 +86,12 @@ pub fn remote_path(base: &str, patch_path: &str, strip: usize) -> String {
 
 impl PatchWindow {
     pub fn show(&mut self, dir: &str, root: bool) {
-        if !self.open {
+        // A check still running keeps the folder it is for.
+        if !self.open && !self.busy {
+            if (self.base.as_str(), self.sudo) != (dir, root) {
+                self.checked = None;
+                self.applied.clear();
+            }
             self.base = dir.to_string();
             self.sudo = root;
         }
@@ -246,9 +251,11 @@ impl PatchWindow {
                             ui.colored_label(color, text);
                             if let Some((_, r)) = self.applied.iter().find(|(p, _)| *p == f.remote) {
                                 match r {
-                                    Ok(m) => ui.colored_label(ok, format!("✔ {m}")),
-                                    Err(m) => ui.colored_label(err, format!("✖ {m}")),
-                                };
+                                    Ok(m) => m.label(ui),
+                                    Err(m) => {
+                                        ui.colored_label(err, format!("✖ {m}"));
+                                    }
+                                }
                             }
                         });
                         if self.expanded == Some(i) {
@@ -284,6 +291,22 @@ impl PatchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_is_only_for_the_folder_it_was_made_in() {
+        let mut w = PatchWindow::default();
+        w.show("/srv/app", false);
+        w.checked = Some(Ok(Vec::new()));
+        w.open = false;
+        w.show("/srv/app", false);
+        assert!(w.checked.is_some());
+        for (dir, root) in [("/srv/other", false), ("/srv/other", true)] {
+            w.checked = Some(Ok(Vec::new()));
+            w.open = false;
+            w.show(dir, root);
+            assert!(w.checked.is_none(), "{dir} {root}");
+        }
+    }
 
     #[test]
     fn where_patch_paths_land() {

@@ -26,7 +26,7 @@ use crate::bridge::{Events, SessionId, UiPrompter};
 use crate::browser::{self, Browser};
 use crate::compare::{CompareRequest, Side};
 use crate::dlg::count;
-use crate::editor::{Editor, EditorAction, Place, Saved, State as EditorState, Trouble, TroubleKind};
+use crate::editor::{Editor, EditorAction, Place, SaveNote, Saved, State as EditorState, Trouble, TroubleKind};
 use crate::find_ui::{FindAction, FindWindow};
 use crate::forwards::{ForwardMsg, Forwards};
 use crate::identity::Who;
@@ -117,7 +117,7 @@ pub enum SessionMsg {
     Notice(String, bool),
     RootFs(Result<RemoteFs, String>),
     PatchChecked(Result<Vec<crate::patch_ui::FileCheck>, String>),
-    PatchApplied(Vec<(String, Result<String, String>)>),
+    PatchApplied(Vec<(String, Result<SaveNote, String>)>),
     LogData {
         id: u64,
         data: Vec<u8>,
@@ -242,7 +242,18 @@ pub enum SaveFailure {
 #[derive(Clone)]
 pub enum AfterSudo {
     Open(String),
-    Save(u64),
+    Save {
+        editor: u64,
+        force: bool,
+        check: bool,
+    },
+    Reload(u64),
+    LookAgain(u64),
+    PutBack(u64),
+    RestoreBackup {
+        path: String,
+        backup: PathBuf,
+    },
     /// A file operation command, and what to say when it worked.
     Run {
         cmd: String,
@@ -259,6 +270,23 @@ pub enum AfterSudo {
         strip: usize,
     },
     PatchApply,
+}
+
+impl AfterSudo {
+    /// The open file it is for.
+    fn editor(&self) -> Option<u64> {
+        match self {
+            Self::Save { editor: id, .. } | Self::Reload(id) | Self::LookAgain(id) | Self::PutBack(id) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
+/// Where a connection leads: the servers on the way and how the first is
+/// reached. Two with the same address can be different servers behind
+/// different jump hosts.
+fn destination(chain: &[Profile]) -> Vec<(&str, u16, &str, &malasdoh_core::proxy::Proxy)> {
+    chain.iter().map(|p| (p.host.as_str(), p.port, p.user.as_str(), &p.proxy)).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +353,8 @@ struct ExternalEdit {
     session: EditSession,
     access: Access,
     mtime: Option<SystemTime>,
+    /// The connection goes to another server since.
+    moved: bool,
 }
 
 /// On a narrow screen (a phone), the parts shown side by side on a wide one
@@ -601,8 +631,59 @@ impl Session {
             self.forwards = Forwards::new(&profile.forwards);
         }
         self.browser.bookmarks = profile.bookmarks.clone();
-        self.profile = profile;
-        self.chain = chain;
+        let was = std::mem::replace(&mut self.profile, profile);
+        let old = std::mem::replace(&mut self.chain, chain);
+        if destination(&old) != destination(&self.chain) {
+            self.leave_server(&was);
+        }
+    }
+
+    /// The connection goes to another server than before: nothing that was
+    /// for the old one (its root password, transfers, checked plans) may
+    /// reach the new one. Open files stay, and say where they are from.
+    fn leave_server(&mut self, was: &Profile) {
+        self.forget_sudo();
+        self.browser.transfers.abandon();
+        self.reviews.clear();
+        self.upload_backups.clear();
+        self.backups_view = None;
+        self.sync = SyncWindow::default();
+        self.patch = Default::default();
+        self.find = Default::default();
+        self.multiplexer = None;
+        self.multiplexer_asked = false;
+        self.lasting_list = None;
+        for x in &mut self.externals {
+            x.moved = true;
+        }
+        let (was, now) = (crate::identity::Who::of(was).address, crate::identity::Who::of(&self.profile).address);
+        for ed in &mut self.editors {
+            // Which version the old server was left with is not to be
+            // settled, or put right, on this one.
+            ed.trouble = None;
+            ed.saved = None;
+            ed.moved = true;
+            if !matches!(ed.state, EditorState::Busy(_)) {
+                ed.state = EditorState::Ready;
+            }
+            ed.message = Some((
+                format!(
+                    "Opened from {was}, and this connection now goes to {now}. Saving writes to {now}, after a review."
+                ),
+                true,
+            ));
+        }
+    }
+
+    /// Ask for the sudo password again when it is next needed.
+    fn forget_sudo(&mut self) {
+        self.sudo = None;
+        let editors = self.editors.iter_mut().map(|e| &mut e.access);
+        for a in editors.chain(self.externals.iter_mut().map(|x| &mut x.access)) {
+            if let Access::Sudo { password } = a {
+                *password = None;
+            }
+        }
     }
 
     pub fn connect(&mut self, shared: &Shared) {
@@ -680,6 +761,7 @@ impl Session {
         self.fs = None;
         self.fs_user = None;
         self.browser.root = false;
+        self.forget_sudo();
         for t in &mut self.terms {
             t.tx = None;
         }
@@ -1185,12 +1267,14 @@ impl Session {
                     let id = open.unwrap_or_else(|| {
                         let id = self.next();
                         let check = find_rule(&settings.validation_rules, &session.path).cloned();
-                        self.editors.push(Editor::new(id, session, access, check));
+                        self.editors.push(Editor::new(id, session.clone(), access.clone(), check));
                         id
                     });
                     self.active = Some(Pane::Editor(id));
                     let Some(ed) = self.editors.iter_mut().find(|e| e.id == id) else { return };
-                    ed.replace_text(restore.unwrap_or_default());
+                    // Against the version just read, not the one it was opened with.
+                    ed.replace(session, restore.unwrap_or_default());
+                    ed.access = access;
                     // Review is forced here: restoring is exactly when you want to see what changes.
                     if ed.is_modified() {
                         ed.message = Some(("The backup is in the editor. Save it to restore the file.".into(), false));
@@ -1201,8 +1285,9 @@ impl Session {
                 }
                 Ok((session, access)) => {
                     if let Some(editor) = reload.and_then(|id| self.editors.iter_mut().find(|e| e.id == id)) {
-                        editor.replace_text(session.base_text.clone());
-                        editor.session = session;
+                        let text = session.base_text.clone();
+                        editor.replace(session, text);
+                        editor.moved = false;
                         editor.access = access;
                         editor.state = EditorState::Ready;
                         editor.saved = None;
@@ -1242,7 +1327,7 @@ impl Session {
                             shared.drafts.remove(self.profile.id, &ed.session.path, ed.access.is_sudo());
                         }
                         ed.trouble = None;
-                        ed.discarded = None;
+                        ed.moved = false;
                         ed.message = None;
                         let saved = Saved::new(report, &server);
                         // Stays open if there is something to read about it.
@@ -1411,7 +1496,7 @@ impl Session {
                     );
                 }
                 self.externals.retain(|x| x.session.path != session.path);
-                self.externals.push(ExternalEdit { local, session, access, mtime });
+                self.externals.push(ExternalEdit { local, session, access, mtime, moved: false });
             }
             SessionMsg::SudoReady { password, warning, then } => match password {
                 Ok(password) => {
@@ -1430,17 +1515,22 @@ impl Session {
                             self.patch_check(text, base, strip, true, shared)
                         }
                         AfterSudo::PatchApply => self.patch_apply(shared, settings),
-                        AfterSudo::Save(id) => {
-                            let access = self.sudo.clone().unwrap();
-                            if let Some(ed) = self.editors.iter_mut().find(|e| e.id == id) {
-                                ed.access = access;
+                        AfterSudo::Save { editor, force, check } => {
+                            if let (Some(a), Some(ed)) =
+                                (self.sudo.clone(), self.editors.iter_mut().find(|e| e.id == editor))
+                            {
+                                ed.access = a;
                             }
-                            self.save_editor(id, false, true, shared, settings);
+                            self.save_editor(editor, force, check, shared, settings);
                         }
+                        AfterSudo::Reload(id) => self.reload_editor(id, shared),
+                        AfterSudo::LookAgain(id) => self.look_again(id, shared),
+                        AfterSudo::PutBack(id) => self.put_back(id, shared),
+                        AfterSudo::RestoreBackup { path, backup } => self.restore_backup(path, backup, shared),
                     }
                 }
                 Err(e) => {
-                    if let AfterSudo::Save(id) = then
+                    if let Some(id) = then.editor()
                         && let Some(ed) = self.editors.iter_mut().find(|e| e.id == id)
                     {
                         ed.state = EditorState::Ready;
@@ -1662,11 +1752,9 @@ impl Session {
         };
         // As root when the file is open as root, or while browsing as root.
         let open = self.editors.iter().find(|e| e.session.path == path).map(|e| e.access.clone());
-        let access = match (open, &self.sudo) {
-            (Some(a), _) => a,
-            (None, Some(a)) if self.browser.root => a.clone(),
-            _ => Access::Sftp,
-        };
+        let sudo = open.map_or(self.browser.root, |a| a.is_sudo());
+        let then = AfterSudo::RestoreBackup { path: path.clone(), backup };
+        let Some(access) = self.access_for(sudo, then, shared) else { return };
         let Some(io) = self.io(access.clone()) else { return self.notify("Not connected", true) };
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
@@ -1677,7 +1765,8 @@ impl Session {
 
     fn reload_editor(&mut self, editor: u64, shared: &Shared) {
         let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
-        let (path, access) = (ed.session.path.clone(), ed.access.clone());
+        let (path, sudo) = (ed.session.path.clone(), ed.access.is_sudo());
+        let Some(access) = self.access_for(sudo, AfterSudo::Reload(editor), shared) else { return };
         let Some(io) = self.io(access.clone()) else { return self.editor_offline(editor) };
         self.editor_busy(editor, "Loading again…");
         let (events, id) = (shared.events.clone(), self.id);
@@ -1706,7 +1795,9 @@ impl Session {
         let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
         let mut session = ed.session.clone();
         let text = ed.trouble.as_ref().map_or_else(|| ed.text.clone(), |t| t.text.clone());
-        let Some(io) = self.io(ed.access.clone()) else { return self.editor_offline(editor) };
+        let sudo = ed.access.is_sudo();
+        let Some(access) = self.access_for(sudo, AfterSudo::LookAgain(editor), shared) else { return };
+        let Some(io) = self.io(access) else { return self.editor_offline(editor) };
         self.editor_busy(editor, "Looking at the server…");
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
@@ -1721,7 +1812,9 @@ impl Session {
         let Some(ed) = self.editors.iter().find(|e| e.id == editor) else { return };
         let Some(backup) = ed.trouble.as_ref().and_then(|t| t.backup.clone()) else { return };
         let mut session = ed.session.clone();
-        let Some(io) = self.io(ed.access.clone()) else { return self.editor_offline(editor) };
+        let sudo = ed.access.is_sudo();
+        let Some(access) = self.access_for(sudo, AfterSudo::PutBack(editor), shared) else { return };
+        let Some(io) = self.io(access) else { return self.editor_offline(editor) };
         self.editor_busy(editor, "Putting the original back…");
         let root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
         let (events, id) = (shared.events.clone(), self.id);
@@ -1760,15 +1853,17 @@ impl Session {
     fn save_editor(&mut self, editor: u64, force: bool, check: bool, shared: &Shared, _settings: &Settings) {
         let backup_root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
         let remote_backup = self.profile.remote_backup;
-        let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else { return };
-        let Some(io) = (match (&self.fs, &self.conn) {
-            (Some(fs), Some(conn)) => Some(RemoteIo { fs: fs.clone(), conn: conn.clone(), access: ed.access.clone() }),
-            _ => None,
-        }) else {
-            ed.message = Some(("Not connected — reconnect, then save again. Your changes are kept.".into(), true));
-            ed.state = EditorState::Ready;
-            return;
+        let Some(sudo) = self.editors.iter().find(|e| e.id == editor).map(|e| e.access.is_sudo()) else { return };
+        if self.conn.is_none() || self.fs.is_none() {
+            return self.editor_offline(editor);
+        }
+        // The password is forgotten on disconnecting: asked again here.
+        let Some(access) = self.access_for(sudo, AfterSudo::Save { editor, force, check }, shared) else {
+            return self.editor_busy(editor, "Checking sudo…");
         };
+        let Some(io) = self.io(access.clone()) else { return self.editor_offline(editor) };
+        let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) else { return };
+        ed.access = access;
         ed.state = EditorState::Busy(format!("Saving to {}…", self.profile.display_name()));
         let mut session = ed.session.clone();
         let text = ed.text.clone();
@@ -1834,7 +1929,11 @@ impl Session {
 
     /// Check sudo works, with a saved password or by asking if it needs one.
     fn ensure_sudo(&mut self, then: AfterSudo, shared: &Shared) {
-        let Some(conn) = self.conn.clone() else { return };
+        let Some(conn) = self.conn.clone() else {
+            // Answered all the same: something may be waiting for it.
+            let password = Err("not connected".to_string());
+            return shared.events.session(self.id, SessionMsg::SudoReady { password, warning: None, then });
+        };
         let (events, id, profile, secrets) =
             (shared.events.clone(), self.id, self.profile.clone(), shared.secrets.clone());
         shared.rt.spawn(async move {
@@ -2226,7 +2325,7 @@ impl Session {
                         }
                         self.save_editor(editor, false, true, shared, settings);
                     }
-                    None => self.ensure_sudo(AfterSudo::Save(editor), shared),
+                    None => self.ensure_sudo(AfterSudo::Save { editor, force: false, check: true }, shared),
                 }
             }
         }
@@ -2243,10 +2342,10 @@ impl Session {
             let mtime = std::fs::metadata(&x.local).and_then(|m| m.modified()).ok();
             if mtime.is_some() && mtime != x.mtime {
                 x.mtime = mtime;
-                changed.push((x.local.clone(), x.session.clone(), x.access.clone()));
+                changed.push((x.local.clone(), x.session.clone(), x.access.clone(), x.moved));
             }
         }
-        for (local, session, access) in changed {
+        for (local, session, access, moved) in changed {
             let Ok(bytes) = std::fs::read(&local) else { continue };
             let text = match text::decode(&bytes) {
                 Ok((t, _)) => t,
@@ -2262,6 +2361,7 @@ impl Session {
                     let check = find_rule(&settings.validation_rules, &session.path).cloned();
                     let mut ed = Editor::new(id, session, access, check);
                     ed.external = Some(local.clone());
+                    ed.moved = moved;
                     self.editors.push(ed);
                     id
                 }
@@ -2365,6 +2465,7 @@ impl Session {
         shared.rt.spawn(async move {
             let mut results = Vec::new();
             for ((path, session, text), entry) in jobs.into_iter().zip(entries) {
+                let server = entry.connection.clone();
                 let outcome = match session {
                     Some(mut session) => {
                         let opts = SaveOptions {
@@ -2377,10 +2478,7 @@ impl Session {
                         if let Some(r) = journal::entry_for(entry, &saved, &session.base_text, &text) {
                             let _ = journal.append(&r);
                         }
-                        saved.map(|rep| match rep.check {
-                            Some(c) => format!("saved, {} check done", c.rule),
-                            None => "saved".to_string(),
-                        })
+                        saved.map(|rep| SaveNote::new(rep, &server))
                     }
                     None => {
                         let bytes = text.as_bytes();
@@ -2389,7 +2487,7 @@ impl Session {
                             let e = journal::Entry { time: journal::now(), ..entry }.with_change("", &text);
                             let _ = journal.append(&e);
                         }
-                        made.map(|_| "created".to_string())
+                        made.map(|_| SaveNote::created())
                     }
                 };
                 let failed = outcome.is_err();
@@ -2630,8 +2728,27 @@ impl Session {
         }
     }
 
+    /// The keyboard goes from the terminal or file to the server's files, to
+    /// this computer's if shown, and back.
+    pub fn next_list(&mut self, ctx: &egui::Context) {
+        let next = match self.focused_list() {
+            None => Some(List::Server),
+            Some(List::Server) => self.local.is_some().then_some(List::Local),
+            Some(List::Local) => None,
+        };
+        if !next.is_some_and(|l| self.focus_list(ctx, l)) {
+            self.focus_active();
+        }
+    }
+
     /// Give the keyboard to a file list, if it is still shown.
-    pub fn focus_list(&mut self, list: List) -> bool {
+    pub fn focus_list(&mut self, ctx: &egui::Context, list: List) -> bool {
+        // From the terminal or a text box, which would keep it.
+        ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+        self.browser.drop_keyboard();
+        if let Some(l) = &mut self.local {
+            l.drop_keyboard();
+        }
         match (list, &mut self.local) {
             (List::Server, _) => self.browser.take_keyboard(),
             (List::Local, Some(l)) => l.take_keyboard(),

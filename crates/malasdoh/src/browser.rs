@@ -212,6 +212,10 @@ impl Browser {
         self.sel.focused = true;
     }
 
+    pub fn drop_keyboard(&mut self) {
+        self.sel.focused = false;
+    }
+
     pub fn new(session: crate::bridge::SessionId) -> Self {
         Self { session, ..Default::default() }
     }

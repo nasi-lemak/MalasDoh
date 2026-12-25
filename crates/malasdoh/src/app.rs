@@ -2429,7 +2429,7 @@ impl App {
                 && s.focused_list().is_none()
                 // To the list a dialog about a file was opened from, not to a
                 // terminal: what is typed next is not meant for that.
-                && !list.is_some_and(|(id, l)| id == s.id && s.focus_list(l))
+                && !list.is_some_and(|(id, l)| id == s.id && s.focus_list(&ctx, l))
             {
                 s.focus_active();
             }

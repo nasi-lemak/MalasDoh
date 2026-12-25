@@ -125,6 +125,10 @@ impl LocalBrowser {
         self.sel.focused = true;
     }
 
+    pub fn drop_keyboard(&mut self) {
+        self.sel.focused = false;
+    }
+
     pub fn new(start: Option<PathBuf>) -> Self {
         let path = start.filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut b = Self {
@@ -507,6 +511,13 @@ impl LocalBrowser {
                     && (filter.is_empty() || e.name.to_lowercase().contains(&filter))
             })
             .collect();
+        // As in the server's list: only what is in view stays selected, so
+        // Upload and Delete never reach files the filter hides.
+        if !self.sel.selected.is_empty() {
+            let shown: std::collections::HashSet<&Path> =
+                visible.iter().map(|&i| self.entries[i].path.as_path()).collect();
+            self.sel.retain(|p| shown.contains(p.as_path()));
+        }
         // Rows a finger can hit on a touch screen.
         let pad = if crate::look::is_touch(ui.ctx()) { 18.0 } else { 4.0 };
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + pad;

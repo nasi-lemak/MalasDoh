@@ -54,8 +54,9 @@ pub struct MultiRun {
     /// What the results below are of: retrying repeats this, whatever has
     /// been typed since.
     ran: (String, bool),
-    /// Asking before a run on production servers.
-    confirm: bool,
+    /// Asking before a run on production servers: all of the picked ones, or
+    /// those of the results that failed.
+    confirm: Option<Option<Vec<usize>>>,
 }
 
 impl Default for MultiRun {
@@ -74,7 +75,7 @@ impl Default for MultiRun {
             only_problems: false,
             filter: String::new(),
             ran: Default::default(),
-            confirm: false,
+            confirm: None,
         }
     }
 }
@@ -232,7 +233,7 @@ impl MultiRun {
                         if ui.add_enabled(can, crate::look::primary(ui, label)).clicked() {
                             // Asked only where a slip costs most.
                             if picked.iter().any(Who::is_production) {
-                                self.confirm = true;
+                                self.confirm = Some(None);
                             } else {
                                 start = true;
                             }
@@ -262,7 +263,11 @@ impl MultiRun {
                                 .on_hover_text(format!("Repeats, on those only:\n{}", self.ran.0))
                                 .clicked()
                         {
-                            retry = Some(failed);
+                            if failed.iter().any(|&i| self.runs[i].who.is_production()) {
+                                self.confirm = Some(Some(failed));
+                            } else {
+                                retry = Some(failed);
+                            }
                         }
                         ui.checkbox(&mut self.only_problems, "Only show problems");
                         if !self.runs.is_empty() && ui.button("Copy all output").clicked() {
@@ -276,8 +281,13 @@ impl MultiRun {
                     }
                 });
             });
-        if self.confirm {
-            self.confirm_ui(ctx, profiles, &mut start);
+        if let Some(only) = self.confirm.clone() {
+            if self.confirm_ui(ctx, profiles, only.as_deref()) {
+                match only {
+                    Some(list) => retry = Some(list),
+                    None => start = true,
+                }
+            }
         } else if crate::dlg::closes(ctx, &shown) {
             open = false;
         }
@@ -289,8 +299,19 @@ impl MultiRun {
         }
     }
 
-    fn confirm_ui(&mut self, ctx: &egui::Context, profiles: &ProfileStore, start: &mut bool) {
-        let mut servers: Vec<Who> = self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of).collect();
+    /// True once the run is agreed to. `only`: again, on those results.
+    fn confirm_ui(&mut self, ctx: &egui::Context, profiles: &ProfileStore, only: Option<&[usize]>) -> bool {
+        let mut go = false;
+        let (mut servers, command, as_root): (Vec<Who>, _, _) = match only {
+            Some(list) => {
+                let who = list.iter().filter_map(|&i| self.runs.get(i)).map(|r| r.who.clone());
+                (who.collect(), self.ran.0.clone(), self.ran.1)
+            }
+            None => {
+                let who = self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of);
+                (who.collect(), self.command.clone(), self.as_root)
+            }
+        };
         // Production first: they are why it asks.
         servers.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
         egui::Modal::new("multi-run-confirm".into()).show(ctx, |ui| {
@@ -298,30 +319,35 @@ impl MultiRun {
             ui.set_max_width(crate::dlg::at_most(ui, 560.0));
             let production = servers.iter().filter(|w| w.is_production()).count();
             let all = count(servers.len(), "server");
+            let run = if only.is_some() { "Run again" } else { "Run" };
             ui.heading(if production == servers.len() {
-                format!("Run on {}?", count(production, "production server"))
+                format!("{run} on {}?", count(production, "production server"))
             } else {
-                format!("Run on {all}, {production} of them production?")
+                format!("{run} on {all}, {production} of them production?")
             });
-            let root = if self.as_root { "As root:" } else { "The command:" };
+            if only.is_some() {
+                ui.label("It failed there, but part of it may have run. After a time-out it may still be running.");
+            }
+            let root = if as_root { "As root:" } else { "The command:" };
             ui.label(RichText::new(root).weak());
             egui::ScrollArea::vertical().id_salt("run-command").max_height(120.0).show(ui, |ui| {
-                ui.label(RichText::new(self.command.trim()).monospace());
+                ui.label(RichText::new(command.trim()).monospace());
             });
             ui.separator();
             server_list(ui, &servers);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 // Not with Enter.
-                if ui.add(crate::look::danger(ui, format!("Run on {}", count(servers.len(), "server")))).clicked() {
-                    self.confirm = false;
-                    *start = true;
+                if ui.add(crate::look::danger(ui, format!("{run} on {}", count(servers.len(), "server")))).clicked() {
+                    self.confirm = None;
+                    go = true;
                 }
                 if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {
-                    self.confirm = false;
+                    self.confirm = None;
                 }
             });
         });
+        go
     }
 
     fn results_ui(&mut self, ui: &mut egui::Ui) {

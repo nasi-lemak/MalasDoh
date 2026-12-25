@@ -4,20 +4,28 @@
 
 use egui::{Key, Modifiers};
 
+/// Is a dialog open in front of this one? Keys are for the one in front: a
+/// password typed there must not press Save in the one behind.
+fn covered(ctx: &egui::Context, layer: egui::LayerId) -> bool {
+    ctx.memory(|m| m.top_modal_layer()).is_some_and(|top| top != layer)
+}
+
 /// Enter (or Ctrl+Enter) for the dialog's main button. Not while a
-/// drop-down is open, where Enter picks an item. With `multiline`, the
+/// drop-down is open, where Enter picks an item, or behind another dialog. With `multiline`, the
 /// dialog has a multi-line text box where Enter types a new line, so only
 /// Ctrl+Enter counts.
 pub fn enter(ui: &egui::Ui, multiline: bool) -> bool {
     !egui::Popup::is_any_open(ui.ctx())
+        && !covered(ui.ctx(), ui.layer_id())
         && ui.input_mut(|i| {
             i.consume_key(Modifiers::COMMAND, Key::Enter) || (!multiline && i.consume_key(Modifiers::NONE, Key::Enter))
         })
 }
 
-/// Escape to cancel; not while a drop-down is open (Escape closes that).
+/// Escape to cancel; not while a drop-down is open (Escape closes that), or
+/// behind another dialog.
 pub fn escape(ui: &egui::Ui) -> bool {
-    escape_ctx(ui.ctx())
+    !covered(ui.ctx(), ui.layer_id()) && escape_ctx(ui.ctx())
 }
 
 fn escape_ctx(ctx: &egui::Context) -> bool {
@@ -83,7 +91,8 @@ pub fn window_escape(ui: &egui::Ui) -> bool {
 /// window being used, and nothing inside it took the Escape already (a
 /// form it cancelled, a menu it closed).
 pub fn closes<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>) -> bool {
-    shown.as_ref().is_some_and(|s| ours(ctx, s.response.layer_id)) && escape_ctx(ctx)
+    shown.as_ref().is_some_and(|s| !covered(ctx, s.response.layer_id) && ours(ctx, s.response.layer_id))
+        && escape_ctx(ctx)
 }
 
 /// Put the keyboard in `field` once its window has opened, unless something
@@ -209,6 +218,20 @@ pub fn ago(t: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_go_to_the_dialog_in_front() {
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let mut got = (false, false);
+            let used = |ui: &egui::Ui| super::enter(ui, false) || super::escape(ui);
+            crate::testui::press(key, Default::default(), |ui| {
+                // The review is drawn first, the question over it.
+                egui::Modal::new("review".into()).show(ui.ctx(), |ui| got.0 |= used(ui));
+                egui::Modal::new("question".into()).show(ui.ctx(), |ui| got.1 |= used(ui));
+            });
+            assert_eq!(got, (false, true), "{key:?}");
+        }
+    }
+
     #[test]
     fn counts_and_ages_read_naturally() {
         use super::{ago, count};

@@ -134,25 +134,37 @@ pub trait FitScreen {
     fn fit_to_screen(self, ctx: &egui::Context) -> Self;
 }
 
+/// Where windows may be: below the bars, when there is room.
+fn window_room(ctx: &egui::Context) -> egui::Rect {
+    let mut room = ctx.content_rect();
+    let top: f32 = ctx.data(|d| d.get_temp(bars_id())).unwrap_or(28.0);
+    if room.height() - top > 300.0 {
+        room.min.y += top;
+    }
+    room
+}
+
+/// The middle of a new window's top edge.
+pub fn window_place(ctx: &egui::Context) -> egui::Pos2 {
+    let room = window_room(ctx);
+    room.center_top() + egui::vec2(0.0, (room.height() * 0.06).min(48.0))
+}
+
 impl FitScreen for egui::Window<'_> {
     fn fit_to_screen(self, ctx: &egui::Context) -> Self {
         if !narrow(ctx) {
-            let mut room = ctx.content_rect();
-            let top: f32 = ctx.data(|d| d.get_temp(bars_id())).unwrap_or(28.0);
-            if room.height() - top > 300.0 {
-                room.min.y += top;
-            }
-            return self.constrain_to(room);
+            // In the middle at first, not over the connections and files.
+            return self.constrain_to(window_room(ctx)).pivot(egui::Align2::CENTER_TOP).default_pos(window_place(ctx));
         }
         self.fixed_rect(ctx.content_rect().shrink(4.0)).collapsible(false).vscroll(true)
     }
 }
 
 /// Inside a modal dialog: no wider than the screen, so its text wraps on a
-/// phone.
+/// phone, nor than what reads well (a line or a text box would stretch it).
+/// One that shows a file or a diff sets a width of its own after this.
 pub fn fit_modal(ui: &mut egui::Ui) {
-    let room = ui.ctx().content_rect().width() - 40.0;
-    ui.set_max_width(room.max(200.0));
+    ui.set_max_width(at_most(ui, 600.0));
 }
 
 /// `width`, or less if the screen is narrower.

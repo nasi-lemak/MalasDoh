@@ -14,6 +14,10 @@ pub struct Selection<T> {
     cursor: Option<T>,
     /// The list was clicked last, so keys go to it.
     pub focused: bool,
+    /// A menu or a dialog was open at the start of this frame.
+    covered: bool,
+    /// A window is open in front of the list: Escape closes that first.
+    behind: bool,
     /// What was typed to jump to a name, and when.
     typed: String,
     typed_at: Option<Instant>,
@@ -29,6 +33,8 @@ impl<T> Default for Selection<T> {
             anchor: None,
             cursor: None,
             focused: false,
+            covered: false,
+            behind: false,
             typed: String::new(),
             typed_at: None,
             menu: None,
@@ -161,8 +167,10 @@ impl<T: Clone + PartialEq> Selection<T> {
         if ctx.memory(|m| m.focused().is_some() && m.top_modal_layer().is_none()) {
             self.focused = false;
         }
-        // Nor while a menu is open: its Escape closes it.
-        if !self.focused || egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some()) {
+        // Nor while a menu is open: its Escape closes it. Looked at before the
+        // list is drawn: a click on its menu closes that.
+        self.covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
+        if !self.focused || self.covered {
             return (None, None);
         }
         let mut act = None;
@@ -222,7 +230,7 @@ impl<T: Clone + PartialEq> Selection<T> {
                 scroll = self.move_to(order, at as isize, false);
             }
             // Esc clears; with nothing selected it is left for the window.
-            if !self.selected.is_empty() && i.consume_key(Modifiers::NONE, Key::Escape) {
+            if !self.selected.is_empty() && !self.behind && i.consume_key(Modifiers::NONE, Key::Escape) {
                 self.clear();
             }
             if crate::shortcut::consume(i, Modifiers::SHIFT, Key::F10)
@@ -329,8 +337,12 @@ impl<T: Clone + PartialEq> Selection<T> {
     /// clicks on a window lying over it.
     pub fn track_focus(&mut self, ui: &egui::Ui, list: egui::Rect) {
         let ctx = ui.ctx();
+        self.behind = ui.layer_id().order == egui::Order::Background && crate::dlg::any_window(ctx);
         let pressed = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
-        if let Some(p) = pressed {
+        // A press in a menu or a dialog leaves the keyboard here for after it.
+        if let Some(p) = pressed
+            && !self.covered
+        {
             self.focused = list.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == ui.layer_id());
         }
     }
@@ -349,7 +361,7 @@ impl<T: Clone + PartialEq> Selection<T> {
 
 /// The scroll offset that shows row `i` (of height `row_h`) in a view of
 /// height `view` now at `offset`; `None` when it is already in view.
-pub fn scroll_for(i: usize, row_h: f32, offset: f32, view: f32) -> Option<f32> {
+fn scroll_for(i: usize, row_h: f32, offset: f32, view: f32) -> Option<f32> {
     let top = i as f32 * row_h;
     if top < offset {
         Some(top)
@@ -360,9 +372,112 @@ pub fn scroll_for(i: usize, row_h: f32, offset: f32, view: f32) -> Option<f32> {
     }
 }
 
+/// A long list of rows of height `row_h`, brought to row `to` if there is
+/// one and it is out of view. `view` is where the list was left (its offset
+/// and height), and is kept up to date.
+pub fn rows(
+    ui: &mut egui::Ui,
+    mut area: egui::ScrollArea,
+    (row_h, count): (f32, usize),
+    to: Option<usize>,
+    view: &mut (f32, f32),
+    show: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>),
+) -> egui::Rect {
+    // From one row to the next is a row and the gap after it.
+    let pitch = row_h + ui.spacing().item_spacing.y;
+    if let Some(y) = to.and_then(|i| scroll_for(i, pitch, view.0, view.1)) {
+        area = area.vertical_scroll_offset(y);
+    }
+    let pane = area.show_rows(ui, row_h, count, show);
+    *view = (pane.state.offset.y, pane.inner_rect.height());
+    pane.inner_rect
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_in_a_dialog_leaves_the_list_the_keyboard() {
+        let ctx = egui::Context::default();
+        let mut s: Selection<&str> = Selection { focused: true, ..Default::default() };
+        let press = |x: f32| egui::Event::PointerButton {
+            pos: egui::pos2(x, 300.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        };
+        let frame = |s: &mut Selection<&str>, dialog: bool, x: f32| {
+            crate::testui::frame(&ctx, vec![egui::Event::PointerMoved(egui::pos2(x, 300.0)), press(x)], |ui| {
+                if dialog {
+                    egui::Modal::new("ask".into()).show(ui.ctx(), |ui| ui.label("Delete?"));
+                }
+                let list = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 600.0));
+                s.keys(ui.ctx(), &["a"], |x| x.to_string());
+                s.track_focus(ui, list);
+            });
+        };
+        crate::testui::frame(&ctx, vec![], |ui| {
+            egui::Modal::new("ask".into()).show(ui.ctx(), |ui| ui.label("Delete?"));
+        });
+        frame(&mut s, true, 400.0);
+        assert!(s.focused, "clicked in the dialog");
+        // The dialog is gone from the frame after.
+        crate::testui::frame(&ctx, vec![], |_| {});
+        frame(&mut s, false, 400.0);
+        assert!(!s.focused, "clicked beside the list");
+    }
+
+    #[test]
+    fn escape_closes_the_window_in_front_before_it_clears_the_selection() {
+        let ctx = egui::Context::default();
+        let mut s = Selection { focused: true, selected: vec!["a"], ..Default::default() };
+        let mut open = true;
+        // (Escape pressed, items still selected, window still open)
+        for (escape, left, still_open) in [
+            (false, 1, true),
+            (false, 1, true),
+            (true, 1, false),
+            (false, 1, false),
+            (false, 1, false),
+            (true, 0, false),
+        ] {
+            let press = crate::testui::key(egui::Key::Escape, Default::default());
+            let events = if escape { vec![press] } else { vec![] };
+            crate::testui::frame(&ctx, events, |ui| {
+                s.keys(ui.ctx(), &["a"], |x| x.to_string());
+                s.track_focus(ui, egui::Rect::NOTHING);
+                if open {
+                    let shown = egui::Window::new("Compare").show(ui.ctx(), |ui| ui.label("x"));
+                    open = !crate::dlg::closes(ui.ctx(), &shown);
+                }
+            });
+            assert_eq!((s.selected.len(), open), (left, still_open));
+        }
+    }
+
+    #[test]
+    fn the_row_gone_to_is_in_view_far_down_a_long_list() {
+        let ctx = egui::Context::default();
+        let mut view = (0.0, 0.0);
+        for to in [None, Some(500), Some(2999), Some(3), Some(40)] {
+            let mut seen = None;
+            crate::testui::frame(&ctx, vec![], |ui| {
+                let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                let mut at = None;
+                let pane = rows(ui, area, (18.0, 3000), to, &mut view, |ui, range| {
+                    for i in range {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, 18.0), egui::Sense::hover());
+                        if Some(i) == to {
+                            at = Some(rect);
+                        }
+                    }
+                });
+                seen = at.map(|r| pane.contains_rect(r));
+            });
+            assert_eq!(seen, to.map(|_| true), "row {to:?}");
+        }
+    }
 
     fn list() -> Vec<&'static str> {
         vec!["a", "b", "c", "d", "e"]

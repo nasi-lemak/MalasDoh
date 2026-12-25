@@ -286,6 +286,8 @@ impl Compares {
                 .default_size([900.0, 560.0])
                 .resizable(true)
                 .fit_to_screen(ctx)
+                // One opened after another does not hide it.
+                .default_pos(crate::dlg::window_place(ctx) + egui::Vec2::splat(24.0) * ((w.id - 1) % 5) as f32)
                 .show(ctx, |ui| {
                     if window_ui(ui, w) {
                         reload = Some(w.id);
@@ -316,7 +318,15 @@ impl Compares {
             crate::dlg::fit_modal(ui);
             ui.set_min_width(crate::dlg::at_most(ui, 520.0));
             ui.heading("Compare with…");
-            ui.monospace(p.left.label());
+            match sessions.iter().find(|s| s.id == p.session) {
+                Some(s) => {
+                    crate::identity::Who::of(&s.profile).line(ui);
+                    ui.monospace(&p.path);
+                }
+                None => {
+                    ui.monospace(p.left.label());
+                }
+            }
             ui.add_space(6.0);
 
             ui.radio_value(&mut p.mode, Mode::Server, "A file on a server");
@@ -436,14 +446,18 @@ fn window_ui(ui: &mut egui::Ui, w: &mut Window) -> bool {
     let mut reload = false;
     let sem = crate::look::sem(ui.ctx());
     let (remove, add) = (sem.bad, sem.good);
-    egui::Grid::new(("compare-sides", w.id)).num_columns(2).show(ui, |ui| {
-        for (sign, color, side) in [("-", remove, &w.left), ("+", add, &w.right)] {
-            ui.label(RichText::new(sign).monospace().color(color).strong());
-            ui.add(egui::Label::new(RichText::new(side.short_label()).monospace()).truncate())
-                .on_hover_text(side.label());
-            ui.end_row();
-        }
-    });
+    // The differences name both sides themselves.
+    let named = matches!(&w.state, State::Ready { diff, .. } if !diff.is_empty());
+    if !named {
+        egui::Grid::new(("compare-sides", w.id)).num_columns(2).show(ui, |ui| {
+            for (sign, color, side) in [("-", remove, &w.left), ("+", add, &w.right)] {
+                ui.label(RichText::new(sign).monospace().color(color).strong());
+                ui.add(egui::Label::new(RichText::new(side.short_label()).monospace()).truncate())
+                    .on_hover_text(side.label());
+                ui.end_row();
+            }
+        });
+    }
     let mut swap = false;
     let mut rebuild = false;
     ui.horizontal(|ui| {

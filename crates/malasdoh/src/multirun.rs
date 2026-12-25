@@ -188,88 +188,93 @@ impl MultiRun {
                 egui::Panel::left("multi-hosts").resizable(true).default_size(240.0).show(ui, |ui| {
                     host_picker(ui, profiles, &mut self.selected, &mut self.filter);
                 });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Command").strong());
-                    ui.menu_button("From snippet…", |ui| {
-                        if let Some((sn, _)) = snippets::menu(ui, snippets, false) {
-                            self.command = sn.command;
+                // Clear of the line beside the list.
+                let left = egui::Margin { left: 8, ..Default::default() };
+                egui::Frame::new().inner_margin(left).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Command").strong());
+                        ui.menu_button("From snippet…", |ui| {
+                            if let Some((sn, _)) = snippets::menu(ui, snippets, false) {
+                                self.command = sn.command;
+                            }
+                        });
+                    });
+                    let r = ui.add(
+                        egui::TextEdit::multiline(&mut self.command)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("uptime && df -h /"),
+                    );
+                    crate::dlg::first_field(ui, &r);
+                    let missing = snippets::placeholders(&self.command);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.as_root, "As root (sudo -n)").on_hover_text(
+                            "Needs passwordless sudo; servers that need a password fail instead of asking each time",
+                        );
+                        ui.label("Parallel");
+                        ui.add(egui::DragValue::new(&mut self.parallel).range(1..=64));
+                        ui.label("Timeout (s)");
+                        ui.add(egui::DragValue::new(&mut self.timeout_secs).range(5..=3600));
+                    });
+                    if !missing.is_empty() {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("Replace the placeholders first: {}", missing.join(", ")),
+                        );
+                    }
+                    let picked: Vec<Who> =
+                        self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of).collect();
+                    targets_line(ui, &picked);
+                    ui.horizontal(|ui| {
+                        let can = !busy && !picked.is_empty() && !self.command.trim().is_empty() && missing.is_empty();
+                        let label = format!("Run on {}", count(picked.len(), "server"));
+                        if ui.add_enabled(can, crate::look::primary(ui, label)).clicked() {
+                            // Asked only where a slip costs most.
+                            if picked.iter().any(Who::is_production) {
+                                self.confirm = true;
+                            } else {
+                                start = true;
+                            }
+                        }
+                        if busy
+                            && ui
+                                .button("Stop after these")
+                                .on_hover_text("Servers not started yet are left out. Commands already running finish.")
+                                .clicked()
+                        {
+                            self.stop.store(true, Ordering::Relaxed);
+                        }
+                        let failed: Vec<usize> = self
+                            .runs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| {
+                                matches!(r.state, HostState::Failed(..))
+                                    || matches!(&r.state, HostState::Done(o, _) if !o.success())
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !busy
+                            && !failed.is_empty()
+                            && ui
+                                .button(format!("Run again on the {} that failed", failed.len()))
+                                .on_hover_text(format!("Repeats, on those only:\n{}", self.ran.0))
+                                .clicked()
+                        {
+                            retry = Some(failed);
+                        }
+                        ui.checkbox(&mut self.only_problems, "Only show problems");
+                        if !self.runs.is_empty() && ui.button("Copy all output").clicked() {
+                            ui.ctx().copy_text(self.report());
                         }
                     });
-                });
-                let r = ui.add(
-                    egui::TextEdit::multiline(&mut self.command)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("uptime && df -h /"),
-                );
-                crate::dlg::first_field(ui, &r);
-                let missing = snippets::placeholders(&self.command);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.as_root, "As root (sudo -n)").on_hover_text(
-                        "Needs passwordless sudo; servers that need a password fail instead of asking each time",
-                    );
-                    ui.label("Parallel");
-                    ui.add(egui::DragValue::new(&mut self.parallel).range(1..=64));
-                    ui.label("Timeout (s)");
-                    ui.add(egui::DragValue::new(&mut self.timeout_secs).range(5..=3600));
-                });
-                if !missing.is_empty() {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("Replace the placeholders first: {}", missing.join(", ")),
-                    );
-                }
-                let picked: Vec<Who> = self.selected.iter().filter_map(|id| profiles.get(*id)).map(Who::of).collect();
-                targets_line(ui, &picked);
-                ui.horizontal(|ui| {
-                    let can = !busy && !picked.is_empty() && !self.command.trim().is_empty() && missing.is_empty();
-                    let label = format!("Run on {}", count(picked.len(), "server"));
-                    if ui.add_enabled(can, crate::look::primary(ui, label)).clicked() {
-                        // Asked only where a slip costs most.
-                        if picked.iter().any(Who::is_production) {
-                            self.confirm = true;
-                        } else {
-                            start = true;
-                        }
-                    }
-                    if busy
-                        && ui
-                            .button("Stop after these")
-                            .on_hover_text("Servers not started yet are left out. Commands already running finish.")
-                            .clicked()
-                    {
-                        self.stop.store(true, Ordering::Relaxed);
-                    }
-                    let failed: Vec<usize> = self
-                        .runs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| {
-                            matches!(r.state, HostState::Failed(..))
-                                || matches!(&r.state, HostState::Done(o, _) if !o.success())
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    if !busy
-                        && !failed.is_empty()
-                        && ui
-                            .button(format!("Run again on the {} that failed", failed.len()))
-                            .on_hover_text(format!("Repeats, on those only:\n{}", self.ran.0))
-                            .clicked()
-                    {
-                        retry = Some(failed);
-                    }
-                    ui.checkbox(&mut self.only_problems, "Only show problems");
-                    if !self.runs.is_empty() && ui.button("Copy all output").clicked() {
-                        ui.ctx().copy_text(self.report());
+                    ui.separator();
+                    self.results_ui(ui);
+                    if busy {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
                     }
                 });
-                ui.separator();
-                self.results_ui(ui);
-                if busy {
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                }
             });
         if self.confirm {
             self.confirm_ui(ctx, profiles, &mut start);
@@ -304,17 +309,7 @@ impl MultiRun {
                 ui.label(RichText::new(self.command.trim()).monospace());
             });
             ui.separator();
-            egui::ScrollArea::vertical().id_salt("run-servers").max_height(200.0).show(ui, |ui| {
-                for w in &servers {
-                    ui.horizontal(|ui| {
-                        if let Some(e) = &w.env {
-                            identity::small_badge(ui, e);
-                        }
-                        ui.label(&w.name);
-                        ui.label(RichText::new(&w.address).weak());
-                    });
-                }
-            });
+            server_list(ui, &servers);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 // Not with Enter.
@@ -463,6 +458,21 @@ fn tick(selected: &mut BTreeSet<ProfileId>, id: ProfileId, on: bool) {
     }
 }
 
+/// Each server that a change to many reaches, for the question before it.
+pub fn server_list(ui: &mut egui::Ui, servers: &[Who]) {
+    egui::ScrollArea::vertical().id_salt("many-servers").max_height(200.0).show(ui, |ui| {
+        for w in servers {
+            ui.horizontal(|ui| {
+                if let Some(e) = &w.env {
+                    identity::small_badge(ui, e);
+                }
+                ui.label(&w.name);
+                ui.label(RichText::new(&w.address).weak());
+            });
+        }
+    });
+}
+
 /// "On web-1, web-2 and 3 more", with how many are production.
 pub fn targets_line(ui: &mut egui::Ui, servers: &[Who]) {
     if servers.is_empty() {
@@ -523,12 +533,14 @@ pub fn host_picker(
         .groups()
         .into_iter()
         .map(|group| {
-            let members: Vec<&Profile> = profiles
+            let mut members: Vec<&Profile> = profiles
                 .profiles
                 .iter()
                 .filter(|p| p.group.trim() == group && p.rdp.is_none())
                 .filter(|p| shows(p, filter))
                 .collect();
+            // In the order of the connection list.
+            members.sort_by_key(|p| p.display_name().to_lowercase());
             (group, members)
         })
         .filter(|(_, m)| !m.is_empty())

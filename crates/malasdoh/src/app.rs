@@ -651,6 +651,18 @@ impl App {
                 }
                 EventKind::Question(q) => s.questions.push_back(q),
                 EventKind::Session(msg) => {
+                    // Copied from another server's tab, which is likely still
+                    // the one shown. A failure is not hidden by a later success.
+                    if let crate::session::SessionMsg::TransferDone { result, .. } = &msg {
+                        let on = s.profile.display_name();
+                        match result {
+                            Ok(done) if self.toast.as_ref().is_none_or(|t| !t.1) => {
+                                self.toast = Some((format!("{on}: {done}"), false, Instant::now()));
+                            }
+                            Ok(_) => {}
+                            Err(e) => self.toast = Some((format!("{on}: {e}"), true, Instant::now())),
+                        }
+                    }
                     s.handle(msg, &self.shared, &self.settings);
                     if std::mem::take(&mut s.just_connected) {
                         let profile = s.profile.clone();
@@ -1511,6 +1523,13 @@ impl App {
             .map(|s| (s.id, Who::of(&s.profile), s.browser.path.clone()))
             .collect();
         let from = self.sessions.iter().find(|s| s.id == c.from).map(|s| Who::of(&s.profile)).unwrap_or_default();
+        // The only one there is needs no choosing.
+        if c.to.is_none()
+            && let [(id, _, dir)] = targets.as_slice()
+        {
+            c.to = Some(*id);
+            c.dest = dir.clone();
+        }
         let mut result = None;
         egui::Modal::new("cross-copy".into()).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
@@ -1584,6 +1603,9 @@ impl App {
         let replace = c.replace;
         let tmp_root = self.shared.paths.edit_cache_dir();
         let events = self.shared.events.clone();
+        // The tab shown stays: what is typed next is for that server.
+        let what = crate::dlg::count(c.paths.len(), "item");
+        let note = format!("Copying {what} to {}. Progress is in its tab.", dst.profile.display_name());
         for p in c.paths {
             let name = malasdoh_core::sftp::file_name(&p);
             let label = format!("Copy {name} from {src_name} to {}:{dest}", dst.profile.display_name());
@@ -1599,7 +1621,7 @@ impl App {
                 let result = async {
                     let target = malasdoh_core::sftp::join(&dest, malasdoh_core::sftp::file_name(&p));
                     if !replace && dst_fs.exists(&target).await? {
-                        anyhow::bail!("{target} already exists (tick \"Replace\" to overwrite it)");
+                        anyhow::bail!("Not copied: {target} already exists. To overwrite it, copy again with \"Replace items that already exist there\".");
                     }
                     malasdoh_core::paths::create_private_dir(&tmp)?;
                     let local = src_fs.download(&p, &tmp, &progress).await?;
@@ -1614,7 +1636,7 @@ impl App {
                 );
             });
         }
-        self.active = Some(to);
+        self.notify(note, false);
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context) {
@@ -1883,7 +1905,7 @@ impl App {
             let text = match self.sessions.len() {
                 0 => "Not connected".to_string(),
                 n if n == up => format!("{} open", crate::dlg::count(n, "connection")),
-                n => format!("{up} of {} connected", crate::dlg::count(n, "connection")),
+                n => format!("{up} of {n} connected"),
             };
             ui.label(RichText::new(text).small().weak());
             // What runs, also behind the tab shown.
@@ -2359,7 +2381,11 @@ impl App {
             && !self.compact
             && !crate::look::is_touch(&ctx)
             && !crate::shortcut::typing(&ctx)
+            && !self.side_sel.focused
             && let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id))
+            // Not to a terminal, after a dialog about a file: what is typed
+            // next is meant for the list.
+            && !s.list_has_keyboard()
         {
             s.focus_active();
         }

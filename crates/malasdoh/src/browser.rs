@@ -169,6 +169,11 @@ pub struct Browser {
 }
 
 impl Browser {
+    /// The list has the keyboard.
+    pub fn has_keyboard(&self) -> bool {
+        self.sel.focused
+    }
+
     pub fn new(session: crate::bridge::SessionId) -> Self {
         Self { session, ..Default::default() }
     }
@@ -308,30 +313,26 @@ impl Browser {
             _ => {}
         }
         // Each folder keeps its own place in the list, for Back.
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("files", &self.path));
-        if let Some(i) = scroll_to
-            && let Some(y) = crate::listsel::scroll_for(i, row_h, self.list_view.0, self.list_view.1)
-        {
-            area = area.vertical_scroll_offset(y);
-        }
-        let pane = area.show_rows(ui, row_h, visible.len(), |ui, range| {
+        let area = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("files", &self.path));
+        let mut view = self.list_view;
+        let pane = crate::listsel::rows(ui, area, (row_h, visible.len()), scroll_to, &mut view, |ui, range| {
             for e in &visible[range] {
                 self.row_ui(ui, e, &order, row_h, &cols, &mut actions);
             }
         });
         if visible.is_empty() {
-            self.empty_ui(ui, pane.inner_rect);
+            self.empty_ui(ui, pane);
         }
-        self.list_view = (pane.state.offset.y, pane.inner_rect.height());
-        self.sel.track_focus(ui, pane.inner_rect);
+        self.list_view = view;
+        self.sel.track_focus(ui, pane);
         if self.sel.focused {
             // The arrow keys and Delete go here.
             let line = egui::Stroke::new(1.0, crate::look::sem(ui.ctx()).accent);
-            ui.painter().rect_stroke(pane.inner_rect, 2.0, line, egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(pane, 2.0, line, egui::StrokeKind::Inside);
         }
         // Files dragged from this computer (its pane, or another program)
         // upload into this folder; say so before they are let go.
-        let into = pane.inner_rect;
+        let into = pane;
         let drop = ui.interact(into, egui::Id::new(("remote-drop", self.session)), Sense::hover());
         let outside = ui.input(|i| i.raw.hovered_files.len());
         let inside = drop.dnd_hover_payload::<crate::local::LocalDrag>().map(|p| p.0.len());
@@ -1268,7 +1269,7 @@ pub(crate) fn name_dialog(
         let last = ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<u64>>(id).replace(pass));
         let box_id = id.with("box");
         if last.is_none_or(|l| l + 2 < pass) {
-            let stem = value.rfind('.').filter(|i| *i > 0).map_or(value.len(), |i| i);
+            let stem = value.rfind('.').filter(|i| *i > 0).unwrap_or(value.len());
             crate::shortcut::focus_select(ctx, box_id, value[..stem].chars().count());
         }
         ui.add(egui::TextEdit::singleline(value).id(box_id).desired_width(f32::INFINITY));

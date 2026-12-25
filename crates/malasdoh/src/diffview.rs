@@ -268,12 +268,30 @@ pub fn show(ui: &mut egui::Ui, d: &Diff, id: Id, max_height: f32, names: [&str; 
 
     if two {
         ui.horizontal(|ui| {
-            let r = ui.label(RichText::new(names[0]).strong());
-            ui.add_space((side + 6.0 - r.rect.width() - ui.spacing().item_spacing.x).max(0.0));
-            ui.label(RichText::new(names[1]).strong());
+            // Each above its column, and no wider.
+            let gap = ui.spacing().item_spacing.x;
+            for name in names {
+                ui.allocate_ui(egui::vec2(side + 6.0 - gap, ui.spacing().interact_size.y), |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(name).strong()).truncate()).on_hover_text(name);
+                });
+            }
         });
     } else {
-        ui.label(RichText::new(format!("−  {}        +  {}", names[0], names[1])).weak());
+        // Side by side when both fit, else one above the other.
+        let sem = crate::look::sem(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            for (sign, color, name) in [("−", sem.bad, names[0]), ("+", sem.good, names[1])] {
+                let mut job = egui::text::LayoutJob::default();
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                job.append(sign, 0.0, egui::TextFormat::simple(font.clone(), color));
+                job.append(name, 6.0, egui::TextFormat::simple(font, ui.visuals().text_color()));
+                let wide = ui.fonts_mut(|f| f.layout_job(job.clone())).size().x > ui.max_rect().width();
+                let label = egui::Label::new(job);
+                ui.add(if wide { label.truncate() } else { label.extend() }).on_hover_text(name);
+                ui.add_space(16.0);
+            }
+        });
     }
     let mut area = egui::ScrollArea::vertical().id_salt(id).max_height(max_height).auto_shrink([false, true]);
     if let Some(n) = go

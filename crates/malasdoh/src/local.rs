@@ -116,6 +116,11 @@ fn home() -> PathBuf {
 }
 
 impl LocalBrowser {
+    /// The list has the keyboard.
+    pub fn has_keyboard(&self) -> bool {
+        self.sel.focused
+    }
+
     pub fn new(start: Option<PathBuf>) -> Self {
         let path = start.filter(|p| p.is_dir()).unwrap_or_else(home);
         let mut b = Self {
@@ -540,13 +545,9 @@ impl LocalBrowser {
             }
             _ => {}
         }
-        let mut area = egui::ScrollArea::vertical().id_salt(("local", session)).auto_shrink([false, false]);
-        if let Some(i) = scroll_to
-            && let Some(y) = crate::listsel::scroll_for(i, row_h, self.list_view.0, self.list_view.1)
-        {
-            area = area.vertical_scroll_offset(y);
-        }
-        let pane = area.show_rows(ui, row_h, visible.len(), |ui, range| {
+        let area = egui::ScrollArea::vertical().id_salt(("local", session)).auto_shrink([false, false]);
+        let mut view = self.list_view;
+        let pane = crate::listsel::rows(ui, area, (row_h, visible.len()), scroll_to, &mut view, |ui, range| {
             for &i in &visible[range] {
                 let e = &self.entries[i];
                 let selected = self.sel.contains(&e.path);
@@ -638,17 +639,17 @@ impl LocalBrowser {
                 });
             }
         });
-        self.list_view = (pane.state.offset.y, pane.inner_rect.height());
-        self.sel.track_focus(ui, pane.inner_rect);
+        self.list_view = view;
+        self.sel.track_focus(ui, pane);
         if let Some(d) = open_dir {
             self.navigate(d);
         }
         self.dialog_ui(ui.ctx());
         self.poll_delete(ui.ctx());
         // Remote items dropped onto this pane download here.
-        let drop = ui.interact(pane.inner_rect, egui::Id::new(("local-drop", session)), Sense::hover());
+        let drop = ui.interact(pane, egui::Id::new(("local-drop", session)), Sense::hover());
         if drop.dnd_hover_payload::<RemoteDrag>().is_some() {
-            ui.painter().rect_stroke(pane.inner_rect, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(pane, 4.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
         }
         if let Some(p) = drop.dnd_release_payload::<RemoteDrag>()
             && p.session == session

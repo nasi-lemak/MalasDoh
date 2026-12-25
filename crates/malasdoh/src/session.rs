@@ -1032,7 +1032,15 @@ impl Session {
                 // Reopening lasting terminals counts as having one.
                 let lasting_to_restore = self.restore.as_ref().is_some_and(|r| !r.lasting.is_empty());
                 if self.terms.is_empty() && !lasting_to_restore {
+                    // Reconnecting while editing: the file stays in front.
+                    let editing = self.active.filter(|p| !matches!(p, Pane::Term(_)));
                     self.open_terminal(shared, settings);
+                    if editing.is_some() {
+                        self.active = editing;
+                        for t in &mut self.terms {
+                            t.term.take_focus = false;
+                        }
+                    }
                 }
                 if self.active.is_none() || matches!(self.active, Some(Pane::Term(id)) if old.contains(&id)) {
                     self.active = self.terms.first().map(|t| Pane::Term(t.id));
@@ -2600,6 +2608,11 @@ impl Session {
         {
             self.focus_active();
         }
+    }
+
+    /// One of the file lists has the keyboard.
+    pub fn list_has_keyboard(&self) -> bool {
+        self.browser.has_keyboard() || self.local.as_ref().is_some_and(|l| l.has_keyboard())
     }
 
     /// Give the keyboard to the pane shown (after switching to it).

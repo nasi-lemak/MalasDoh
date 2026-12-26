@@ -203,24 +203,23 @@ impl KnownHosts {
     /// `ssh-keygen -R`, since that file belongs to OpenSSH.
     pub fn forget(&self, host: &str, port: u16) -> Result<usize> {
         let name = host_port(host, port);
-        let text = match std::fs::read_to_string(&self.write) {
-            Ok(t) => t,
+        let bytes = match std::fs::read(&self.write) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.into()),
         };
         let mut removed = 0;
-        let mut kept = String::with_capacity(text.len());
-        for line in text.lines() {
-            let drop = parse_line(line)
+        let mut kept = Vec::with_capacity(bytes.len());
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            let drop = parse_line(&String::from_utf8_lossy(line))
                 .is_some_and(|(marker, patterns, _)| marker == Marker::None && host_matches(&name, patterns));
             if drop {
                 removed += 1;
             } else {
-                kept.push_str(line);
-                kept.push('\n');
+                kept.extend_from_slice(line);
             }
         }
-        crate::paths::write_atomic(&self.write, kept.as_bytes())?;
+        crate::paths::write_atomic(&self.write, &kept)?;
         Ok(removed)
     }
 }
@@ -234,12 +233,22 @@ fn host_port(host: &str, port: u16) -> String {
 }
 
 fn read_entries(path: &Path) -> Vec<Entry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    // As bytes: a comment in another encoding must not hide every key in the
+    // file, or a changed one would look like a server never seen before.
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("could not read {}: {e}", path.display());
+            }
+            return Vec::new();
+        }
     };
-    text.lines()
+    bytes
+        .split(|b| *b == b'\n')
         .enumerate()
         .filter_map(|(i, line)| {
+            let line = &String::from_utf8_lossy(line);
             let (marker, patterns, key) = parse_line(line)?;
             let key = PublicKey::from_openssh(key).ok()?;
             Some(Entry { line: i + 1, marker, patterns: patterns.to_string(), key })

@@ -2908,6 +2908,7 @@ dependencies = [
  "boringtun",
  "bytes",
  "directories",
+ "encoding_rs",
  "futures",
  "h2",
  "hex",

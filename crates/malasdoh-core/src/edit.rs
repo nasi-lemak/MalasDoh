@@ -27,7 +27,7 @@ use thiserror::Error;
 use crate::guarded::ReplaceError;
 use crate::sftp::{RemoteFs, file_name, join, parent};
 use crate::ssh::{Connection, shell_quote};
-use crate::text::{self, TextFormat};
+use crate::text::{self, Encoding, TextFormat};
 use crate::validate::{CheckOutcome, CheckWhen, ValidationRule, builtin_check, command_for};
 
 /// Files bigger than this are not opened in the editor.
@@ -134,7 +134,11 @@ pub struct EditSession {
 impl EditSession {
     /// `path` with the contents it was opened with.
     pub fn new(path: &str, bytes: &[u8]) -> Result<Self> {
-        let (text, format) = text::decode(bytes).with_context(|| format!("cannot edit {path}"))?;
+        Self::new_as(path, bytes, Encoding::Utf8)
+    }
+
+    fn new_as(path: &str, bytes: &[u8], encoding: Encoding) -> Result<Self> {
+        let (text, format) = text::decode_as(bytes, encoding).with_context(|| format!("cannot edit {path}"))?;
         Ok(Self {
             path: path.to_string(),
             format,
@@ -149,12 +153,22 @@ impl EditSession {
     /// merging the user's edits onto someone else's newer version. Fails if it
     /// is not editable text.
     pub fn rebase(&mut self, current: &[u8]) -> Result<()> {
-        let (text, format) = text::decode(current)?;
+        let (text, format) = self.decode(current)?;
         self.base_text = text;
         self.format = format;
         self.base_hash = sha256(current);
         self.size = current.len() as u64;
         Ok(())
+    }
+
+    /// Another version of this file, read the way this one was.
+    pub fn decode(&self, bytes: &[u8]) -> Result<(String, TextFormat), text::NotText> {
+        text::decode_as(bytes, self.format.encoding)
+    }
+
+    /// The bytes that saving `text` puts on the server.
+    pub fn encode(&self, text: &str) -> Result<Vec<u8>, text::Unmappable> {
+        text::encode(text, &self.format)
     }
 
     /// Does `text` differ from what is on the server (as far as we know)?
@@ -336,8 +350,13 @@ impl RemoteIo {
 
     /// Open a file for editing.
     pub async fn open(&self, path: &str) -> Result<EditSession> {
+        self.open_as(path, Encoding::Utf8).await
+    }
+
+    /// Open a file that is not Unicode as what the user says it is.
+    pub async fn open_as(&self, path: &str, encoding: Encoding) -> Result<EditSession> {
         let bytes = self.read_bytes(path).await?.with_context(|| format!("{path} does not exist"))?;
-        let mut s = EditSession::new(path, &bytes)?;
+        let mut s = EditSession::new_as(path, &bytes, encoding)?;
         s.mode = self.fs.stat(path).await.ok().and_then(|m| m.permissions).map(|p| p & 0o7777);
         Ok(s)
     }
@@ -353,15 +372,15 @@ impl RemoteIo {
 
     /// Save `new_text`. On success the session's base becomes the new text.
     pub async fn save(&self, s: &mut EditSession, new_text: &str, opts: &SaveOptions) -> Result<SaveReport> {
-        let new_bytes = text::encode(new_text, &s.format);
+        let new_bytes = s.encode(new_text)?;
         let mut there = false;
         let original = match (self.remote_state(s).await?, &opts.over) {
-            (RemoteState::Unchanged, _) => text::encode(&s.base_text, &s.format),
+            (RemoteState::Unchanged, _) => s.encode(&s.base_text)?,
             (RemoteState::Changed(current), Over::Seen(seen)) if current == *seen => current,
             // An earlier save that was cut short did get there.
             (RemoteState::Changed(current), _) if current == new_bytes => {
                 there = true;
-                text::encode(&s.base_text, &s.format)
+                s.encode(&s.base_text)?
             }
             (RemoteState::Changed(current), _) => return Err(SaveError::Conflict { current }.into()),
             (RemoteState::Deleted, Over::Deleted) => return self.save_again(s, new_text, new_bytes, opts).await,
@@ -482,11 +501,11 @@ impl RemoteIo {
             _ => None,
         };
 
-        s.base_text = text::decode(&new_bytes).map(|(t, _)| t).unwrap_or_else(|_| new_text.to_string());
+        s.base_text = s.decode(&new_bytes).map(|(t, _)| t).unwrap_or_else(|_| new_text.to_string());
         s.base_hash = sha256(&new_bytes);
         s.size = new_bytes.len() as u64;
         let previous =
-            text::decode(&original).map(|(t, _)| t).unwrap_or_else(|_| String::from_utf8_lossy(&original).into());
+            s.decode(&original).map(|(t, _)| t).unwrap_or_else(|_| String::from_utf8_lossy(&original).into());
         Ok(SaveReport { bytes: new_bytes.len(), local_backup, remote_backup, check, previous })
     }
 
@@ -600,7 +619,7 @@ impl RemoteIo {
     /// what was being saved. When it is there whole, the session's base
     /// becomes it, as after a save.
     pub async fn settle(&self, s: &mut EditSession, text: &str) -> Result<Settled> {
-        let new_bytes = text::encode(text, &s.format);
+        let new_bytes = s.encode(text)?;
         Ok(match self.read_bytes(&s.path).await? {
             None => Settled::Missing,
             Some(b) if b == new_bytes => {

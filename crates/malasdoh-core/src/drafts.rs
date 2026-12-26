@@ -25,6 +25,9 @@ pub struct Draft {
     pub text: String,
     /// Seconds since the epoch (UTC).
     pub saved: i64,
+    /// It was on its way to the server: nobody knows yet whether it got there.
+    #[serde(default)]
+    pub saving: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +76,7 @@ mod tests {
     use crate::text::{LineEnding, TextFormat};
 
     fn session(path: &str) -> EditSession {
-        let fmt = TextFormat { line_ending: LineEnding::CrLf, bom: false };
+        let fmt = TextFormat { line_ending: LineEnding::CrLf, bom: false, encoding: Default::default() };
         let mut s = EditSession {
             path: path.into(),
             format: fmt,
@@ -91,8 +94,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let drafts = Drafts::new(dir.path().join("drafts"));
         let (a, b) = (ProfileId::new(), ProfileId::new());
-        let d =
-            Draft { profile: a, sudo: false, session: session("/etc/x.conf"), text: "listen 81\n".into(), saved: 2 };
+        let d = Draft {
+            profile: a,
+            sudo: false,
+            session: session("/etc/x.conf"),
+            text: "listen 81\n".into(),
+            saved: 2,
+            saving: false,
+        };
         drafts.save(&d).unwrap();
         drafts.save(&Draft { saved: 3, text: "listen 82\n".into(), ..d.clone() }).unwrap();
         drafts.save(&Draft { sudo: true, saved: 1, ..d.clone() }).unwrap();

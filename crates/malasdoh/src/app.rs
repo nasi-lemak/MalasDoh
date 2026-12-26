@@ -1414,13 +1414,43 @@ impl App {
             };
             match q {
                 Question::HostKey(p, _) => {
-                    ui.heading("New server");
-                    named(ui);
-                    ui.label(format!("This is the first time you connect to {}:{}.", p.host, p.port));
-                    ui.label("Check that this fingerprint is the server's before trusting it:");
-                    ui.add_space(4.0);
-                    ui.monospace(&p.algorithm);
-                    ui.add(egui::Label::new(RichText::new(&p.fingerprint).monospace().strong()).selectable(true));
+                    let key = |ui: &mut egui::Ui, text: &str| {
+                        ui.add(egui::Label::new(RichText::new(text).monospace().strong()).selectable(true));
+                    };
+                    if let Some(old) = &p.replaces {
+                        ui.heading("This server's key changed");
+                        named(ui);
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "{}:{} used to show another key. That happens when a server is installed again. It is also \
+                                 what it looks like when someone else answers in its place, to read your password.",
+                                p.host, p.port
+                            ),
+                        );
+                        ui.add_space(4.0);
+                        ui.label("Before:");
+                        key(ui, old);
+                        ui.label("Now:");
+                        key(ui, &p.fingerprint);
+                        ui.add_space(4.0);
+                        ui.label("Go on only if whoever runs the server confirms the new one.");
+                    } else {
+                        ui.heading("New server");
+                        named(ui);
+                        ui.label(format!("This is the first time you connect to {}:{} from here. It shows this key:", p.host, p.port));
+                        ui.add_space(4.0);
+                        ui.monospace(&p.algorithm);
+                        key(ui, &p.fingerprint);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Whoever gave you the login, or your hosting company's control panel, can tell you if that \
+                                 is the server's. From then on MalasDoh warns you if it changes.",
+                            )
+                            .weak(),
+                        );
+                    }
                     if !p.other_keys.is_empty() {
                         ui.add_space(4.0);
                         ui.colored_label(
@@ -1434,7 +1464,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(settled, egui::Button::new("Trust and connect")).clicked() {
+                        if ui.add_enabled(settled, egui::Button::new(if p.replaces.is_some() { "Trust the new key" } else { "Trust and connect" })).clicked() {
                             done = Some(true);
                         }
                         if ui.button("Cancel").clicked() || crate::dlg::escape(ui) {

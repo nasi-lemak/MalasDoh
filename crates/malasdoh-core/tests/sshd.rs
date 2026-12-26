@@ -1931,3 +1931,76 @@ async fn wireguard_tcp_probe() {
     s.read_to_string(&mut back).await.unwrap();
     eprintln!("sent {} MiB in {:.1?}; sink got {}", total >> 20, start.elapsed(), back.trim());
 }
+
+/// A changed key is refused; asking to see it shows both, and the old one is
+/// only replaced once the new one is accepted.
+#[tokio::test]
+async fn a_changed_host_key_is_replaced_only_when_accepted() {
+    let Some(env) = Env::new() else { return };
+    let other = env.sshd.dir.path().join("other");
+    keygen(&other, "");
+    let old = std::fs::read_to_string(other.with_extension("pub")).unwrap();
+    let key: Vec<&str> = old.split_whitespace().take(2).collect();
+    let mut ctx = env.ctx(TestPrompter::accepting());
+    let known = ctx.known_hosts.app_file().to_path_buf();
+    let before = format!("# caf\u{e9}\n[127.0.0.1]:{} {}\n", env.sshd.port, key.join(" "));
+    // A comment in Latin-1 must not make the server look new.
+    let before: Vec<u8> = before.chars().map(|c| c as u8).collect();
+    std::fs::create_dir_all(known.parent().unwrap()).unwrap();
+    std::fs::write(&known, &before).unwrap();
+
+    let e = ssh::connect(vec![env.profile()], &ctx).await.err().expect("refused");
+    assert!(matches!(e.downcast_ref(), Some(ssh::HostKeyError::Changed { .. })), "{e:#}");
+    assert!(ctx.prompter.asked().is_empty(), "no secret is sent to it");
+
+    ctx.ask_changed_key = true;
+    ctx.prompter = Arc::new(TestPrompter { accept_host: false, ..TestPrompter::accepting() });
+    assert!(ssh::connect(vec![env.profile()], &ctx).await.is_err());
+    assert_eq!(ctx.prompter.asked(), ["host"]);
+    assert_eq!(std::fs::read(&known).unwrap(), before, "still the old key");
+
+    ctx.prompter = Arc::new(TestPrompter::accepting());
+    ssh::connect(vec![env.profile()], &ctx).await.unwrap();
+    let after = std::fs::read(&known).unwrap();
+    assert!(after.starts_with(b"# caf\xe9\n"));
+    assert!(!after.windows(key[1].len()).any(|w| w == key[1].as_bytes()), "the old key is gone");
+}
+
+/// Something that is not an SSH server.
+#[tokio::test]
+async fn another_kind_of_server_is_named_as_such() {
+    let Some(env) = Env::new() else { return };
+    let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = web.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = web.accept().await {
+            use tokio::io::AsyncWriteExt;
+            let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        }
+    });
+    let p = malasdoh_core::Profile { port, ..env.profile() };
+    let e = ssh::connect(vec![p], &env.ctx(TestPrompter::accepting())).await.err().unwrap();
+    assert!(format!("{e:#}").contains("it hung up"), "{e:#}");
+}
+
+/// A Latin-1 file is refused as UTF-8, opened as what it is, and keeps its
+/// encoding; a character that does not fit is an error before anything is
+/// written.
+#[tokio::test]
+async fn a_file_in_an_older_encoding_keeps_it() {
+    use malasdoh_core::text::{Encoding, NotText, Unmappable};
+    let Some(env) = Env::new() else { return };
+    let path = format!("{}/latin.conf", env.scratch());
+    std::fs::write(&path, b"name = caf\xe9\r\nx = 1\r\n").unwrap();
+    let conn = env.connect().await;
+    let io = RemoteIo { fs: conn.open_sftp().await.unwrap(), conn: conn.clone(), access: Access::Sftp };
+    let e = io.open(&path).await.unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&NotText::NotUtf8(10)));
+    let mut s = io.open_as(&path, Encoding::Windows1252).await.unwrap();
+    assert_eq!(s.base_text, "name = café\nx = 1\n");
+    let e = io.save(&mut s, "name = 東京\nx = 1\n", &SaveOptions::default()).await.unwrap_err();
+    assert!(e.is::<Unmappable>(), "{e:#}");
+    io.save(&mut s, "name = café\nx = 2 ü\n", &SaveOptions::default()).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"name = caf\xe9\r\nx = 2 \xfc\r\n");
+    assert_eq!(s.base_text, "name = café\nx = 2 ü\n");
+}

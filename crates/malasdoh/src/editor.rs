@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use egui::RichText;
 use malasdoh_core::diff::{self, Diff};
 use malasdoh_core::edit::{Access, EditSession, Over, SaveReport, Settled, Stage};
+use malasdoh_core::text::Encoding;
 use malasdoh_core::validate::{CheckOutcome, CheckWhen, ValidationRule};
 
 use crate::dlg::{at_most, count, enter, escape, fit_modal};
@@ -68,6 +69,19 @@ pub enum TroubleKind {
     Mixed,
     /// Looked at again: no file.
     Missing,
+}
+
+/// The encodings that cannot be recognised, to pick one from.
+pub fn pick_encoding(ui: &mut egui::Ui, now: Option<Encoding>) -> Option<Encoding> {
+    let mut picked = None;
+    let all = now.map(|_| Encoding::Utf8).into_iter().chain(Encoding::LEGACY);
+    for e in all {
+        let text = format!("{} ({})", e.label(), e.used_for());
+        if ui.selectable_label(now == Some(e), text).clicked() {
+            picked = Some(e);
+        }
+    }
+    picked
 }
 
 impl Trouble {
@@ -208,6 +222,8 @@ pub enum EditorAction {
         check: bool,
     },
     Reload,
+    /// Load again, as text in this encoding.
+    ReadAs(Encoding),
     RetryWithSudo,
     /// After a save cut short: which version does the server have?
     LookAgain,
@@ -232,6 +248,8 @@ pub struct Place<'a> {
 pub struct Editor {
     /// Hash of the text last written as a draft, while one exists on disk.
     pub draft_saved: Option<u64>,
+    /// A save is on its way.
+    pub saving: bool,
     pub id: u64,
     pub session: EditSession,
     pub text: String,
@@ -295,6 +313,7 @@ impl Editor {
         let indent = detect_indent(&session.base_text);
         Self {
             draft_saved: None,
+            saving: false,
             lang: highlight::detect(&session.path, &session.base_text),
             hl_cache: None,
             marks: None,
@@ -339,6 +358,11 @@ impl Editor {
 
     pub fn is_modified(&self) -> bool {
         self.session.is_modified(&self.text)
+    }
+
+    /// Did the last save get there? Nobody knows, or not yet.
+    pub fn outcome_unknown(&self) -> bool {
+        self.saving || self.trouble.as_ref().is_some_and(|t| matches!(t.kind, TroubleKind::Unconfirmed(_)))
     }
 
     /// Put the keyboard in the text next frame.
@@ -485,9 +509,21 @@ impl Editor {
                 None => lines,
             };
             ui.label(RichText::new(pos).weak());
-            let bom = if self.session.format.bom { "UTF-8 BOM" } else { "UTF-8" };
-            ui.label(RichText::new(format!("{bom} · {}", self.session.format.line_ending.label())).weak())
-                .on_hover_text("The file's encoding and line endings. Both are kept when saving.");
+            let format = RichText::new(self.session.format.label()).weak();
+            let kept = "The file's encoding and line endings. Both are kept when saving.";
+            if self.is_modified() {
+                ui.label(format).on_hover_text(kept);
+            } else {
+                ui.menu_button(format, |ui| {
+                    ui.label(RichText::new("Characters look wrong? Read it as").weak());
+                    if let Some(e) = pick_encoding(ui, Some(self.session.format.encoding)) {
+                        action = Some(EditorAction::ReadAs(e));
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text(kept);
+            }
             // On one row if there is room, or else behind one button.
             if ui.available_width() > 420.0 {
                 self.options_ui(ui);
@@ -1239,7 +1275,7 @@ impl Editor {
                             ui.ctx().copy_text(self.text.clone());
                         }
                         if ui.button("Copy the server's version").clicked() {
-                            let t = malasdoh_core::text::decode(theirs).map(|(t, _)| t);
+                            let t = self.session.decode(theirs).map(|(t, _)| t);
                             ui.ctx().copy_text(t.unwrap_or_else(|_| String::from_utf8_lossy(theirs).into_owned()));
                         }
                     });

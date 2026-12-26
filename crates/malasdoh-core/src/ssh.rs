@@ -22,6 +22,8 @@ use crate::profile::{AuthMethod, Profile};
 use crate::secrets::{SecretKey, SecretStore};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// From being connected until the server shows its key.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const PASSWORD_ATTEMPTS: usize = 3;
 
 // ---------------------------------------------------------------------------
@@ -38,6 +40,8 @@ pub struct HostKeyPrompt {
     pub other_keys: Vec<String>,
     /// Something the user should know, e.g. why a host certificate was refused.
     pub warning: Option<String>,
+    /// The key trusted until now, when this one is to take its place.
+    pub replaces: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +94,9 @@ pub struct ConnectContext<P> {
     pub wireguard: crate::wireguard::Configs,
     /// Keys pasted into MalasDoh, for [`AuthMethod::Stored`].
     pub stored_keys: crate::stored_keys::StoredKeys,
+    /// Ask about the target's key if it changed, instead of refusing: the
+    /// user has seen the warning and wants to look at the new one.
+    pub ask_changed_key: bool,
 }
 
 impl<P> ConnectContext<P> {
@@ -108,6 +115,7 @@ impl<P> ConnectContext<P> {
             agent_socket: None,
             wireguard: Default::default(),
             stored_keys: Default::default(),
+            ask_changed_key: false,
         }
     }
 }
@@ -131,11 +139,15 @@ pub enum HostKeyError {
 }
 
 #[derive(Debug, Error)]
-#[error("authentication failed for {user}@{host}{}", if .methods.is_empty() { String::new() } else { format!(" (the server accepts: {})", .methods) })]
+#[error("authentication failed for {user}@{host} (the server accepts: {}; tried: {})",
+    if .methods.is_empty() { "nothing more" } else { .methods }, .tried)]
 pub struct AuthError {
     pub user: String,
     pub host: String,
     pub methods: String,
+    /// What was offered to the server, in words: "the key file ~/.ssh/x, a
+    /// password (3 times)", or "nothing".
+    pub tried: String,
 }
 
 #[derive(Debug, Error)]
@@ -159,6 +171,9 @@ pub struct Client {
     known_hosts: KnownHosts,
     confirm: ConfirmHostKey,
     verdict: Arc<Mutex<Option<Verdict>>>,
+    /// The server got as far as showing its key.
+    answered: Arc<std::sync::atomic::AtomicBool>,
+    ask_changed: bool,
     remote_forwards: RemoteForwards,
     /// Agent forwarding is on for this hop (the target only, when asked).
     /// Otherwise the server's agent channels are refused.
@@ -215,6 +230,7 @@ impl client::Handler for Client {
     }
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        self.answered.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut warning = None;
         let key = match key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
@@ -232,7 +248,8 @@ impl client::Handler for Client {
             }
         };
         let presented = fingerprint(&key);
-        let verdict = match self.known_hosts.check(&self.host, self.port, &key) {
+        let status = self.known_hosts.check(&self.host, self.port, &key);
+        let verdict = match status {
             HostKeyStatus::Trusted => Verdict::Ok,
             HostKeyStatus::Unknown { other_keys } => {
                 let prompt = HostKeyPrompt {
@@ -242,9 +259,35 @@ impl client::Handler for Client {
                     fingerprint: presented,
                     other_keys,
                     warning,
+                    replaces: None,
                 };
                 if (self.confirm)(prompt).await {
                     if let Err(e) = self.known_hosts.learn(&self.host, self.port, &key) {
+                        tracing::warn!("could not record host key: {e:#}");
+                    }
+                    Verdict::Ok
+                } else {
+                    Verdict::Failed(HostKeyError::Declined { host: self.host.clone() })
+                }
+            }
+            // Only an entry of MalasDoh's own can be replaced from here.
+            HostKeyStatus::Changed { recorded_in, recorded_fingerprint, .. }
+                if self.ask_changed && recorded_in == self.known_hosts.app_file() =>
+            {
+                let prompt = HostKeyPrompt {
+                    host: self.host.clone(),
+                    port: self.port,
+                    algorithm: key.algorithm().to_string(),
+                    fingerprint: presented,
+                    other_keys: Vec::new(),
+                    warning,
+                    replaces: Some(recorded_fingerprint),
+                };
+                // The old key stays trusted until the new one is accepted.
+                if (self.confirm)(prompt).await {
+                    let kh = &self.known_hosts;
+                    let learnt = kh.forget(&self.host, self.port).and_then(|_| kh.learn(&self.host, self.port, &key));
+                    if let Err(e) = learnt {
                         tracing::warn!("could not record host key: {e:#}");
                     }
                     Verdict::Ok
@@ -354,6 +397,7 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
         ctx.prompter.reaching(hop, &target);
         ctx.prompter.status(&format!("Connecting to {}{via}…", hop.destination()));
         let verdict = Arc::new(Mutex::new(None));
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // Each hop gets its own table; only the target's is ever filled.
         remote_forwards = RemoteForwards::default();
         let handler = Client {
@@ -362,6 +406,8 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
             known_hosts: ctx.known_hosts.clone(),
             confirm: confirm.clone(),
             verdict: verdict.clone(),
+            answered: answered.clone(),
+            ask_changed: ctx.ask_changed_key && hops.len() + 1 == chain.len(),
             remote_forwards: remote_forwards.clone(),
             // Never for jump hosts: only the server you are working on.
             forward_agent: (hops.len() + 1 == chain.len() && target.forward_agent).then(|| ctx.agent_socket.clone()),
@@ -376,7 +422,7 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
             None if !hop.proxy.is_none() => {
                 ctx.prompter.status(&format!("Connecting to {} through {}…", hop.destination(), hop.proxy.label()));
                 let stream = through_proxy(hop, ctx).await?;
-                client::connect_stream(config, stream, handler).await
+                shake_hands(config, stream, handler, &answered).await
             }
             None => {
                 let tcp = tokio::time::timeout(
@@ -387,14 +433,14 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
                 .map_err(|_| anyhow!("timed out connecting to {}:{}", hop.host, hop.port))?
                 .with_context(|| format!("could not reach {}:{}", hop.host, hop.port))?;
                 tcp.set_nodelay(true).ok();
-                client::connect_stream(config, tcp, handler).await
+                shake_hands(config, tcp, handler, &answered).await
             }
             Some(prev) => {
                 let ch = prev
                     .channel_open_direct_tcpip(hop.host.clone(), hop.port as u32, "127.0.0.1", 0)
                     .await
                     .with_context(|| format!("the jump host could not reach {}:{}", hop.host, hop.port))?;
-                client::connect_stream(config, ch.into_stream(), handler).await
+                shake_hands(config, ch.into_stream(), handler, &answered).await
             }
         };
         let mut handle = match result {
@@ -403,7 +449,17 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
                 if let Some(Verdict::Failed(hk)) = verdict.lock().unwrap().take() {
                     return Err(hk.into());
                 }
-                return Err(anyhow::Error::from(e).context(format!("SSH handshake with {} failed", hop.host)));
+                let e = match e {
+                    // What another kind of server does when spoken to in SSH.
+                    Some(russh::Error::Disconnect | russh::Error::HUP | russh::Error::IO(_))
+                        if !answered.load(std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        anyhow!("it hung up")
+                    }
+                    Some(e) => e.into(),
+                    None => anyhow!("connected, but it said nothing for {} s", HANDSHAKE_TIMEOUT.as_secs()),
+                };
+                return Err(e.context(format!("SSH handshake with {}:{} failed", hop.host, hop.port)));
             }
         };
         ctx.prompter.status(&format!("Authenticating as {}…", hop.destination()));
@@ -412,6 +468,29 @@ pub async fn connect<P: Prompter>(chain: Vec<Profile>, ctx: &ConnectContext<P>) 
     }
     let handle = hops.pop().expect("chain is not empty");
     Ok(Connection { handle, hops, profile: target, remote_forwards })
+}
+
+/// The handshake; `None` when the other side does not get on with it. Time
+/// the user takes to answer about its key does not count.
+async fn shake_hands<S>(
+    config: Arc<client::Config>,
+    stream: S,
+    handler: Client,
+    answered: &std::sync::atomic::AtomicBool,
+) -> std::result::Result<Handle<Client>, Option<russh::Error>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let too_long = async {
+        tokio::time::sleep(HANDSHAKE_TIMEOUT).await;
+        if answered.load(std::sync::atomic::Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        r = client::connect_stream(config, stream, handler) => r.map_err(Some),
+        () = too_long => Err(None),
+    }
 }
 
 /// A connection to `p.host:p.port` the way `p` is reached as a first hop:
@@ -515,6 +594,8 @@ struct AuthState {
     /// What the server says it still accepts; `None` until it tells us.
     remaining: Option<MethodSet>,
     partial: bool,
+    /// What the server was offered so far.
+    tried: Vec<String>,
 }
 
 impl AuthState {
@@ -541,7 +622,7 @@ where
     P: Prompter,
 {
     let user = p.user.clone();
-    let mut st = AuthState { remaining: None, partial: false };
+    let mut st = AuthState { remaining: None, partial: false, tried: Vec::new() };
     // Asking for "none" first tells us which methods the server accepts, so we
     // do not prompt for a password the server would never take.
     if st.update(h.authenticate_none(&user).await?) {
@@ -595,7 +676,8 @@ where
     }
 
     let methods = st.remaining.map(|m| m.iter().map(<&str>::from).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-    let err = anyhow::Error::from(AuthError { user, host: p.host.clone(), methods });
+    let tried = if st.tried.is_empty() { "nothing".into() } else { st.tried.join(", ") };
+    let err = anyhow::Error::from(AuthError { user, host: p.host.clone(), methods, tried });
     if p.teleport.is_some() && p.jump.is_some() {
         // The proxy took the certificate, the server did not: most often the
         // login is not allowed there, or the cluster wants a code per session.
@@ -666,6 +748,12 @@ where
     S: russh::keys::agent::client::AgentStream + tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let identities = agent.request_identities().await?;
+    if !identities.is_empty() {
+        st.tried.push(match identities.len() {
+            1 => "the key in the SSH agent".into(),
+            n => format!("{n} keys in the SSH agent"),
+        });
+    }
     for id in identities {
         let rsa = match &id {
             AgentIdentity::PublicKey { key, .. } => matches!(key.algorithm(), Algorithm::Rsa { .. }),
@@ -709,6 +797,9 @@ where
     P: Prompter,
 {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading key {}", path.display()))?;
+    if path.extension().is_some_and(|e| e == "pub") && !text.contains("PRIVATE KEY") {
+        bail!("{} is the public half of the key. Choose the file without \".pub\"", path.display());
+    }
     let label = path.display().to_string();
     // OpenSSH convention: the certificate for `id_ed25519` is `id_ed25519-cert.pub`.
     let cert_path = PathBuf::from(format!("{}-cert.pub", path.display()));
@@ -803,6 +894,8 @@ where
         Err(e) => return Err(anyhow::Error::from(e).context(format!("could not load key {label}"))),
     };
     let key = Arc::new(key);
+    let named = if label.starts_with("stored key") { format!("the {label}") } else { format!("the key file {label}") };
+    st.tried.push(named);
     if let Some(cert) = cert
         && st.update(h.authenticate_openssh_cert(user, key.clone(), cert).await?)
     {
@@ -841,6 +934,10 @@ where
             }
         };
         let res = h.authenticate_password(&p.user, password.clone()).await?;
+        if attempt > 0 {
+            st.tried.pop();
+        }
+        st.tried.push(if attempt == 0 { "a password".into() } else { format!("a password ({} times)", attempt + 1) });
         if st.update(res) {
             if remember {
                 secret_set(&ctx.secrets, key, password).await;
@@ -895,6 +992,9 @@ where
                     ctx.prompter.keyboard_interactive(prompt).await.ok_or(Cancelled)?
                 };
                 resp = h.authenticate_keyboard_interactive_respond(answers).await?;
+                if !st.tried.iter().any(|t| t == "answers to its questions") {
+                    st.tried.push("answers to its questions".into());
+                }
             }
         }
     }

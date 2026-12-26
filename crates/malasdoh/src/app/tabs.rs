@@ -4,7 +4,7 @@
 
 use egui::{Align, Layout, RichText};
 use malasdoh_core::destination::{self, Destination};
-use malasdoh_core::profile::{AuthMethod, Profile, ProfileId};
+use malasdoh_core::profile::{Profile, ProfileId};
 
 use super::form::{self, ProfileForm};
 use super::{App, RECENT_FILE};
@@ -19,7 +19,7 @@ pub(super) enum Act {
     Another(ProfileId),
     Edit(SessionId),
     Reconnect(SessionId),
-    ForgetKey(SessionId),
+    NewKey(SessionId),
     Disconnect(SessionId),
     Cancel(SessionId),
 }
@@ -56,6 +56,11 @@ fn explain(error: &str) -> Option<&'static str> {
         Some("That host name could not be looked up. Is this computer online, and is the name spelled right?")
     } else if has(&["no route to host", "unreachable"]) {
         Some("There is no way to that address from this network. Are you online, or is a VPN needed?")
+    } else if has(&["ssh handshake"]) && has(&["it hung up", "said nothing"]) {
+        Some(
+            "Something is there, but it did not talk SSH. Is the port right? An SSH server also hangs up like this when \
+             it is too busy, or has blocked your address after failed logins.",
+        )
     } else if has(&["timed out", "did not answer"]) {
         Some("No answer. Is the address right, or is a firewall or a missing VPN in the way?")
     } else if has(&["reading key"]) && has(&["no such file", "cannot find the"]) {
@@ -69,18 +74,41 @@ fn explain(error: &str) -> Option<&'static str> {
 
 /// The server said no to the login: which one, what was tried, what to check.
 fn refused(error: &str, p: &Profile) -> Option<String> {
-    let who = error.split("authentication failed for ").nth(1)?.split(" (").next()?.trim();
+    let rest = error.split("authentication failed for ").nth(1)?;
+    let who = rest.split(" (").next()?.trim();
     let (user, host) = who.rsplit_once('@')?;
     // No user name set: the one of this computer's login was used.
     if host != p.host || (!p.user.is_empty() && user != p.user) {
         return Some(format!("{who}, on the way to this server, refused the login. Edit that connection's sign-in."));
     }
-    let check = match &p.auth {
-        AuthMethod::Password => "Is the user name right?",
-        AuthMethod::Auto => "Is the user name right, and is one of your keys allowed on the server?",
-        _ => "Is the user name right, and is this key in the server's authorized_keys?",
+    let between =
+        |from: &str, to: &str| Some(rest.split_once(from)?.1.split(to).next()?.trim_end_matches(')').to_string());
+    let accepts = between("the server accepts: ", "; tried").unwrap_or_default();
+    let tried = rest.split_once("; tried: ").map_or("nothing", |(_, t)| t.strip_suffix(')').unwrap_or(t));
+    let password = tried.contains("a password");
+    let key = tried.contains("key");
+    let takes_keys = accepts.contains("publickey");
+    let takes_password = accepts.contains("password") || accepts.contains("keyboard-interactive");
+    let check = match (password, key) {
+        (true, false) => format!("Is the user name {user} right, and the password?"),
+        (true, true) => format!("Is the user name {user} right, and the password? None of the keys is allowed there."),
+        (false, true) if takes_password => {
+            "Is this key in the server's authorized_keys? The server also takes a password: choose that under \
+             Authentication."
+                .into()
+        }
+        (false, true) => {
+            format!("Is the user name {user} right? The server takes only keys listed in its authorized_keys file.")
+        }
+        (false, false) if takes_keys && !takes_password => {
+            "The server takes only keys, not passwords, and there was none to try. Ask whoever runs it to allow your \
+             key, or choose the key file they gave you."
+                .into()
+        }
+        (false, false) => "Choose another way to sign in, under Authentication.".into(),
     };
-    Some(format!("The server refused the login. Tried: {}. {check}", p.sign_in()))
+    let tried = if tried == "nothing" { String::new() } else { format!(" Tried: {tried}.") };
+    Some(format!("The server refused the login.{tried} {check}"))
 }
 
 /// Without "(os error 111)", which says nothing the words before it do not.
@@ -368,9 +396,9 @@ impl App {
                 self.form = Some(if down { ProfileForm::to_retry(p, is_new) } else { ProfileForm::new(p, is_new) });
             }
             Act::Reconnect(id) => self.reconnect(id),
-            Act::ForgetKey(id) => {
+            Act::NewKey(id) => {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                    s.forget_host_key(&self.shared);
+                    s.ask_changed_key = true;
                 }
                 self.reconnect(id);
             }
@@ -506,16 +534,22 @@ fn down_ui(ui: &mut egui::Ui, s: &Session, act: &mut Option<Act>) {
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.add(crate::look::primary(ui, "Try again")).clicked() {
+                // While the key differs, trying again only fails again.
+                let again = if *forgettable_key {
+                    egui::Button::new("Try again")
+                } else {
+                    crate::look::primary(ui, "Try again")
+                };
+                if ui.add(again).clicked() {
                     *act = Some(Act::Reconnect(s.id));
                 }
                 if *forgettable_key
                     && ui
-                        .button("Remove the old key and try again")
-                        .on_hover_text("Only do this if you know the server's key really changed")
+                        .button("Look at the new key…")
+                        .on_hover_text("Shows both keys; the old one stays trusted unless you accept the new one")
                         .clicked()
                 {
-                    *act = Some(Act::ForgetKey(s.id));
+                    *act = Some(Act::NewKey(s.id));
                 }
                 if ui.button("Edit connection…").clicked() {
                     *act = Some(Act::Edit(s.id));
@@ -577,6 +611,8 @@ fn tab_menu(ui: &mut egui::Ui, s: &Session, tabs: usize, act: &mut Option<Act>) 
 
 #[cfg(test)]
 mod tests {
+    use malasdoh_core::profile::AuthMethod;
+
     use super::*;
 
     #[test]
@@ -587,10 +623,18 @@ mod tests {
             auth: AuthMethod::Key { path: "~/.ssh/work".into() },
             ..Default::default()
         };
-        let own = refused("authentication failed for root@web (the server accepts: publickey)", &p).unwrap();
-        assert!(own.contains("the key file ~/.ssh/work"), "{own}");
-        let hop = refused("authentication failed for me@bastion", &p).unwrap();
-        assert!(hop.starts_with("me@bastion, on the way"), "{hop}");
+        let why = |accepts: &str, tried: &str| {
+            let e = format!("authentication failed for root@web (the server accepts: {accepts}; tried: {tried})");
+            refused(&e, &p).unwrap()
+        };
+        let own = why("publickey", "the key file ~/.ssh/work");
+        assert!(own.contains("Tried: the key file ~/.ssh/work.") && own.contains("only keys"), "{own}");
+        let wrong = why("publickey, password", "a password (3 times)");
+        assert!(wrong.contains("a password (3 times)") && !wrong.contains("key"), "{wrong}");
+        let none = why("publickey", "nothing");
+        assert!(none.contains("not passwords") && !none.contains("Tried"), "{none}");
+        let hop = refused("authentication failed for me@bastion (the server accepts: publickey; tried: nothing)", &p);
+        assert!(hop.unwrap().starts_with("me@bastion, on the way"));
         assert_eq!(refused("could not reach web:22: Connection refused", &p), None);
         assert!(explain("reading key /x: No such file or directory").unwrap().contains("key file is not there"));
     }

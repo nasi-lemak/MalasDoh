@@ -5,6 +5,7 @@
 //! `data` folder beside it, so the whole thing can live on a USB stick.
 //! `MALASDOH_HOME` overrides both, which is also what the tests use.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -133,8 +134,21 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let dir = path.parent().context("path has no parent directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Settings kept elsewhere (a dotfiles folder) and linked here stay there.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = real.as_path();
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        // On the disk before the old one is gone: a crash or power cut leaves
+        // one of the two, not an empty file.
+        f.write_all(contents)?;
+        f.sync_all()
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }

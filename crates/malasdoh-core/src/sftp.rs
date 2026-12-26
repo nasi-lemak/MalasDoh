@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use futures::StreamExt as _;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::fs::Metadata;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
@@ -209,7 +210,7 @@ impl RemoteFs {
 
     async fn list_sftp(s: &SftpSession, dir: &str) -> Result<Vec<RemoteEntry>> {
         let rd = s.read_dir(dir).await.with_context(|| format!("listing {dir}"))?;
-        let mut out = Vec::new();
+        let mut out: Vec<RemoteEntry> = Vec::new();
         for e in rd {
             let name = e.file_name();
             if name == "." || name == ".." {
@@ -217,12 +218,7 @@ impl RemoteFs {
             }
             let path = join(dir, &name);
             let m = e.metadata();
-            let mut kind = kind_of(&m);
-            if let EntryKind::Symlink { .. } = kind {
-                // Follow it once so links to directories can be opened.
-                let to_dir = s.metadata(path.clone()).await.map(|t| t.is_dir()).unwrap_or(false);
-                kind = EntryKind::Symlink { to_dir };
-            }
+            let kind = kind_of(&m);
             out.push(RemoteEntry {
                 name,
                 path,
@@ -233,6 +229,22 @@ impl RemoteFs {
                 uid: m.uid,
                 gid: m.gid,
             });
+        }
+        // Follow links once so those to directories can be opened; many at a
+        // time, as each takes a round trip.
+        let links: Vec<(usize, String)> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.kind, EntryKind::Symlink { .. }))
+            .map(|(i, e)| (i, e.path.clone()))
+            .collect();
+        let dirs: Vec<(usize, bool)> = futures::stream::iter(links)
+            .map(|(i, path)| async move { (i, s.metadata(path).await.is_ok_and(|t| t.is_dir())) })
+            .buffer_unordered(32)
+            .collect()
+            .await;
+        for (i, to_dir) in dirs {
+            out[i].kind = EntryKind::Symlink { to_dir };
         }
         Ok(out)
     }

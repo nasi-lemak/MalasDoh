@@ -21,6 +21,8 @@ pub struct FindWindow {
     /// The result the keyboard is on (↑/↓, letters; Enter opens it).
     sel: crate::listsel::Selection<String>,
     scroll_to: Option<String>,
+    /// Just opened: the keyboard goes to the name.
+    focus: bool,
 }
 
 /// Results are cut at this many.
@@ -56,6 +58,7 @@ impl Default for FindWindow {
             searched: false,
             sel: Default::default(),
             scroll_to: None,
+            focus: false,
         }
     }
 }
@@ -63,6 +66,7 @@ impl Default for FindWindow {
 impl FindWindow {
     pub fn show(&mut self, dir: &str) {
         self.open = true;
+        self.focus = true;
         if !self.running {
             self.dir = dir.to_string();
         }
@@ -108,6 +112,9 @@ impl FindWindow {
                             .hint_text("*.conf, nginx*, …")
                             .desired_width(crate::dlg::field_width(ui, 250.0)),
                     );
+                    if std::mem::take(&mut self.focus) {
+                        r.request_focus();
+                    }
                     go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.end_row();
                     ui.label("Containing");

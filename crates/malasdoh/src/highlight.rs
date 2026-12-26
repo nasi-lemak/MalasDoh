@@ -67,6 +67,7 @@ pub fn detect(path: &str, text: &str) -> Lang {
         "sh" | "bash" | "zsh" | "ksh" => return Lang::Shell,
         "xml" | "html" | "htm" | "svg" | "xhtml" | "plist" => return Lang::Xml,
         "env" => return Lang::Env,
+        "log" | "txt" | "md" | "csv" | "out" | "err" => return Lang::Plain,
         _ => {}
     }
     if name == ".env" || name.starts_with(".env.") {
@@ -523,6 +524,7 @@ pub fn layout(
                 let mut f = fmt(pal.color(tok));
                 if let Some(i) = hit {
                     f.background = if Some(i) == current { current_bg } else { hit_bg };
+                    f.color = crate::look::readable(f.color, f.background);
                 }
                 if tok == Tok::Comment {
                     f.italics = true;
@@ -606,6 +608,20 @@ mod tests {
         let t = tokenize_line(Lang::Xml, "<a href=\"x\"><!-- c", &mut st);
         assert!(t.iter().any(|(_, k)| *k == Tok::Comment));
         assert!(st.in_xml_comment);
+    }
+
+    #[test]
+    fn matches_can_be_read_in_every_theme() {
+        let text = "a b a\n# a\n";
+        let hits: Vec<_> = text.match_indices('a').map(|(i, m)| i..i + m.len()).collect();
+        for t in &crate::look::builtin() {
+            let v = crate::look::visuals(t, None);
+            let pal = Palette::new(v.text_color(), &crate::look::Semantic::new(t, &v).syntax);
+            let job = layout(text, Lang::Directive, &hits, Some(1), &egui::FontId::monospace(12.0), &pal);
+            let marked = job.sections.iter().filter(|s| s.format.background != Color32::TRANSPARENT);
+            let worst = marked.map(|s| crate::look::contrast(s.format.color, s.format.background)).fold(99.0, f32::min);
+            assert!((4.4..99.0).contains(&worst), "{worst}");
+        }
     }
 
     #[test]

@@ -825,7 +825,7 @@ impl Editor {
         let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
         let digits = starts.len().to_string().len();
         let found = self.find.open.then(|| self.find.matches.get(self.find.current)).flatten();
-        let mark = crate::look::sem(ui.ctx()).warn;
+        let mark = crate::look::sem(ui.ctx()).syntax.find_current;
         let mut area = egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("light", self.id));
         if let Some(line) = self.scroll_to_line.take() {
             let row = row_h + ui.spacing().item_spacing.y;
@@ -848,7 +848,7 @@ impl Editor {
                     Some(r) => {
                         let (a, b) = (r.start - from, r.end - from);
                         job.append(&line[..a], 0.0, plain(text));
-                        let hit = egui::TextFormat { background: mark.gamma_multiply(0.4), ..plain(text) };
+                        let hit = egui::TextFormat { background: mark, ..plain(crate::look::readable(text, mark)) };
                         job.append(&line[a..b], 0.0, hit);
                         job.append(&line[b..], 0.0, plain(text));
                     }

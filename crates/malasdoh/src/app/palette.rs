@@ -400,7 +400,20 @@ impl App {
             Cmd::CloseConnection => active.into_iter().for_each(|id| self.tab_act(tabs::Act::Close(id))),
             Cmd::EditConnection => active.into_iter().for_each(|id| self.tab_act(tabs::Act::Edit(id))),
             Cmd::RunOnMany => self.multi.open = true,
-            Cmd::EditOnMany => self.multi_edit.open = true,
+            Cmd::EditOnMany => {
+                // With the file in front, unless another's edits are there.
+                let front = session.and_then(|s| {
+                    let Some(Pane::Editor(id)) = s.active else { return None };
+                    let e = s.editors.iter().find(|e| e.id == id)?;
+                    Some((e.session.path.clone(), s.profile.id, e.access.is_sudo()))
+                });
+                self.multi_edit.open = true;
+                if let Some((path, from, sudo)) = front
+                    && self.multi_edit.unsaved().is_none()
+                {
+                    self.multi_edit.show_with(path, from, sudo);
+                }
+            }
             // Only the one in front: the others are for you to add.
             Cmd::TypeIntoMany => self.broadcast = Some(active.into_iter().collect()),
             Cmd::Snippets => self.show_snippets = true,

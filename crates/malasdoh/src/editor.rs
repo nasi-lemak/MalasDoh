@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use egui::RichText;
 use malasdoh_core::diff::{self, Diff};
-use malasdoh_core::edit::{Access, EditSession, SaveReport, Settled, Stage};
+use malasdoh_core::edit::{Access, EditSession, Over, SaveReport, Settled, Stage};
 use malasdoh_core::validate::{CheckOutcome, CheckWhen, ValidationRule};
 
 use crate::dlg::{at_most, count, enter, escape, fit_modal};
@@ -200,10 +200,10 @@ impl SaveNote {
 }
 
 pub enum EditorAction {
-    /// Write now. `force` overwrites a newer server copy, or makes a deleted
-    /// file again.
+    /// Write now. `over`: over a newer copy on the server that was shown, or
+    /// a deleted file made again.
     Save {
-        force: bool,
+        over: Over,
         /// Run the file's config check (if it has one and it is switched on).
         check: bool,
     },
@@ -403,7 +403,7 @@ impl Editor {
             self.state = State::Review(diff::diff(&self.session.base_text, &self.text, 3));
             None
         } else {
-            Some(EditorAction::Save { force: false, check: true })
+            Some(EditorAction::Save { over: Over::Nothing, check: true })
         }
     }
 
@@ -1094,7 +1094,7 @@ impl Editor {
                         if t.kind == TroubleKind::Missing
                             && ui.add_enabled(on, egui::Button::new("Create it with my version")).clicked()
                         {
-                            action = Some(EditorAction::Save { force: true, check: true });
+                            action = Some(EditorAction::Save { over: Over::Deleted, check: true });
                         }
                     }
                 }
@@ -1181,7 +1181,7 @@ impl Editor {
                         if ui.add_enabled(at.connected, save).on_hover_text(key).clicked()
                             || (at.connected && enter(ui, careful))
                         {
-                            action = Some(EditorAction::Save { force: false, check: true });
+                            action = Some(EditorAction::Save { over: Over::Nothing, check: true });
                         }
                         if ui.button("Keep editing").on_hover_text("Esc").clicked() || escape(ui) {
                             close = true;
@@ -1247,7 +1247,7 @@ impl Editor {
                     ui.label(RichText::new("Or keep only one of them").strong());
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(at.connected, look::danger(ui, "Overwrite the server's version")).clicked() {
-                            action = Some(EditorAction::Save { force: true, check: true });
+                            action = Some(EditorAction::Save { over: Over::Seen(theirs.clone()), check: true });
                         }
                         ui.label("Their change is lost from the server. It is backed up on this computer first.");
                     });
@@ -1335,7 +1335,7 @@ impl Editor {
                             .on_hover_text("Writes it although the check failed. The original is backed up first.")
                             .clicked()
                         {
-                            action = Some(EditorAction::Save { force: false, check: false });
+                            action = Some(EditorAction::Save { over: Over::Nothing, check: false });
                         }
                     });
                 });
@@ -1350,7 +1350,7 @@ impl Editor {
                     ui.label("Creating it again makes a new file, owned by you, that anyone on the server can read.");
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(at.connected, egui::Button::new("Create it with my version")).clicked() {
-                            action = Some(EditorAction::Save { force: true, check: true });
+                            action = Some(EditorAction::Save { over: Over::Deleted, check: true });
                         }
                         if ui.button("Copy my version").clicked() {
                             ui.ctx().copy_text(self.text.clone());
@@ -1526,11 +1526,11 @@ mod tests {
         e.state = review();
         assert!(press(&mut e, &who("Production"), Key::Enter, Modifiers::NONE).is_none());
         let saved = press(&mut e, &who("Production"), Key::Enter, Modifiers::COMMAND);
-        assert!(matches!(saved, Some(EditorAction::Save { force: false, check: true })));
+        assert!(matches!(saved, Some(EditorAction::Save { over: Over::Nothing, check: true })));
         let mut e = editor("a\n", "b\n");
         e.state = review();
         let saved = press(&mut e, &who("Staging"), Key::Enter, Modifiers::NONE);
-        assert!(matches!(saved, Some(EditorAction::Save { force: false, check: true })));
+        assert!(matches!(saved, Some(EditorAction::Save { over: Over::Nothing, check: true })));
     }
 
     #[test]

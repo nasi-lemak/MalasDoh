@@ -10,6 +10,7 @@ pub mod edit;
 pub mod environment;
 pub mod export;
 pub mod forward;
+pub mod guarded;
 pub mod import;
 pub mod journal;
 pub mod keys;

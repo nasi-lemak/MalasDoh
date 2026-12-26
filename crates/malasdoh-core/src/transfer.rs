@@ -9,10 +9,12 @@
 //!   and end;
 //! - nobody sees half a file: downloads and new uploads are written under a
 //!   temporary name (`name.malasdoh-part`, `.name.malasdoh-part` on the
-//!   server) and renamed when complete. Files that already exist on the
-//!   server are written in place instead, so their owner, group,
-//!   permissions and hard links stay as they are (the same choice as the
-//!   editor);
+//!   server) and renamed when complete. A file that already exists on the
+//!   server is not replaced by the new one but gets its contents, copied by
+//!   the server once all of them are there, so its owner, group, permissions
+//!   and hard links stay as they are (the same choice as the editor) and
+//!   stopping halfway leaves it alone. Only a server without a shell gets
+//!   them written straight into the file;
 //! - modification times are kept both ways;
 //! - finished files are compared by SHA-256, computed on the server with
 //!   `sha256sum` (or `shasum`), so nothing is read back over the network.
@@ -94,10 +96,26 @@ pub struct FileTask {
     pub status: Status,
     /// A previous run left part of this file: continue it if it checks out.
     pub resume: bool,
-    /// An upload over a file that was already on the server, written in
-    /// place rather than under a temporary name.
-    pub in_place: bool,
+    /// Whether something was at the destination when the user was asked
+    /// about replacing it. What turns up there later is left alone.
+    pub replaces: Option<bool>,
+    how: How,
     verified: bool,
+}
+
+/// How an upload gets to its place, decided when it is first tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum How {
+    #[default]
+    Undecided,
+    /// A new file: sent under a temporary name, then renamed.
+    New,
+    /// Over a file already there: sent under a temporary name, then copied
+    /// into it by the server.
+    Over,
+    /// Over a file already there, straight into it: until it is finished,
+    /// that file is part old, part new.
+    InPlace,
 }
 
 impl FileTask {
@@ -110,7 +128,8 @@ impl FileTask {
             mode,
             status: Status::Waiting,
             resume: false,
-            in_place: false,
+            replaces: None,
+            how: How::Undecided,
             verified: false,
         }
     }
@@ -130,6 +149,14 @@ pub struct Job {
 }
 
 impl Job {
+    /// The files at these indexes replace something, and the user has been
+    /// asked; the others are new.
+    pub fn set_replaces(&mut self, replaced: &[crate::replace::Replaced]) {
+        for (i, f) in self.files.iter_mut().enumerate() {
+            f.replaces = Some(replaced.iter().any(|r| r.index == i));
+        }
+    }
+
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
@@ -152,15 +179,15 @@ impl Job {
             .collect()
     }
 
-    /// Files written in place on the server and not finished: the server
-    /// has an incomplete copy until the job is resumed.
+    /// Files written straight into and not finished: what the server has is
+    /// incomplete until the job is resumed.
     pub fn incomplete_on_server(&self) -> Vec<String> {
         if self.way != Way::Up {
             return Vec::new();
         }
         self.files
             .iter()
-            .filter(|f| f.status != Status::Done && f.resume && f.in_place)
+            .filter(|f| f.status != Status::Done && f.resume && f.how == How::InPlace)
             .map(|f| f.remote.clone())
             .collect()
     }
@@ -199,22 +226,23 @@ fn local_mode(_: &std::fs::Metadata) -> Option<u32> {
 // ---------------------------------------------------------------------------
 // Planning
 
-/// Upload `locals` (files or folders) into `remote_dir`.
-/// A job for files whose paths are already known (folder sync).
-pub fn job_of(way: Way, files: Vec<(PathBuf, String, u64)>) -> Job {
+/// A job for files whose paths are already known (folder sync), and whether
+/// each replaces one.
+pub fn job_of(way: Way, files: Vec<(PathBuf, String, u64, bool)>) -> Job {
     let files = files
         .into_iter()
-        .map(|(local, remote, size)| {
+        .map(|(local, remote, size, replaces)| {
             let mode = match way {
                 Way::Up => std::fs::metadata(&local).ok().and_then(|m| local_mode(&m)),
                 Way::Down => None,
             };
-            FileTask::new(local, remote, size, None, mode)
+            FileTask { replaces: Some(replaces), ..FileTask::new(local, remote, size, None, mode) }
         })
         .collect();
     Job { way, files, ..Default::default() }
 }
 
+/// Upload `locals` (files or folders) into `remote_dir`.
 pub fn plan_upload(locals: &[PathBuf], remote_dir: &str, opts: &TransferOptions) -> Result<Job> {
     let mut job = Job { way: Way::Up, ..Default::default() };
     for l in locals {
@@ -275,7 +303,47 @@ pub async fn plan_download(fs: &RemoteFs, remotes: &[String], local_dir: &Path, 
             ));
         }
     }
+    leave_out_twins(&mut job, cfg!(any(windows, target_os = "macos")));
     Ok(job)
+}
+
+/// `README` and `readme` are two files on the server, but one on Windows and
+/// on most Macs: copying both would leave one of them, or a mix. The first is
+/// copied and the others named.
+fn leave_out_twins(job: &mut Job, one_case: bool) {
+    if !one_case {
+        return;
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut left = Vec::new();
+    job.files.retain(|f| {
+        let first = seen.entry(f.local.to_string_lossy().to_lowercase()).or_insert_with(|| f.remote.clone());
+        if *first != f.remote {
+            left.push(format!("{} (this computer cannot keep it next to {})", f.remote, file_name(first)));
+        }
+        *first == f.remote
+    });
+    job.skipped.append(&mut left);
+}
+
+/// The second half of a copy between servers: what `down` brought into the
+/// folder `from`, on its way into `dest`, with the permissions it had.
+pub fn relay(down: &Job, from: &Path, dest: &str) -> Job {
+    let place = |p: &Path| {
+        let rel = p.strip_prefix(from).unwrap_or(p);
+        rel.components().fold(dest.to_string(), |d, c| join(&d, &c.as_os_str().to_string_lossy()))
+    };
+    Job {
+        way: Way::Up,
+        remote_dirs: down.local_dirs.iter().map(|d| place(d)).collect(),
+        files: down
+            .files
+            .iter()
+            .filter(|f| f.status == Status::Done)
+            .map(|f| FileTask::new(f.local.clone(), place(&f.local), f.size, f.mtime, f.mode))
+            .collect(),
+        ..Default::default()
+    }
 }
 
 async fn walk_remote(
@@ -387,7 +455,7 @@ pub async fn run(
                             .get(&parent(&task.remote))
                             .and_then(|names| names.as_ref())
                             .map(|names| names.contains(file_name(&task.remote)));
-                        upload(fs, &mut task, known, progress).await
+                        upload(fs, &mut task, known, checker, progress).await
                     }
                 }
             }
@@ -410,11 +478,9 @@ pub async fn run(
             Err(e) if e.is::<crate::ssh::Cancelled>() => {
                 stopped = true;
                 f.status = Status::Waiting;
-                f.resume = true;
             }
             Err(e) => {
                 f.status = Status::Failed(format!("{e:#}"));
-                f.resume = true;
             }
         }
     }
@@ -432,15 +498,16 @@ pub async fn run(
 }
 
 /// Remove what unfinished files left behind (not files written in place,
-/// which are the user's own files).
+/// which are the user's own files: those can still be finished).
 pub async fn discard_partials(fs: &RemoteFs, job: &mut Job) {
     for f in job.files.iter_mut().filter(|f| f.status != Status::Done && f.resume) {
         match job.way {
             Way::Down => {
                 let _ = std::fs::remove_file(local_part(&f.local));
             }
-            Way::Up if !f.in_place && !fs.is_shell() => {
-                let _ = fs.remove(&remote_part(&f.remote)).await;
+            Way::Up if f.how == How::InPlace => continue,
+            Way::Up if !fs.is_shell() => {
+                let _ = fs.remove_file(&remote_part(&f.remote)).await;
             }
             Way::Up => {}
         }
@@ -544,13 +611,22 @@ async fn download(fs: &RemoteFs, task: &mut FileTask, progress: &Progress) -> Re
         bail!("{} changed while it was being downloaded ({} bytes, expected {})", task.remote, size, task.size);
     }
     set_local_mtime(&part, task.mtime)?;
+    if task.replaces == Some(false) && task.local.symlink_metadata().is_ok() {
+        bail!("{} appeared meanwhile, so it was not replaced", task.local.display());
+    }
     std::fs::rename(&part, &task.local).with_context(|| format!("saving {}", task.local.display()))?;
     progress.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
 /// `known`: whether the file is on the server, if a folder listing said so.
-async fn upload(fs: &RemoteFs, task: &mut FileTask, known: Option<bool>, progress: &Progress) -> Result<()> {
+async fn upload(
+    fs: &RemoteFs,
+    task: &mut FileTask,
+    known: Option<bool>,
+    checker: Option<&Checker>,
+    progress: &Progress,
+) -> Result<()> {
     progress.set_current(&task.remote);
     let m = std::fs::metadata(&task.local).with_context(|| format!("reading {}", task.local.display()))?;
     changed(task, m.len(), local_mtime(&m));
@@ -570,47 +646,100 @@ async fn upload(fs: &RemoteFs, task: &mut FileTask, known: Option<bool>, progres
             Err(_) => None,
         },
     };
-    // Decided on the first try; a resumed file carries on the same way.
-    if !task.resume {
-        task.in_place = existing.is_some();
-    } else if task.in_place && existing.is_none() {
-        // Deleted on the server since: start it as a new file.
-        task.in_place = false;
-        task.resume = false;
-    }
-    let target = if task.in_place { task.remote.clone() } else { remote_part(&task.remote) };
-    let mut start = 0;
-    if task.resume {
-        let have = if task.in_place { existing } else { fs.stat(&target).await.ok().and_then(|m| m.size) };
-        if let Some(have) = have
-            && have <= task.size
-            && prefix_matches(fs, &task.local, &target, have).await?
-        {
-            start = have;
+    // Decided on the first try; a resumed file carries on the same way,
+    // unless the file it goes over went away, or came.
+    task.how = match (task.how, existing) {
+        (How::InPlace, None) => {
+            task.resume = false;
+            How::New
+        }
+        (_, None) => How::New,
+        (How::InPlace, Some(_)) => How::InPlace,
+        (How::New | How::Undecided, Some(_)) if task.resume || task.replaces == Some(false) => {
+            // Or it is this very file, put there just as the connection went.
+            let there = match checker {
+                Some(c) => c.sha256(std::slice::from_ref(&task.remote)).await.ok().and_then(|mut h| h.pop()).flatten(),
+                None => None,
+            };
+            if there.is_none() || there != Some(local_sha256(&task.local).await?) {
+                bail!("{} appeared on the server meanwhile, so it was not replaced", task.remote);
+            }
+            task.resume = false;
+            progress.done_bytes.fetch_add(task.size, Ordering::Relaxed);
+            progress.done_files.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        (_, Some(_)) => match checker {
+            Some(c) if c.tool().await.is_some() => How::Over,
+            _ => How::InPlace,
+        },
+    };
+    let part = remote_part(&task.remote);
+    if task.how != How::InPlace {
+        let start = match task.resume {
+            true => fs.stat(&part).await.ok().and_then(|m| m.size).unwrap_or(0),
+            false => 0,
+        };
+        // Readable by others only once it is in its place.
+        let mode = if task.how == How::Over { Some(0o600) } else { task.mode };
+        match send(fs, task, &part, start, mode, progress).await {
+            Ok(()) => {}
+            // No new files in that folder, but the file itself may be
+            // writable all the same.
+            Err(e) if task.how == How::Over && !task.resume && !e.is::<crate::ssh::Cancelled>() => {
+                task.how = How::InPlace;
+            }
+            Err(e) => return Err(e),
         }
     }
-    let mode = if task.in_place { None } else { task.mode };
+    match (task.how, checker) {
+        // The time set on the temporary file goes with it.
+        (How::New, _) => fs.rename(&part, &task.remote).await.with_context(|| {
+            format!("{} appeared on the server meanwhile; the upload is kept as {part}", task.remote)
+        })?,
+        (How::Over, Some(c)) => {
+            progress.set_current(&format!("Replacing {}…", task.remote));
+            c.copy_over(&part, &task.remote).await?;
+        }
+        _ => {
+            let start = if task.resume { existing.unwrap_or(0) } else { 0 };
+            let target = task.remote.clone();
+            send(fs, task, &target, start, None, progress).await?;
+        }
+    }
+    task.resume = false;
+    progress.done_files.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Send the file to `target`, continuing after the `have` bytes that are
+/// there if they are the same.
+async fn send(
+    fs: &RemoteFs,
+    task: &mut FileTask,
+    target: &str,
+    have: u64,
+    mode: Option<u32>,
+    progress: &Progress,
+) -> Result<()> {
+    let mut start = 0;
+    if have > 0 && have <= task.size && prefix_matches(fs, &task.local, target, have).await? {
+        start = have;
+    }
     progress.done_bytes.fetch_add(start, Ordering::Relaxed);
     progress.resumed_bytes.fetch_add(start, Ordering::Relaxed);
-    task.resume = true;
     let mut src = std::fs::File::open(&task.local)?;
     src.seek(SeekFrom::Start(start))?;
     let mut src = tokio::fs::File::from_std(src);
     let mtime = task.mtime.map(|t| t as u32);
+    // Something to continue exists from the moment the target is open.
     let written = fs
-        .write_from_offset(&target, start, &mut src, mode, mtime, progress)
+        .write_from_offset(target, start, &mut src, mode, mtime, &mut task.resume, progress)
         .await
         .with_context(|| format!("uploading {}", task.remote))?;
     if start + written != task.size {
         bail!("{} changed while it was being uploaded", task.local.display());
     }
-    if !task.in_place {
-        // The time set on the temporary file goes with it.
-        fs.rename(&target, &task.remote).await.with_context(|| {
-            format!("{} appeared on the server meanwhile; the upload is kept as {target}", task.remote)
-        })?;
-    }
-    progress.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -655,6 +784,44 @@ impl Checker {
             .await
     }
 
+    /// Copy the finished upload `part` into the existing file `target` and
+    /// remove it. The server does it, and carries on if the connection goes.
+    async fn copy_over(&self, part: &str, target: &str) -> Result<()> {
+        const SCRIPT: &str = concat!(
+            r#"LC_ALL=C; export LC_ALL; trap "" HUP PIPE; s() { wc -c < "$1" | tr -d " "; }; "#,
+            r#"n=$(s "$1") && o=$(s "$2") || exit 40; "#,
+            r#"a=$(df -Pk -- "$2" 2>/dev/null | awk "NR==2{print \$4}"); "#,
+            r#"if [ -n "$a" ] && [ "$(((n-o)/1024))" -gt "$a" ]; then exit 41; fi; "#,
+            r#": >> "$2" || exit 42; "#,
+            r#"cat -- "$1" > "$2" && [ "$(s "$2")" = "$n" ] || exit 43; "#,
+            r#"touch -r "$1" -- "$2" 2>/dev/null; rm -f -- "$1"; exit 0"#,
+        );
+        let args = format!("{} {}", shell_quote(part), shell_quote(target));
+        let r = self.exec(&format!("sh -c {} sh {args}", shell_quote(SCRIPT))).await?;
+        let why = r.stderr_text();
+        match r.status {
+            Some(0) => Ok(()),
+            Some(41) => bail!("not enough space on the server; {target} was not touched"),
+            Some(40 | 42) => bail!("{target} cannot be written, and was not touched: {why}"),
+            Some(43) => bail!(
+                "{target} is incomplete: the server could not write all of it ({why}). The whole new version is \
+                 there as {part}; Retry puts it in place"
+            ),
+            _ => bail!("no answer from the server while it was replacing {target}; Retry finishes it {why}"),
+        }
+    }
+
+    /// Run a command, as root if this checks as root.
+    async fn exec(&self, command: &str) -> Result<crate::ssh::ExecOutput> {
+        match &self.sudo {
+            None => self.conn.exec(command, None).await,
+            Some(pw) => {
+                let stdin = format!("{}\n", pw.as_deref().unwrap_or(""));
+                self.conn.exec(&format!("sudo -S -p '' -- {command}"), Some(stdin.as_bytes())).await
+            }
+        }
+    }
+
     /// The SHA-256 of each path, in order, or `None` for a file that could
     /// not be read. Fails when the server has no tool for it.
     pub async fn sha256(&self, paths: &[String]) -> Result<Vec<Option<String>>> {
@@ -665,14 +832,7 @@ impl Checker {
                 "for f do if h=$({tool} < \"$f\" 2>/dev/null); then echo \"${{h%% *}}\"; else echo -; fi; done"
             );
             let args: Vec<String> = batch.iter().map(|p| shell_quote(p)).collect();
-            let (cmd, stdin) = match &self.sudo {
-                None => (format!("sh -c {} sh {}", shell_quote(&script), args.join(" ")), None),
-                Some(pw) => (
-                    format!("sudo -S -p '' -- sh -c {} sh {}", shell_quote(&script), args.join(" ")),
-                    Some(format!("{}\n", pw.as_deref().unwrap_or("")).into_bytes()),
-                ),
-            };
-            let r = self.conn.exec(&cmd, stdin.as_deref()).await?;
+            let r = self.exec(&format!("sh -c {} sh {}", shell_quote(&script), args.join(" "))).await?;
             let lines: Vec<String> = String::from_utf8_lossy(&r.stdout).lines().map(str::to_string).collect();
             if lines.len() != batch.len() {
                 bail!("hashing on the server failed: {}", String::from_utf8_lossy(&r.stderr).trim());
@@ -750,5 +910,33 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
             1 => "1 file could not be read on the server to compare".into(),
             n => format!("{n} files could not be read on the server to compare"),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_differ_in_case_only() {
+        let f = |n: &str| FileTask::new(Path::new("/d").join(n), format!("/srv/{n}"), 1, None, None);
+        let mut job = Job { files: vec![f("README"), f("readme"), f("other")], ..Default::default() };
+        leave_out_twins(&mut job, false);
+        assert_eq!(job.files.len(), 3);
+        leave_out_twins(&mut job, true);
+        assert_eq!(job.files.iter().map(|f| f.remote.as_str()).collect::<Vec<_>>(), ["/srv/README", "/srv/other"]);
+        assert_eq!(job.skipped, ["/srv/readme (this computer cannot keep it next to README)"]);
+    }
+
+    #[test]
+    fn relayed_files_keep_their_permissions() {
+        let mut key = FileTask::new("/tmp/x/app/tls.key".into(), "/srv/app/tls.key".into(), 3, Some(7), Some(0o600));
+        key.status = Status::Done;
+        let mut failed = key.clone();
+        failed.status = Status::Failed("no".into());
+        let down = Job { local_dirs: vec!["/tmp/x/app".into()], files: vec![key, failed], ..Default::default() };
+        let up = relay(&down, Path::new("/tmp/x"), "/opt");
+        assert_eq!((up.remote_dirs, up.files.len()), (vec!["/opt/app".to_string()], 1));
+        assert_eq!((up.files[0].remote.as_str(), up.files[0].mode), ("/opt/app/tls.key", Some(0o600)));
     }
 }

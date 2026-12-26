@@ -1622,11 +1622,19 @@ impl App {
 
     fn start_cross_copy(&mut self, c: CrossCopy) {
         let Some(to) = c.to else { return };
-        let src =
-            self.sessions.iter().find(|s| s.id == c.from).and_then(|s| s.fs().map(|fs| (fs, s.profile.display_name())));
-        let Some((src_fs, src_name)) = src else { return self.notify("The source connection is gone", true) };
+        let src = self
+            .sessions
+            .iter()
+            .find(|s| s.id == c.from)
+            .and_then(|s| Some((s.fs()?, s.checker()?, s.profile.display_name())));
+        let Some((src_fs, src_check, src_name)) = src else {
+            return self.notify("The source connection is gone", true);
+        };
         let Some(dst) = self.sessions.iter_mut().find(|s| s.id == to) else { return };
-        let Some(dst_fs) = dst.fs() else { return };
+        let (Some(dst_fs), Some(dst_check)) = (dst.fs(), dst.checker()) else { return };
+        let limit = dst.transfer_limit(self.shared.transfer.read().unwrap().parallel);
+        let backups =
+            malasdoh_core::edit::host_backup_dir(&self.shared.paths.backups_dir(), &dst.profile.host, dst.profile.port);
         let dest = c.dest.trim().to_string();
         let replace = c.replace;
         let tmp_root = self.shared.paths.edit_cache_dir();
@@ -1638,26 +1646,19 @@ impl App {
             let name = malasdoh_core::sftp::file_name(&p);
             let label = format!("Copy {name} from {src_name} to {}:{dest}", dst.profile.display_name());
             let (id, progress) = dst.add_transfer(label);
-            let (src_fs, dst_fs, dest, tmp) = (
-                src_fs.clone(),
-                dst_fs.clone(),
-                dest.clone(),
-                tmp_root.join(format!("copy-{}", uuid::Uuid::new_v4().simple())),
-            );
+            let work = crate::relay::Relay {
+                src: (src_fs.clone(), src_check.clone()),
+                dst: (dst_fs.clone(), dst_check.clone()),
+                dest: dest.clone(),
+                replace,
+                tmp: tmp_root.join(format!("copy-{}", uuid::Uuid::new_v4().simple())),
+                backups: backups.clone(),
+                opts: self.shared.transfer.read().unwrap().clone(),
+                limit: limit.clone(),
+            };
             let events = events.clone();
             self.shared.rt.spawn(async move {
-                let result = async {
-                    let target = malasdoh_core::sftp::join(&dest, malasdoh_core::sftp::file_name(&p));
-                    if !replace && dst_fs.exists(&target).await? {
-                        anyhow::bail!("Not copied: {target} already exists. To overwrite it, copy again with \"Replace items that already exist there\".");
-                    }
-                    malasdoh_core::paths::create_private_dir(&tmp)?;
-                    let local = src_fs.download(&p, &tmp, &progress).await?;
-                    let done = dst_fs.upload(&local, &dest, &progress).await?;
-                    anyhow::Ok(format!("Copied to {done}"))
-                }
-                .await;
-                let _ = std::fs::remove_dir_all(&tmp);
+                let result = work.run(&p, &progress).await;
                 events.session(
                     to,
                     crate::session::SessionMsg::TransferDone { id, result: result.map_err(|e| format!("{e:#}")) },

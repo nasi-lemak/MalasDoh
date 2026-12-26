@@ -150,6 +150,14 @@ impl ShellFs {
             .map(drop)
     }
 
+    pub(crate) async fn remove_file(&self, path: &str) -> Result<()> {
+        self.run(&format!("rm -f -- {}", q(path)), &format!("removing {path}")).await.map(drop)
+    }
+
+    pub(crate) async fn remove_empty_dir(&self, path: &str) -> Result<()> {
+        self.run(&format!("rmdir -- {}", q(path)), &format!("removing directory {path}")).await.map(drop)
+    }
+
     /// Remove a file, symlink or tree (symlinks are removed, not followed).
     pub(crate) async fn remove(&self, path: &str) -> Result<()> {
         if path.trim_end_matches('/').is_empty() {

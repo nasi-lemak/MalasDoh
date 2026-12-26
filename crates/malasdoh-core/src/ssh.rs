@@ -939,6 +939,8 @@ impl Shell {
 #[derive(Debug, Clone)]
 pub struct ExecOutput {
     pub status: Option<u32>,
+    /// The server does not run commands (an SFTP-only account).
+    pub refused: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -1132,12 +1134,18 @@ impl Connection {
             ch.data(input).await?;
         }
         ch.eof().await?;
-        let mut out = ExecOutput { status: None, stdout: Vec::new(), stderr: Vec::new() };
+        let mut out = ExecOutput { status: None, refused: false, stdout: Vec::new(), stderr: Vec::new() };
         while let Some(msg) = ch.wait().await {
             match msg {
                 ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => out.status = Some(exit_status),
+                // Nothing more comes after a refusal, not even a close.
+                ChannelMsg::Failure => {
+                    out.refused = true;
+                    let _ = ch.close().await;
+                    break;
+                }
                 ChannelMsg::Close => break,
                 _ => {}
             }

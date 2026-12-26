@@ -389,7 +389,7 @@ impl MultiEdit {
             let opts = SaveOptions {
                 local_backup_dir: Some(edit::host_backup_dir(&shared.paths.backups_dir(), &p.host, p.port)),
                 remote_backup: p.remote_backup,
-                force: false,
+                over: edit::Over::Nothing,
                 validation: find_rule(rules, &path).cloned(),
             };
             let entry = Session::journal_entry(p, &path, self.as_root);

@@ -27,6 +27,7 @@ mod multirun;
 mod patch_ui;
 mod queue;
 mod rdp_ui;
+mod relay;
 mod replace_ui;
 mod restore;
 mod session;

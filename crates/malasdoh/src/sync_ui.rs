@@ -374,6 +374,9 @@ struct Totals {
     folders: usize,
     del_server: usize,
     del_here: usize,
+    /// Of the files replaced or deleted on the server, those too big for a
+    /// backup.
+    too_big: usize,
     bytes: u64,
 }
 
@@ -382,6 +385,11 @@ impl Totals {
         let mut t = Self { bytes: plan.bytes(), ..Default::default() };
         for i in plan.items.iter().filter(|i| i.enabled) {
             let replaces = usize::from(i.replaces.is_some());
+            if matches!(i.action, Action::Upload { .. } | Action::DeleteRemote { .. })
+                && i.replaces.is_some_and(|size| size > malasdoh_core::replace::BACKUP_MAX)
+            {
+                t.too_big += 1;
+            }
             match i.action {
                 Action::Upload { .. } => (t.up += 1, t.up_replaces += replaces),
                 Action::Download { .. } => (t.down += 1, t.down_replaces += replaces),
@@ -431,7 +439,15 @@ impl Totals {
     fn ui(&self, ui: &mut egui::Ui, who: &Who, backed_up: bool) {
         let mut lines = Vec::new();
         if self.up_replaces + self.del_server > 0 {
-            let undo = if backed_up { "backed up first" } else { "NOT backed up (Settings > Transfers)" };
+            let undo = match (backed_up, self.too_big) {
+                (true, 0) => "backed up first".to_string(),
+                (true, n) => format!(
+                    "backed up first, except {} over {} (NOT backed up)",
+                    count(n, "file"),
+                    human_size(malasdoh_core::replace::BACKUP_MAX)
+                ),
+                (false, _) => "NOT backed up (Settings > Transfers)".to_string(),
+            };
             lines.push((
                 format!(
                     "On {}: {} replaced, {} deleted, {undo}.",
@@ -569,9 +585,10 @@ impl SyncWindow {
         let Some(it) = plan.items.iter().find(|i| i.rel == rel) else { return };
         let way = if matches!(it.action, Action::Upload { .. }) { Way::Up } else { Way::Down };
         let local = rel.split('/').fold(local.clone(), |p, c| p.join(c));
-        let file = transfer::job_of(way, vec![(local, malasdoh_core::sftp::join(remote, &rel), it.action_size())])
-            .files
-            .remove(0);
+        let file =
+            transfer::job_of(way, vec![(local, malasdoh_core::sftp::join(remote, &rel), it.action_size(), true)])
+                .files
+                .remove(0);
         let slot = TextSlot::default();
         self.showing = Some((rel, slot.clone()));
         let (fs, ctx) = (fs.clone(), ctx.clone());

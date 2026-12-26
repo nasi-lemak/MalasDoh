@@ -178,7 +178,15 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)?.write_all(contents)
+    let mut f = opts.open(path)?;
+    // Half a file would pass for a whole one later; a backup only counts once
+    // it is on the disk.
+    let written = f.write_all(contents).and_then(|()| f.sync_all());
+    if written.is_err() {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// Delete entries directly inside `dir` not modified for `age`. Used to clean

@@ -74,8 +74,14 @@ mod tests {
 
     fn session(path: &str) -> EditSession {
         let fmt = TextFormat { line_ending: LineEnding::CrLf, bom: false };
-        let mut s =
-            EditSession { path: path.into(), format: fmt, base_text: String::new(), base_hash: [0; 32], size: 0 };
+        let mut s = EditSession {
+            path: path.into(),
+            format: fmt,
+            base_text: String::new(),
+            base_hash: [0; 32],
+            size: 0,
+            mode: None,
+        };
         s.rebase(b"listen 80\r\n").unwrap();
         s
     }

@@ -185,11 +185,17 @@ impl Queue {
         };
         t.result = Some(match ended {
             Err(e) => Err(e),
-            Ok(Ended::Cancelled) => Ok(format!(
-                "Cancelled after {} of {}; the unfinished file was removed",
-                job.done(),
-                count(job.files.len(), "file")
-            )),
+            Ok(Ended::Cancelled) => {
+                let after = format!("Cancelled after {} of {}", job.done(), count(job.files.len(), "file"));
+                Ok(match (job.incomplete_on_server().len(), lost && job.way == Way::Up) {
+                    (0, false) => format!("{after}; unfinished copies were removed, and nothing else was replaced"),
+                    (0, true) => format!(
+                        "{after}. An unfinished copy may be left on the server, named .…{}",
+                        malasdoh_core::transfer::PART
+                    ),
+                    (n, _) => format!("{after}, with {} on the server left INCOMPLETE", count(n, "file")),
+                })
+            }
             Ok(_) => Ok(summary(&job)),
         });
         t.job = Some(job);
@@ -458,16 +464,21 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
     }
     let Some(job) = &t.job else { return };
     let incomplete = job.incomplete_on_server();
-    if !incomplete.is_empty() && t.is_unfinished() {
-        ui.label(
-            RichText::new(format!(
-                "{} on the server only partly overwritten until this finishes.",
-                count(incomplete.len(), "file")
-            ))
-            .small()
-            .color(warn),
-        )
-        .on_hover_text(incomplete.join("\n"));
+    if !incomplete.is_empty() && !t.is_active() {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                warn,
+                format!(
+                    "⚠ {} part old, part new on the server until this finishes. Its old version is in Backups… if it \
+                     was backed up.",
+                    crate::identity::several(&incomplete.iter().map(String::as_str).collect::<Vec<_>>(), 3)
+                ),
+            )
+            .on_hover_text(incomplete.join("\n"));
+            if t.state == State::Cancelled && ui.button("Finish the upload").clicked() {
+                out.push(Control::Resume(t.id));
+            }
+        });
     }
     let failures = job.failures();
     let has_details = !failures.is_empty() || !job.skipped.is_empty() || (job.unverified.is_some() && !t.is_active());

@@ -313,6 +313,7 @@ impl RemoteFs {
     /// is missing), and set its modification time to `mtime` as it is
     /// closed. From 0 the file is truncated first; from further on, what
     /// follows `offset` is replaced. Returns the bytes written.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_from_offset(
         &self,
         path: &str,
@@ -320,6 +321,7 @@ impl RemoteFs {
         r: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
         mode: Option<u32>,
         mtime: Option<u32>,
+        began: &mut bool,
         progress: &Progress,
     ) -> Result<u64> {
         let Backend::Sftp(s) = &self.b else { bail!("writing part of a file needs SFTP") };
@@ -333,6 +335,7 @@ impl RemoteFs {
             .open_with_flags_and_attributes(path, flags, attrs)
             .await
             .with_context(|| format!("opening {path} for writing"))?;
+        *began = true;
         if offset > 0 {
             tokio::io::AsyncSeekExt::seek(&mut f, std::io::SeekFrom::Start(offset)).await?;
         }
@@ -373,7 +376,7 @@ impl RemoteFs {
     ) -> Result<()> {
         match &self.b {
             Backend::Shell(sh) => sh.write_from(path, r, WriteMode::Upload(mode), Some(progress)).await,
-            Backend::Sftp(_) => self.write_from_offset(path, 0, r, mode, None, progress).await.map(drop),
+            Backend::Sftp(_) => self.write_from_offset(path, 0, r, mode, None, &mut false, progress).await.map(drop),
         }
     }
 
@@ -448,6 +451,22 @@ impl RemoteFs {
                 s.set_metadata(path, attrs).await.with_context(|| format!("changing permissions of {path}"))
             }
             Backend::Shell(sh) => sh.chmod(path, mode).await,
+        }
+    }
+
+    /// Delete one file or symlink; a folder is refused.
+    pub async fn remove_file(&self, path: &str) -> Result<()> {
+        match &self.b {
+            Backend::Sftp(s) => s.remove_file(path).await.with_context(|| format!("removing {path}")),
+            Backend::Shell(sh) => sh.remove_file(path).await,
+        }
+    }
+
+    /// Delete an empty folder; one with anything in it is refused.
+    pub async fn remove_empty_dir(&self, path: &str) -> Result<()> {
+        match &self.b {
+            Backend::Sftp(s) => s.remove_dir(path).await.with_context(|| format!("removing directory {path}")),
+            Backend::Shell(sh) => sh.remove_empty_dir(path).await,
         }
     }
 

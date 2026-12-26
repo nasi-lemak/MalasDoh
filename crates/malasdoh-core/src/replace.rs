@@ -266,6 +266,22 @@ pub fn journal_entry(base: crate::journal::Entry, backup: &Path, local: &Path) -
     }
 }
 
+/// The entry for a server file a folder sync deleted; `backup` has it.
+pub fn journal_deleted(base: crate::journal::Entry, backup: &Path) -> crate::journal::Entry {
+    let small = std::fs::metadata(backup).is_ok_and(|m| m.len() <= DIFF_MAX);
+    let old = std::fs::read(backup).ok().filter(|_| small).and_then(|b| text::decode(&b).ok());
+    let e = crate::journal::Entry {
+        time: crate::journal::now(),
+        outcome: crate::journal::Outcome::Deleted,
+        local_backup: Some(backup.to_path_buf()),
+        ..base
+    };
+    match old {
+        Some((old, _)) => e.with_change(&old, ""),
+        None => e,
+    }
+}
+
 /// Takes files out of `job` (by index), noting each with its reason in
 /// [`Job::skipped`].
 pub fn leave_out(job: &mut Job, drop: &[(usize, String)]) {
@@ -296,7 +312,10 @@ mod tests {
     fn leaving_out_keeps_the_rest_in_order() {
         let mut job = crate::transfer::job_of(
             Way::Up,
-            ["a", "b", "c", "d"].iter().map(|n| (PathBuf::from(format!("/l/{n}")), format!("/r/{n}"), 1)).collect(),
+            ["a", "b", "c", "d"]
+                .iter()
+                .map(|n| (PathBuf::from(format!("/l/{n}")), format!("/r/{n}"), 1, true))
+                .collect(),
         );
         leave_out(&mut job, &[(1, "same content".into()), (3, "kept".into())]);
         let left: Vec<&str> = job.files.iter().map(|f| f.remote.as_str()).collect();

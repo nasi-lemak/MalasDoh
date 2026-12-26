@@ -34,6 +34,8 @@ pub enum Outcome {
     Unconfirmed,
     /// Replaced by an upload (the old version is in its backup).
     Uploaded,
+    /// Deleted by a folder sync (it is in its backup).
+    Deleted,
 }
 
 impl Outcome {
@@ -44,7 +46,7 @@ impl Outcome {
 
     /// Anything but a plain save or upload.
     pub fn is_problem(self) -> bool {
-        !matches!(self, Outcome::Saved | Outcome::Uploaded)
+        !matches!(self, Outcome::Saved | Outcome::Uploaded | Outcome::Deleted)
     }
 
     pub fn label(self) -> &'static str {
@@ -55,6 +57,7 @@ impl Outcome {
             Outcome::VerifyFailed => "written, read-back DID NOT MATCH",
             Outcome::Unconfirmed => "written, NOT CONFIRMED",
             Outcome::Uploaded => "replaced by an upload",
+            Outcome::Deleted => "deleted by a sync",
         }
     }
 }
@@ -223,7 +226,11 @@ impl Journal {
             opts.mode(0o600);
         }
         let mut f = opts.open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
-        // One write per line, so a crash leaves at most one partial line.
+        // One write per line, so a crash leaves at most one partial line,
+        // which must not swallow this one.
+        if !ends_with_newline(&self.path) {
+            line.insert(0, '\n');
+        }
         f.write_all(line.as_bytes()).with_context(|| format!("writing {}", self.path.display()))?;
         Ok(())
     }
@@ -238,9 +245,10 @@ impl Journal {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
             };
-            for line in std::io::BufReader::new(f).lines() {
-                let line = line?;
-                if let Ok(e) = serde_json::from_str::<Entry>(&line) {
+            // As bytes: a line cut inside a character is only that line's
+            // problem.
+            for line in std::io::BufReader::new(f).split(b'\n') {
+                if let Ok(e) = serde_json::from_slice::<Entry>(&line?) {
                     out.push(e);
                 }
             }
@@ -248,6 +256,19 @@ impl Journal {
         out.reverse();
         Ok(out)
     }
+}
+
+fn ends_with_newline(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let last = || -> std::io::Result<u8> {
+        let mut f = std::fs::File::open(path)?;
+        f.seek(SeekFrom::End(-1))?;
+        let mut b = [0];
+        f.read_exact(&mut b)?;
+        Ok(b[0])
+    };
+    // An empty file has no last byte to read.
+    last().map_or(true, |b| b == b'\n')
 }
 
 #[cfg(test)]
@@ -281,9 +302,12 @@ mod tests {
         assert!(j.read().unwrap().is_empty());
         j.append(&entry("/etc/a").with_change("x\n", "y\n")).unwrap();
         j.append(&entry("/etc/b")).unwrap();
-        // A torn last line is ignored.
-        std::fs::OpenOptions::new().append(true).open(j.path()).unwrap().write_all(b"{\"time\":1").unwrap();
-        let all = j.read().unwrap();
+        // A torn line is ignored, wherever it was cut, and costs no other.
+        std::fs::OpenOptions::new().append(true).open(j.path()).unwrap().write_all(b"{\"path\":\"\xc3").unwrap();
+        assert_eq!(j.read().unwrap().len(), 2);
+        j.append(&entry("/etc/c")).unwrap();
+        let mut all = j.read().unwrap();
+        assert_eq!(all.remove(0).path, "/etc/c");
         assert_eq!(all.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["/etc/b", "/etc/a"]);
         assert_eq!((all[1].added, all[1].removed), (1, 1));
         assert!(all[1].patch.contains("-x\n+y\n"), "{}", all[1].patch);

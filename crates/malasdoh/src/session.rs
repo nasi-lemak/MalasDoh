@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use egui::RichText;
 use malasdoh_core::drafts::Draft;
-use malasdoh_core::edit::{self, Access, EditSession, RemoteIo, SaveError, SaveOptions, SaveReport};
+use malasdoh_core::edit::{self, Access, EditSession, Over, RemoteIo, SaveError, SaveOptions, SaveReport};
 use malasdoh_core::journal::{self, Journal};
 use malasdoh_core::known_hosts::KnownHosts;
 use malasdoh_core::profile::Profile;
@@ -244,7 +244,7 @@ pub enum AfterSudo {
     Open(String),
     Save {
         editor: u64,
-        force: bool,
+        over: Over,
         check: bool,
     },
     Reload(u64),
@@ -1515,13 +1515,13 @@ impl Session {
                             self.patch_check(text, base, strip, true, shared)
                         }
                         AfterSudo::PatchApply => self.patch_apply(shared, settings),
-                        AfterSudo::Save { editor, force, check } => {
+                        AfterSudo::Save { editor, over, check } => {
                             if let (Some(a), Some(ed)) =
                                 (self.sudo.clone(), self.editors.iter_mut().find(|e| e.id == editor))
                             {
                                 ed.access = a;
                             }
-                            self.save_editor(editor, force, check, shared, settings);
+                            self.save_editor(editor, over, check, shared, settings);
                         }
                         AfterSudo::Reload(id) => self.reload_editor(id, shared),
                         AfterSudo::LookAgain(id) => self.look_again(id, shared),
@@ -1850,7 +1850,7 @@ impl Session {
         }
     }
 
-    fn save_editor(&mut self, editor: u64, force: bool, check: bool, shared: &Shared, _settings: &Settings) {
+    fn save_editor(&mut self, editor: u64, over: Over, check: bool, shared: &Shared, _settings: &Settings) {
         let backup_root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
         let remote_backup = self.profile.remote_backup;
         let Some(sudo) = self.editors.iter().find(|e| e.id == editor).map(|e| e.access.is_sudo()) else { return };
@@ -1858,7 +1858,7 @@ impl Session {
             return self.editor_offline(editor);
         }
         // The password is forgotten on disconnecting: asked again here.
-        let Some(access) = self.access_for(sudo, AfterSudo::Save { editor, force, check }, shared) else {
+        let Some(access) = self.access_for(sudo, AfterSudo::Save { editor, over: over.clone(), check }, shared) else {
             return self.editor_busy(editor, "Checking sudo…");
         };
         let Some(io) = self.io(access.clone()) else { return self.editor_offline(editor) };
@@ -1868,7 +1868,7 @@ impl Session {
         let mut session = ed.session.clone();
         let text = ed.text.clone();
         let validation = if check && ed.check_enabled { ed.check.clone() } else { None };
-        let opts = SaveOptions { local_backup_dir: Some(backup_root), remote_backup, force, validation };
+        let opts = SaveOptions { local_backup_dir: Some(backup_root), remote_backup, over, validation };
         let (events, id) = (shared.events.clone(), self.id);
         let journal = Journal::new(shared.paths.journal_file());
         let entry = Self::journal_entry(&self.profile, &session.path, ed.access.is_sudo());
@@ -1980,6 +1980,10 @@ impl Session {
                 Ok(j) => malasdoh_core::replace::find(&fs, j, &dir, checker.as_ref()).await,
                 Err(_) => Vec::new(),
             };
+            let job = job.map(|mut j| {
+                j.set_replaces(&replaced);
+                j
+            });
             events.session(sid, SessionMsg::JobPlanned { id, job, replaced, place });
         });
     }
@@ -2008,12 +2012,16 @@ impl Session {
                 Ok(j) => malasdoh_core::replace::find(&fs, j, &dir.to_string_lossy(), checker.as_ref()).await,
                 Err(_) => Vec::new(),
             };
+            let job = job.map(|mut j| {
+                j.set_replaces(&replaced);
+                j
+            });
             events.session(sid, SessionMsg::JobPlanned { id, job, replaced, place });
         });
     }
 
     /// The limit on files copied at once, shared by this connection's transfers.
-    fn transfer_limit(&mut self, parallel: usize) -> Arc<tokio::sync::Semaphore> {
+    pub fn transfer_limit(&mut self, parallel: usize) -> Arc<tokio::sync::Semaphore> {
         let n = parallel.clamp(1, 16);
         match &self.transfer_limit {
             Some((have, sem)) if *have == n => sem.clone(),
@@ -2093,6 +2101,11 @@ impl Session {
                 });
             }
         }
+    }
+
+    /// Compares files by checksum on this server, as root when browsing so.
+    pub fn checker(&self) -> Option<Arc<transfer::Checker>> {
+        self.conn.clone().map(|c| Arc::new(transfer::Checker::new(c, self.checker_sudo())))
     }
 
     pub fn connection(&self) -> Option<Arc<Connection>> {
@@ -2297,7 +2310,7 @@ impl Session {
 
     pub fn editor_action(&mut self, editor: u64, action: EditorAction, shared: &Shared, settings: &Settings) {
         match action {
-            EditorAction::Save { force, check } => self.save_editor(editor, force, check, shared, settings),
+            EditorAction::Save { over, check } => self.save_editor(editor, over, check, shared, settings),
             EditorAction::Reload => self.reload_editor(editor, shared),
             EditorAction::LookAgain => self.look_again(editor, shared),
             EditorAction::PutBack => self.put_back(editor, shared),
@@ -2323,9 +2336,9 @@ impl Session {
                         if let Some(ed) = self.editors.iter_mut().find(|e| e.id == editor) {
                             ed.access = access;
                         }
-                        self.save_editor(editor, false, true, shared, settings);
+                        self.save_editor(editor, Over::Nothing, true, shared, settings);
                     }
-                    None => self.ensure_sudo(AfterSudo::Save { editor, force: false, check: true }, shared),
+                    None => self.ensure_sudo(AfterSudo::Save { editor, over: Over::Nothing, check: true }, shared),
                 }
             }
         }
@@ -2372,7 +2385,7 @@ impl Session {
             self.active = Some(Pane::Editor(id));
             // With review on this shows the diff first, as for any save.
             if ed.request_save(settings.review_before_save).is_some() {
-                self.save_editor(id, false, true, shared, settings);
+                self.save_editor(id, Over::Nothing, true, shared, settings);
             }
         }
     }
@@ -2471,7 +2484,7 @@ impl Session {
                         let opts = SaveOptions {
                             local_backup_dir: Some(backup_root.clone()),
                             remote_backup,
-                            force: false,
+                            over: Over::Nothing,
                             validation: find_rule(&rules, &path).cloned(),
                         };
                         let saved = io.save(&mut session, &text, &opts).await;
@@ -3248,11 +3261,12 @@ impl Session {
         let bases: Vec<_> = report
             .backups
             .iter()
-            .filter(|(rel, _, upload)| *upload && !failed.contains(rel.as_str()))
-            .map(|(rel, backup, _)| {
+            .filter(|(rel, ..)| !failed.contains(rel.as_str()))
+            .map(|(rel, backup, upload)| {
                 let path = sftp::join(remote, rel);
                 let local = rel.split('/').fold(local.to_path_buf(), |p, c| p.join(c));
-                (Self::journal_entry(&self.profile, &path, self.browser.root), local, backup.clone())
+                let base = Self::journal_entry(&self.profile, &path, self.browser.root);
+                (base, upload.then_some(local), backup.clone())
             })
             .collect();
         if bases.is_empty() {
@@ -3261,7 +3275,11 @@ impl Session {
         let journal = Journal::new(shared.paths.journal_file());
         shared.rt.spawn_blocking(move || {
             for (base, local, backup) in bases {
-                if let Err(e) = journal.append(&malasdoh_core::replace::journal_entry(base, &backup, &local)) {
+                let entry = match local {
+                    Some(local) => malasdoh_core::replace::journal_entry(base, &backup, &local),
+                    None => malasdoh_core::replace::journal_deleted(base, &backup),
+                };
+                if let Err(e) = journal.append(&entry) {
                     tracing::warn!("could not write the change journal: {e:#}");
                 }
             }

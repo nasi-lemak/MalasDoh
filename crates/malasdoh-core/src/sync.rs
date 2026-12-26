@@ -4,7 +4,12 @@
 //! Files are compared by size and modification time (to the second, with a
 //! two-second allowance for FAT and SMB). After copying, the destination's
 //! time is set to the source's, so the next comparison sees them as equal.
-//! Symlinks and special files are reported and skipped, never followed.
+//! Symlinks and special files are reported and skipped, never followed, and
+//! neither is anything on the other side in the same place: a link is not "no
+//! file here", and copying over one would write to wherever it points.
+//!
+//! A folder is deleted file by file, each in the plan (and backed up, on the
+//! server), and then only if nothing else turns out to be in it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -102,6 +107,27 @@ pub struct Plan {
     pub skipped: Vec<String>,
 }
 
+/// What a scan leaves alone.
+#[derive(Default)]
+struct Left {
+    /// Symlinks, special files, unsafe names: told to the user, and nothing
+    /// is done at or below them on either side.
+    odd: BTreeSet<String>,
+    /// Names the user excluded. A folder holding one is not deleted.
+    excluded: BTreeSet<String>,
+}
+
+/// Is `rel` one of `set`, or inside one?
+fn at_or_below(set: &BTreeSet<String>, rel: &str) -> bool {
+    set.contains(rel) || rel.match_indices('/').any(|(i, _)| set.contains(&rel[..i]))
+}
+
+/// Is one of `set` inside the folder `dir`?
+fn holds(set: &BTreeSet<String>, dir: &str) -> bool {
+    let inside = format!("{dir}/");
+    set.range(inside.clone()..).next().is_some_and(|p| p.starts_with(&inside))
+}
+
 impl Plan {
     pub fn bytes(&self) -> u64 {
         self.items
@@ -131,27 +157,28 @@ fn scan_local(
     rel: &str,
     exclude: &[String],
     out: &mut BTreeMap<String, Meta>,
-    skipped: &mut Vec<String>,
+    left: &mut Left,
 ) -> Result<()> {
     let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
     for e in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
+        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         if excluded(&name, exclude) {
+            left.excluded.insert(path);
             continue;
         }
-        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         let ft = e.file_type()?;
         if ft.is_dir() {
             out.insert(path.clone(), Meta { dir: true, size: 0, mtime: 0 });
-            scan_local(root, &path, exclude, out, skipped)?;
+            scan_local(root, &path, exclude, out, left)?;
         } else if ft.is_file() {
             let m = e.metadata()?;
             let mtime =
                 m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
             out.insert(path, Meta { dir: false, size: m.len(), mtime });
         } else {
-            skipped.push(path);
+            left.odd.insert(path);
         }
     }
     Ok(())
@@ -163,27 +190,30 @@ async fn scan_remote(
     rel: &str,
     exclude: &[String],
     out: &mut BTreeMap<String, Meta>,
-    skipped: &mut Vec<String>,
+    left: &mut Left,
 ) -> Result<()> {
     let dir = if rel.is_empty() { root.to_string() } else { join(root, rel) };
     for e in fs.list(&dir).await? {
+        let path = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
         if excluded(&e.name, exclude) {
+            left.excluded.insert(path);
             continue;
         }
-        let path = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
         if local_name(&e.name).is_err() {
-            skipped.push(path);
+            left.odd.insert(path);
             continue;
         }
         match e.kind {
             EntryKind::Dir => {
                 out.insert(path.clone(), Meta { dir: true, size: 0, mtime: 0 });
-                Box::pin(scan_remote(fs, root, &path, exclude, out, skipped)).await?;
+                Box::pin(scan_remote(fs, root, &path, exclude, out, left)).await?;
             }
             EntryKind::File => {
                 out.insert(path, Meta { dir: false, size: e.size, mtime: e.mtime.unwrap_or(0) as u64 });
             }
-            _ => skipped.push(path),
+            _ => {
+                left.odd.insert(path);
+            }
         }
     }
     Ok(())
@@ -238,8 +268,19 @@ pub async fn plan(
     let mut plan = Plan::default();
     let mut local = BTreeMap::new();
     let mut remote = BTreeMap::new();
-    scan_local(local_root, "", &opts.exclude, &mut local, &mut plan.skipped)?;
-    scan_remote(fs, remote_root, "", &opts.exclude, &mut remote, &mut plan.skipped).await?;
+    let mut left = Left::default();
+    scan_local(local_root, "", &opts.exclude, &mut local, &mut left)?;
+    scan_remote(fs, remote_root, "", &opts.exclude, &mut remote, &mut left).await?;
+    for (a, b) in twins(local.keys().chain(remote.keys()), cfg!(any(windows, target_os = "macos"))) {
+        plan.skipped.push(format!("{b} (one file with {a} on this computer, two on the server)"));
+        left.odd.extend([a, b]);
+    }
+    let told: BTreeSet<&str> = plan.skipped.iter().filter_map(|s| s.split(" (").next()).collect();
+    let more: Vec<String> = left.odd.iter().filter(|p| !told.contains(p.as_str())).cloned().collect();
+    plan.skipped.extend(more);
+    local.retain(|rel, _| !at_or_below(&left.odd, rel));
+    remote.retain(|rel, _| !at_or_below(&left.odd, rel));
+    let kept = |rel: &str| holds(&left.odd, rel) || holds(&left.excluded, rel);
     let item =
         |rel: &str, action, reason| PlanItem { rel: rel.to_string(), action, reason, enabled: true, replaces: None };
     let over = |it: PlanItem, size: u64| PlanItem { replaces: Some(size), ..it };
@@ -265,7 +306,13 @@ pub async fn plan(
             } else {
                 item(rel, Action::Upload { size: l.size }, "only on this computer")
             }),
-            None if deletes => plan.items.push(item(rel, Action::DeleteLocal { dir: l.dir }, "not on the server")),
+            None if deletes && l.dir && kept(rel) => {
+                plan.skipped.push(format!("{rel} (not deleted: it holds something skipped)"))
+            }
+            None if deletes => {
+                let it = item(rel, Action::DeleteLocal { dir: l.dir }, "not on the server");
+                plan.items.push(if l.dir { it } else { over(it, l.size) })
+            }
             None => {}
             Some(r) if l.dir && r.dir => {}
             Some(r) if l.dir != r.dir => {
@@ -322,23 +369,30 @@ pub async fn plan(
             } else {
                 item(rel, Action::Download { size: r.size }, "only on the server")
             });
+        } else if deletes && r.dir && kept(rel) {
+            plan.skipped.push(format!("{rel} (not deleted: it holds something skipped)"));
         } else if deletes {
             let it = item(rel, Action::DeleteRemote { dir: r.dir }, "not on this computer");
             plan.items.push(if r.dir { it } else { over(it, r.size) });
         }
     }
-    // A deleted folder takes its contents with it: list only the top one.
-    let deleted_dirs: Vec<String> = plan
-        .items
-        .iter()
-        .filter(|i| matches!(i.action, Action::DeleteLocal { dir: true } | Action::DeleteRemote { dir: true }))
-        .map(|i| format!("{}/", i.rel))
-        .collect();
-    plan.items.retain(|i| {
-        !matches!(i.action, Action::DeleteLocal { .. } | Action::DeleteRemote { .. })
-            || !deleted_dirs.iter().any(|d| i.rel.starts_with(d.as_str()))
-    });
     Ok(plan)
+}
+
+/// Names that are two files on the server but one on this computer, where
+/// upper and lower case are the same.
+fn twins<'a>(names: impl Iterator<Item = &'a String>, one_case: bool) -> Vec<(String, String)> {
+    let mut seen: BTreeMap<String, &String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for n in names.filter(|_| one_case) {
+        let first = *seen.entry(n.to_lowercase()).or_insert(n);
+        if first != n {
+            out.push((first.clone(), n.clone()));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -440,11 +494,11 @@ async fn carry_out(
 
     let limit = topts.limit();
     for way in [Way::Up, Way::Down] {
-        let files: Vec<(PathBuf, String, u64)> = enabled
+        let files: Vec<(PathBuf, String, u64, bool)> = enabled
             .iter()
             .filter_map(|i| match (i.action.clone(), way) {
                 (Action::Upload { size }, Way::Up) | (Action::Download { size }, Way::Down) => {
-                    Some((local_path(&i.rel), join(remote_root, &i.rel), size))
+                    Some((local_path(&i.rel), join(remote_root, &i.rel), size, i.replaces.is_some()))
                 }
                 _ => None,
             })
@@ -485,12 +539,26 @@ async fn carry_out(
         .filter(|i| matches!(i.action, Action::DeleteRemote { .. } | Action::DeleteLocal { .. }))
         .collect();
     deletes.sort_by_key(|i| std::cmp::Reverse(i.rel.matches('/').count()));
+    // Folders the user kept something of, by unticking it.
+    let unticked: BTreeSet<String> = plan
+        .items
+        .iter()
+        .filter(|i| !i.enabled && matches!(i.action, Action::DeleteRemote { .. } | Action::DeleteLocal { .. }))
+        .map(|i| i.rel.clone())
+        .collect();
     for it in deletes {
         progress.check_cancel()?;
         let local = local_path(&it.rel);
+        let remote = join(remote_root, &it.rel);
         let r = match &it.action {
-            Action::DeleteRemote { .. } => fs.remove(&join(remote_root, &it.rel)).await,
-            Action::DeleteLocal { dir: true } => std::fs::remove_dir_all(&local).map_err(Into::into),
+            Action::DeleteRemote { dir: true } | Action::DeleteLocal { dir: true } if holds(&unticked, &it.rel) => {
+                continue;
+            }
+            // Never with what is in it: that is somebody's, made since the
+            // plan, or could not be backed up.
+            Action::DeleteRemote { dir: true } => fs.remove_empty_dir(&remote).await.context("the folder is not empty"),
+            Action::DeleteRemote { dir: false } => fs.remove_file(&remote).await,
+            Action::DeleteLocal { dir: true } => std::fs::remove_dir(&local).context("the folder is not empty"),
             _ => std::fs::remove_file(&local).map_err(Into::into),
         };
         record(report, &it.rel, r)?;

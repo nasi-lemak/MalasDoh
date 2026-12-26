@@ -295,6 +295,22 @@ impl RemoteIo {
     }
 
     /// Create a file that must not exist yet, as this access's user.
+    /// [`Self::create_new`], then reads it back: what is said to be there is.
+    /// An error says when a part of it may be there.
+    pub async fn create_checked(&self, path: &str, data: &[u8], mode: u32) -> Result<()> {
+        let made = self.create_new(path, data, mode).await;
+        match (made, self.read_bytes(path).await) {
+            (_, Ok(Some(now))) if now == data => Ok(()),
+            (Ok(()), Ok(_)) => bail!("{path} was written, but does not read back the same: look at it before using it"),
+            (Ok(()), Err(e)) => Err(e.context(format!("{path} was written, but could not be read back to check it"))),
+            (Err(e), Ok(None)) => Err(e),
+            (Err(e), Ok(Some(now))) if !data.starts_with(&now) => Err(e),
+            (Err(e), _) => {
+                Err(e.context(format!("a part of {path} may have been written: look at it before using it")))
+            }
+        }
+    }
+
     pub async fn create_new(&self, path: &str, data: &[u8], mode: u32) -> Result<()> {
         match &self.access {
             Access::Sftp => self.fs.create_new(path, data, Some(mode)).await,
@@ -734,6 +750,23 @@ pub fn backup_dir_for(host_dir: &Path, remote_path: &str) -> PathBuf {
 }
 
 /// Directory name for a host's backups: `host` or `host_2222`.
+///
+/// The same private address behind two jump hosts or proxies is two servers:
+/// `route` (empty when reached directly) keeps their backups apart.
+pub fn route_backup_dir(backups_root: &Path, host: &str, port: u16, route: &str) -> PathBuf {
+    let dir = host_backup_dir(backups_root, host, port);
+    if route.is_empty() {
+        return dir;
+    }
+    let hash = hex::encode(&Sha256::digest(route.as_bytes())[..4]);
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(format!("{ROUTE}{hash}"));
+    dir.with_file_name(name)
+}
+
+/// Between a host's name and its route's: no host name has it.
+const ROUTE: &str = "~";
+
 pub fn host_backup_dir(backups_root: &Path, host: &str, port: u16) -> PathBuf {
     let name = if port == 22 { sanitize(host) } else { format!("{}_{port}", sanitize(host)) };
     backups_root.join(name)
@@ -787,9 +820,15 @@ pub fn list_local_backups(host_dir: &Path, remote_path: &str) -> Vec<PathBuf> {
         };
         Some((parse_stamp(&stamp)?, n))
     };
-    let mut found: Vec<((i64, u32), PathBuf)> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().map(|e| e.path()).filter_map(|p| Some((when(&p)?, p))).collect())
-        .unwrap_or_default();
+    let read = |dir: &Path| -> Vec<((i64, u32), PathBuf)> {
+        let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+        rd.flatten().map(|e| e.path()).filter_map(|p| Some((when(&p)?, p))).collect()
+    };
+    let mut found = read(&dir);
+    // Those from before routes were told apart.
+    if let Some((host, _)) = host_dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once(ROUTE)) {
+        found.extend(read(&backup_dir_for(&host_dir.with_file_name(host), remote_path)));
+    }
     found.sort();
     found.into_iter().rev().map(|(_, p)| p).collect()
 }
@@ -805,6 +844,17 @@ mod tests {
         assert_eq!(host, Path::new("/b/web_1_2222"));
         assert_eq!(backup_dir_for(&host, "/etc/nginx/nginx.conf"), Path::new("/b/web_1_2222/etc/nginx"));
         assert_eq!(backup_dir_for(&host, "../../x"), Path::new("/b/web_1_2222"));
+
+        // The same address by two ways; what was kept before is still found.
+        let tmp = tempfile::tempdir().unwrap();
+        let by = |route: &str| route_backup_dir(tmp.path(), "10.0.0.5", 22, route);
+        assert_eq!(by(""), host_backup_dir(tmp.path(), "10.0.0.5", 22));
+        assert_ne!(by("a"), by("b"));
+        let old = write_local_backup(&by(""), "/etc/x", b"0").unwrap();
+        let new = write_local_backup(&by("a"), "/etc/x", b"1").unwrap();
+        let list = list_local_backups(&by("a"), "/etc/x");
+        assert!(list.contains(&old) && list.contains(&new) && list.len() == 2);
+        assert_eq!(list_local_backups(&by("b"), "/etc/x"), [old]);
     }
 
     #[test]

@@ -1745,8 +1745,7 @@ impl App {
         let Some(dst) = self.sessions.iter_mut().find(|s| s.id == to) else { return };
         let (Some(dst_fs), Some(dst_check)) = (dst.fs(), dst.checker()) else { return };
         let limit = dst.transfer_limit(self.shared.transfer.read().unwrap().parallel);
-        let backups =
-            malasdoh_core::edit::host_backup_dir(&self.shared.paths.backups_dir(), &dst.profile.host, dst.profile.port);
+        let backups = dst.profile.backup_dir(&self.shared.paths.backups_dir());
         let dest = c.dest.trim().to_string();
         let replace = c.replace;
         let tmp_root = self.shared.paths.edit_cache_dir();

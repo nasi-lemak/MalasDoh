@@ -62,6 +62,7 @@ pub fn paint(ui: &egui::Ui, engine: &Engine, cells: &Cells, look: &Look) {
     if ground != th.bg {
         painter.rect_filled(cells.rect, 0.0, ground);
     }
+    let dim = too_faint(th, ground);
     let selection = term.selection.as_ref().and_then(|s| s.to_range(term));
     let cursor = term.grid().cursor.point;
     let shape = if engine.mode().contains(TermMode::SHOW_CURSOR) && engine.offset() == 0 {
@@ -107,6 +108,11 @@ pub fn paint(ui: &egui::Ui, engine: &Engine, cells: &Cells, look: &Look) {
             }
             if cell.flags.contains(Flags::HIDDEN) {
                 fg = bg;
+            }
+            if bg == ground
+                && let Some((_, better)) = dim.iter().find(|(c, _)| *c == fg)
+            {
+                fg = *better;
             }
             // The background, over as many cells as have the same.
             let col = col as u16;
@@ -353,6 +359,20 @@ pub fn indexed(i: usize, th: &Theme) -> Color32 {
     }
 }
 
+/// The theme's colours that can hardly be read on its background (`ls` in
+/// dark blue), and what is drawn instead. Black, white and greys are left
+/// alone: they are often meant to be faint.
+fn too_faint(th: &Theme, ground: Color32) -> Vec<(Color32, Color32)> {
+    use crate::look::{contrast, mix};
+    let colours = (1..7).chain(9..15).map(|i| th.ansi[i]);
+    let faint = colours.filter(|c| contrast(*c, ground) < 3.0);
+    faint
+        .map(|c| {
+            (c, (1..=10).map(|t| mix(c, th.fg, t as f32 / 10.0)).find(|m| contrast(*m, ground) >= 3.0).unwrap_or(th.fg))
+        })
+        .collect()
+}
+
 fn color(c: Color, cell: &Cell, th: &Theme, colors: &Colors) -> Color32 {
     let i = match c {
         Color::Spec(rgb) => return to32(rgb),
@@ -376,6 +396,17 @@ fn color_bg(c: Color, th: &Theme, colors: &Colors) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_theme_can_be_read() {
+        for t in crate::themes::THEMES {
+            for (_, better) in too_faint(t, t.bg) {
+                assert!(crate::look::contrast(better, t.bg) >= 3.0, "{}", t.name);
+            }
+        }
+        let t = &crate::themes::THEMES[0];
+        assert!(too_faint(t, t.bg).iter().all(|(c, _)| t.ansi.contains(c)));
+    }
 
     #[test]
     fn colours() {

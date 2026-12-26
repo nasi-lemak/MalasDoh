@@ -7,6 +7,8 @@ use egui::RichText;
 use tokio::sync::oneshot;
 
 /// Lines kept; older ones are dropped.
+/// A line longer than this is cut.
+const LONGEST: usize = 64 * 1024;
 const KEEP: usize = 20_000;
 
 pub struct LogView {
@@ -15,6 +17,8 @@ pub struct LogView {
     pub sudo: bool,
     lines: VecDeque<String>,
     partial: String,
+    /// The beginning of a character.
+    bytes: Vec<u8>,
     filter: String,
     /// While paused, new lines are still collected but the view stays put.
     paused: bool,
@@ -41,6 +45,7 @@ impl LogView {
             filter: String::new(),
             paused: false,
             wrap: false,
+            bytes: Vec::new(),
             ended: None,
             stop: Some(stop),
             dropped: 0,
@@ -52,7 +57,31 @@ impl LogView {
     }
 
     pub fn push(&mut self, data: &[u8]) {
-        self.partial.push_str(&String::from_utf8_lossy(data));
+        // A character may come in two parts: its beginning waits for the rest.
+        self.bytes.extend_from_slice(data);
+        let whole = match std::str::from_utf8(&self.bytes) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => {
+                // Not UTF-8: only an unfinished end waits.
+                let tail = self.bytes.iter().rev().take(3).position(|b| *b >= 0xc0);
+                match tail {
+                    Some(n)
+                        if std::str::from_utf8(&self.bytes[self.bytes.len() - n - 1..])
+                            .is_err_and(|e| e.error_len().is_none()) =>
+                    {
+                        self.bytes.len() - n - 1
+                    }
+                    _ => self.bytes.len(),
+                }
+            }
+            Ok(_) => self.bytes.len(),
+        };
+        let bytes: Vec<u8> = self.bytes.drain(..whole).collect();
+        self.partial.push_str(&String::from_utf8_lossy(&bytes));
+        // A line without an end (a progress bar, a binary file) is cut.
+        if self.partial.len() > LONGEST && !self.partial.contains('\n') {
+            self.partial.push('\n');
+        }
         while let Some(i) = self.partial.find('\n') {
             let mut line: String = self.partial.drain(..=i).collect();
             line.pop();
@@ -68,6 +97,8 @@ impl LogView {
     }
 
     pub fn end(&mut self, why: String) {
+        let rest = std::mem::take(&mut self.bytes);
+        self.partial.push_str(&String::from_utf8_lossy(&rest));
         if !self.partial.is_empty() {
             let rest = std::mem::take(&mut self.partial);
             self.lines.push_back(rest);
@@ -164,6 +195,21 @@ impl LogView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_character_in_two_parts_is_whole() {
+        let (tx, _rx) = oneshot::channel();
+        let mut v = LogView::new(1, "/var/log/x".into(), false, tx);
+        let text = "grüße 日本 ✔\n".as_bytes();
+        for b in text {
+            v.push(std::slice::from_ref(b));
+        }
+        // Latin-1: shown as best it can be, and it does not hold up the rest.
+        v.push(b"gr\xfc\xdfe\nnext\n");
+        assert_eq!(v.lines, ["grüße 日本 ✔", "gr\u{fffd}\u{fffd}e", "next"]);
+        v.push(&vec![b'.'; LONGEST + 1]);
+        assert_eq!((v.lines.len(), v.partial.len()), (4, 0));
+    }
 
     #[test]
     fn lines_across_chunks_and_limit() {

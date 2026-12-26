@@ -144,8 +144,31 @@ enum Dialog {
     },
 }
 
+/// The list as shown. Kept from frame to frame: filtering and sorting a
+/// folder of many thousands takes longer than a frame.
+#[derive(Default)]
+struct Rows {
+    /// What it was made for: the listing, the filter, hidden files, the order.
+    of: (u64, String, bool, SortBy, bool),
+    list: Vec<RemoteEntry>,
+    paths: Vec<String>,
+}
+
+/// What is selected, for a list of many thousands.
+#[derive(Default)]
+struct Picked {
+    of: (u64, Vec<String>),
+    set: std::collections::HashSet<String>,
+    first: Option<RemoteEntry>,
+    bytes: u64,
+}
+
 #[derive(Default)]
 pub struct Browser {
+    rows: std::rc::Rc<Rows>,
+    picked: std::rc::Rc<Picked>,
+    /// Counts the listings.
+    listing: u64,
     pub path: String,
     path_input: String,
     pub entries: Vec<RemoteEntry>,
@@ -257,11 +280,14 @@ impl Browser {
                 }
                 self.going = None;
                 self.entries = entries;
+                self.listing += 1;
                 self.path_input = path.clone();
                 self.path = path;
                 self.error = None;
-                let entries = &self.entries;
-                self.sel.retain(|s| entries.iter().any(|e| &e.path == s));
+                if !self.sel.selected.is_empty() {
+                    let there: std::collections::HashSet<&str> = self.entries.iter().map(|e| e.path.as_str()).collect();
+                    self.sel.retain(|s| there.contains(s.as_str()));
+                }
                 if let Some(r) = self.reveal.take()
                     && self.entries.iter().any(|e| e.path == r)
                 {
@@ -309,21 +335,9 @@ impl Browser {
             actions.push(Action::Queue(c));
         }
 
-        let filter = self.filter.to_lowercase();
-        let mut visible: Vec<RemoteEntry> = self
-            .entries
-            .iter()
-            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
-            .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter))
-            .cloned()
-            .collect();
-        sort_entries(&mut visible, self.sort, self.descending);
-        // Only what is in view stays selected: Delete and Download must not
-        // reach files the filter hides.
-        if !self.sel.selected.is_empty() {
-            let shown: std::collections::HashSet<&str> = visible.iter().map(|e| e.path.as_str()).collect();
-            self.sel.retain(|p| shown.contains(p.as_str()));
-        }
+        self.update_rows();
+        let rows = self.rows.clone();
+        let (visible, order) = (&rows.list, &rows.paths);
         let cols = Columns::new(ui, self.sort);
         self.header_ui(ui, &cols, visible.len());
 
@@ -331,8 +345,7 @@ impl Browser {
         let pad = if crate::look::is_touch(ui.ctx()) { 18.0 } else { 4.0 };
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + pad;
         // The list's keys (once it was clicked): Ctrl+A, arrows, Enter, Delete, F2, Backspace.
-        let order: Vec<String> = visible.iter().map(|e| e.path.clone()).collect();
-        let (key, scroll_to) = self.sel.keys(ui.ctx(), &order, |p| sftp::file_name(p).to_string());
+        let (key, scroll_to) = self.sel.keys(ui.ctx(), order, |p| sftp::file_name(p).to_string());
         match key {
             Some(KeyAction::Open(p)) => match visible.iter().find(|e| e.path == p) {
                 Some(e) if e.is_dir_like() => actions.push(Action::Navigate(p)),
@@ -376,7 +389,7 @@ impl Browser {
         let mut view = self.list_view;
         let pane = crate::listsel::rows(ui, area, (row_h, visible.len()), scroll_to, &mut view, |ui, range| {
             for e in &visible[range] {
-                self.row_ui(ui, e, &order, row_h, &cols, &mut actions);
+                self.row_ui(ui, e, order, row_h, &cols, &mut actions);
             }
         });
         if visible.is_empty() {
@@ -547,10 +560,10 @@ impl Browser {
     /// Everything on the right-click menu can be reached from here.
     fn action_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal_wrapped(|ui| {
-            let picked: Vec<RemoteEntry> =
-                self.entries.iter().filter(|e| self.sel.selected.contains(&e.path)).cloned().collect();
-            let Some(first) = picked.first() else { return self.folder_actions(ui, actions) };
-            if picked.len() == 1 {
+            self.update_rows();
+            let picked = self.picked.clone();
+            let Some(first) = &picked.first else { return self.folder_actions(ui, actions) };
+            if picked.set.len() == 1 {
                 if first.is_dir_like() {
                     if ui.button("Open").on_hover_text("Enter").clicked() {
                         actions.push(Action::Navigate(first.path.clone()));
@@ -653,52 +666,18 @@ impl Browser {
 
     /// Column names; a click sorts, another turns the order round.
     fn header_ui(&mut self, ui: &mut egui::Ui, cols: &Columns, shown: usize) {
-        let h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
-        let inner = rect.shrink2(egui::vec2(6.0, 0.0));
-        let x = cols.edges(inner);
-        let mut head = |by: SortBy, name: String, span: egui::Rangef, align: egui::Align2| {
-            if span.span() < 1.0 {
-                return;
-            }
-            let r = egui::Rect::from_x_y_ranges(span, rect.y_range());
-            // The arrow comes before what may not fit.
-            let (what, more) =
-                name.split_once(' ').map_or((name.as_str(), String::new()), |(w, m)| (w, format!(" {m}")));
-            let resp = ui.interact(r, egui::Id::new(("sort", self.session, what)), Sense::click());
-            let arrow = match (self.sort == by, self.descending) {
-                (true, false) => " ⏶",
-                (true, true) => " ⏷",
-                _ => "",
-            };
-            let v = ui.visuals();
-            let color = if resp.hovered() { v.strong_text_color() } else { v.weak_text_color() };
-            let font = egui::FontId::proportional(11.5);
-            ui.painter_at(r).text(align.pos_in_rect(&r), align, format!("{what}{arrow}{more}"), font, color);
-            let tip = match by == SortBy::Size && name != "Size" {
-                true => "The size of the selected files. Click to sort by size",
-                false => "Sort by this",
-            };
-            if resp.on_hover_text(tip).clicked() {
-                self.descending = self.sort == by && !self.descending;
-                self.sort = by;
-            }
-        };
         let total = self.entries.len();
         let of = if shown == total { count(total, "item") } else { format!("{shown} of {}", count(total, "item")) };
         let (of, size) = match self.sel.selected.len() {
             _ if self.loading => ("loading…".to_string(), 0),
             0 => (of, 0),
-            n => {
-                let picked = self.entries.iter().filter(|e| !e.is_dir_like() && self.sel.contains(&e.path));
-                (format!("{n} selected"), picked.map(|e| e.size).sum())
-            }
+            n => (format!("{n} selected"), self.picked.bytes),
         };
         // Above the sizes, that of what is selected.
         let size = if size > 0 { human_size(size) } else { "Size".into() };
-        head(SortBy::Name, format!("Name ({of})"), x.name, egui::Align2::LEFT_CENTER);
-        head(SortBy::Size, size, x.size, egui::Align2::RIGHT_CENTER);
-        head(SortBy::Modified, "Changed".into(), x.time, egui::Align2::RIGHT_CENTER);
+        let texts = [format!("Name ({of})"), size];
+        let id = egui::Id::new(("sort", self.session));
+        header(ui, id, cols, (&mut self.sort, &mut self.descending), texts);
     }
 
     /// Back (or Forward, with `forward`) through the folders visited.
@@ -720,7 +699,7 @@ impl Browser {
         cols: &Columns,
         actions: &mut Vec<Action>,
     ) {
-        let selected = self.sel.selected.contains(&e.path);
+        let selected = self.picked.set.contains(&e.path);
         let icon = match e.kind {
             EntryKind::Dir => "🗀",
             EntryKind::Symlink { to_dir: true } => "🗁",
@@ -784,8 +763,10 @@ impl Browser {
         if resp.drag_started() && !selected {
             self.sel.only(&e.path);
         }
-        let dragged = if selected { self.sel.selected.clone() } else { vec![e.path.clone()] };
-        resp.dnd_set_drag_payload(crate::local::RemoteDrag { session: self.session, paths: dragged });
+        if resp.dragged() {
+            let paths = if selected { self.sel.selected.clone() } else { vec![e.path.clone()] };
+            resp.dnd_set_drag_payload(crate::local::RemoteDrag { session: self.session, paths });
+        }
         if resp.clicked() {
             let (ctrl, shift) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
             self.sel.click(order, &e.path, ctrl, shift);
@@ -812,11 +793,46 @@ impl Browser {
         );
         let resp = resp.on_hover_text(tooltip);
         self.sel.menu_popup(&resp, &e.path).show(|ui| {
-            if !self.sel.contains(&e.path) {
+            if !selected && !self.sel.contains(&e.path) {
                 self.sel.only(&e.path);
             }
             self.entry_menu(ui, e, actions);
         });
+    }
+
+    fn update_rows(&mut self) {
+        let of = (self.listing, self.filter.to_lowercase(), self.show_hidden, self.sort, self.descending);
+        let fresh = self.rows.of != of;
+        if fresh {
+            let filter = &of.1;
+            let mut list: Vec<RemoteEntry> = (self.entries.iter())
+                .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+                .filter(|e| filter.is_empty() || e.name.to_lowercase().contains(filter))
+                .cloned()
+                .collect();
+            sort_entries(&mut list, self.sort, self.descending);
+            let paths = list.iter().map(|e| e.path.clone()).collect();
+            self.rows = std::rc::Rc::new(Rows { of, list, paths });
+        }
+        if !fresh && self.picked.of.0 == self.listing && self.picked.of.1 == self.sel.selected {
+            return;
+        }
+        let mut p = Picked { of: (self.listing, Vec::new()), ..Default::default() };
+        if !self.sel.selected.is_empty() {
+            let set: std::collections::HashSet<&str> = self.sel.selected.iter().map(String::as_str).collect();
+            let mut shown = std::collections::HashSet::new();
+            for e in self.rows.list.iter().filter(|e| set.contains(e.path.as_str())) {
+                shown.insert(e.path.clone());
+                p.first.get_or_insert_with(|| e.clone());
+                p.bytes += if e.is_dir_like() { 0 } else { e.size };
+            }
+            // Only what is in view stays selected: Delete and Download must
+            // not reach files the filter hides.
+            self.sel.retain(|p| shown.contains(p));
+            p.set = shown;
+            p.of.1 = self.sel.selected.clone();
+        }
+        self.picked = std::rc::Rc::new(p);
     }
 
     /// Everything that can be done with `e` and the rest of the selection.
@@ -1208,21 +1224,22 @@ impl Browser {
 }
 
 /// Folders first, then by the chosen key (name breaks ties).
-pub fn sort_entries(v: &mut [RemoteEntry], by: SortBy, descending: bool) {
-    v.sort_by(|a, b| {
-        let dirs = b.is_dir_like().cmp(&a.is_dir_like());
-        let name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+pub fn sort_entries(v: &mut Vec<RemoteEntry>, by: SortBy, descending: bool) {
+    // The lower-case names once, not at every comparison.
+    let mut keyed: Vec<(String, RemoteEntry)> = v.drain(..).map(|e| (e.name.to_lowercase(), e)).collect();
+    keyed.sort_by(|(an, a), (bn, b)| {
         let key = match by {
-            SortBy::Name => name(),
-            SortBy::Size => a.size.cmp(&b.size).then_with(name),
-            SortBy::Modified => a.mtime.cmp(&b.mtime).then_with(name),
+            SortBy::Name => an.cmp(bn),
+            SortBy::Size => a.size.cmp(&b.size).then_with(|| an.cmp(bn)),
+            SortBy::Modified => a.mtime.cmp(&b.mtime).then_with(|| an.cmp(bn)),
         };
-        dirs.then(if descending { key.reverse() } else { key })
+        b.is_dir_like().cmp(&a.is_dir_like()).then(if descending { key.reverse() } else { key })
     });
+    v.extend(keyed.into_iter().map(|(_, e)| e));
 }
 
 /// "11:23" today, "Oct 03" this year, "2024-05-01" before (UTC).
-fn short_time(t: u32) -> String {
+pub fn short_time(t: u32) -> String {
     let Ok(d) = time::OffsetDateTime::from_unix_timestamp(t as i64) else { return String::new() };
     let now = time::OffsetDateTime::now_utc();
     let fmt = if d.date() == now.date() {
@@ -1236,22 +1253,62 @@ fn short_time(t: u32) -> String {
 }
 
 /// Where each column of the list starts and ends; empty ones are not shown.
-struct Edges {
-    name: egui::Rangef,
-    size: egui::Rangef,
-    time: egui::Rangef,
-    mode: egui::Rangef,
+pub struct Edges {
+    pub name: egui::Rangef,
+    pub size: egui::Rangef,
+    pub time: egui::Rangef,
+    pub mode: egui::Rangef,
+}
+
+/// Column names; a click sorts, another turns the order round. `texts`: over
+/// the names and over the sizes.
+pub fn header(ui: &mut egui::Ui, id: egui::Id, cols: &Columns, order: (&mut SortBy, &mut bool), texts: [String; 2]) {
+    let h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::hover());
+    let inner = rect.shrink2(egui::vec2(6.0, 0.0));
+    let x = cols.edges(inner);
+    let (sort, descending) = order;
+    let mut head = |by: SortBy, name: String, span: egui::Rangef, align: egui::Align2| {
+        if span.span() < 1.0 {
+            return;
+        }
+        let r = egui::Rect::from_x_y_ranges(span, rect.y_range());
+        // The arrow comes before what may not fit.
+        let (what, more) = name.split_once(' ').map_or((name.as_str(), String::new()), |(w, m)| (w, format!(" {m}")));
+        let resp = ui.interact(r, id.with(what), Sense::click());
+        let arrow = match (*sort == by, *descending) {
+            (true, false) => " ⏶",
+            (true, true) => " ⏷",
+            _ => "",
+        };
+        let v = ui.visuals();
+        let color = if resp.hovered() { v.strong_text_color() } else { v.weak_text_color() };
+        let font = egui::FontId::proportional(11.5);
+        ui.painter_at(r).text(align.pos_in_rect(&r), align, format!("{what}{arrow}{more}"), font, color);
+        let tip = match by == SortBy::Size && name != "Size" {
+            true => "The size of the selected files. Click to sort by size",
+            false => "Sort by this",
+        };
+        if resp.on_hover_text(tip).clicked() {
+            *descending = *sort == by && !*descending;
+            *sort = by;
+        }
+    };
+    let [name, size] = texts;
+    head(SortBy::Name, name, x.name, egui::Align2::LEFT_CENTER);
+    head(SortBy::Size, size, x.size, egui::Align2::RIGHT_CENTER);
+    head(SortBy::Modified, "Changed".into(), x.time, egui::Align2::RIGHT_CENTER);
 }
 
 /// Which columns there is room for.
-struct Columns {
+pub struct Columns {
     size: f32,
     time: f32,
     mode: f32,
 }
 
 impl Columns {
-    fn new(ui: &egui::Ui, sort: SortBy) -> Self {
+    pub fn new(ui: &egui::Ui, sort: SortBy) -> Self {
         let room = ui.available_width();
         let mono = egui::TextStyle::Monospace.resolve(ui.style());
         let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(&mono, '0'));
@@ -1262,7 +1319,7 @@ impl Columns {
         }
     }
 
-    fn edges(&self, row: egui::Rect) -> Edges {
+    pub fn edges(&self, row: egui::Rect) -> Edges {
         let mut right = row.right();
         let mut take = |w: f32| {
             let r = egui::Rangef::new(right - w, right);
@@ -1559,5 +1616,35 @@ mod tests {
         assert_eq!(names(&v), ["z", "A.conf", "b.log"]);
         sort_entries(&mut v, SortBy::Modified, true);
         assert_eq!(names(&v), ["z", "b.log", "A.conf"]);
+    }
+
+    /// How long a frame of the list takes. Run with
+    /// `cargo test --release -p malasdoh --lib frame_times -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn frame_times() {
+        for n in [1_000, 10_000, 100_000] {
+            let ctx = egui::Context::default();
+            let mut b = Browser::new(1);
+            let files = (0..n).map(|i| entry(&format!("file-{i:06}.conf"), false, i, i as u32)).collect();
+            b.set_listing("/x".into(), Ok(files));
+            for all in [false, true] {
+                if all {
+                    let paths: Vec<String> = b.entries.iter().map(|e| e.path.clone()).collect();
+                    b.sel.select_all(&paths);
+                }
+                for _ in 0..3 {
+                    crate::testui::frame(&ctx, vec![], |ui| drop(b.ui(ui, &who(""), true)));
+                }
+                let t = std::time::Instant::now();
+                let mut frames = 0;
+                while frames < 200 && t.elapsed().as_secs() < 4 {
+                    crate::testui::frame(&ctx, vec![], |ui| drop(b.ui(ui, &who(""), true)));
+                    frames += 1;
+                }
+                let ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+                println!("{n} files, all selected: {all}: {ms:.2} ms a frame");
+            }
+        }
     }
 }

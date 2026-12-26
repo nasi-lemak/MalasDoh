@@ -189,7 +189,7 @@ impl Compares {
             CompareRequest::Pair(a, b) => self.open(a, b, sessions, shared),
             CompareRequest::Pick { path } => {
                 let Some(s) = sessions.iter().find(|s| s.id == from) else { return };
-                let root = edit::host_backup_dir(&shared.paths.backups_dir(), &s.profile.host, s.profile.port);
+                let root = s.profile.backup_dir(&shared.paths.backups_dir());
                 let backups = edit::list_local_backups(&root, &path);
                 let other = sessions.iter().find(|o| o.id != from && o.state == ConnState::Connected).map(|o| o.id);
                 // Prefer what is selected in the local pane, else the same

@@ -1968,7 +1968,7 @@ impl Session {
         let Some(access) = self.access_for(sudo, AfterSudo::PutBack(editor), shared) else { return };
         let Some(io) = self.io(access) else { return self.editor_offline(editor) };
         self.editor_busy(editor, "Putting the original back…");
-        let root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+        let root = self.profile.backup_dir(&shared.paths.backups_dir());
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
             let result = async {
@@ -2003,7 +2003,7 @@ impl Session {
     }
 
     fn save_editor(&mut self, editor: u64, over: Over, check: bool, shared: &Shared, _settings: &Settings) {
-        let backup_root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+        let backup_root = self.profile.backup_dir(&shared.paths.backups_dir());
         let remote_backup = self.profile.remote_backup;
         let Some(sudo) = self.editors.iter().find(|e| e.id == editor).map(|e| e.access.is_sudo()) else { return };
         if self.conn.is_none() || self.fs.is_none() {
@@ -2469,7 +2469,7 @@ impl Session {
             A::TerminalFolder(dir) => self.navigate(dir, shared),
             A::CdInTerminal(dir) => self.send_to_terminal(format!("cd {}\r", ssh::shell_quote(&dir)).into_bytes()),
             A::ShowBackups(path) => {
-                let root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+                let root = self.profile.backup_dir(&shared.paths.backups_dir());
                 let list = edit::list_local_backups(&root, &path);
                 self.backups_view = Some((path, list));
             }
@@ -2683,7 +2683,7 @@ impl Session {
             return self.notify("Not connected", true);
         };
         let rules = settings.validation_rules.clone();
-        let backup_root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+        let backup_root = self.profile.backup_dir(&shared.paths.backups_dir());
         let remote_backup = self.profile.remote_backup;
         let journal = Journal::new(shared.paths.journal_file());
         let entries: Vec<journal::Entry> =
@@ -2709,7 +2709,7 @@ impl Session {
                     }
                     None => {
                         let bytes = text.as_bytes();
-                        let made = io.create_new(&path, bytes, 0o644).await;
+                        let made = io.create_checked(&path, bytes, 0o644).await;
                         if made.is_ok() {
                             let e = journal::Entry { time: journal::now(), ..entry }.with_change("", &text);
                             let _ = journal.append(&e);
@@ -2808,7 +2808,7 @@ impl Session {
         ed.text = d.text;
         let when = journal::format_time(d.saved);
         if d.saving {
-            let root = edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+            let root = self.profile.backup_dir(&shared.paths.backups_dir());
             ed.trouble = Some(Trouble {
                 kind: TroubleKind::Unconfirmed(Stage::Writing),
                 error: format!("MalasDoh closed while this was being saved, {when}"),
@@ -3430,12 +3430,8 @@ impl Session {
 
     fn dialogs_ui(&mut self, ui: &mut egui::Ui, shared: &Shared, settings: &Settings) {
         let checker = self.conn.clone().map(|c| (c, self.checker_sudo()));
-        let backups = shared
-            .transfer
-            .read()
-            .unwrap()
-            .backup
-            .then(|| edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port));
+        let backups =
+            shared.transfer.read().unwrap().backup.then(|| self.profile.backup_dir(&shared.paths.backups_dir()));
         self.sync.ui(ui.ctx(), &Who::of(&self.profile), self.fs.as_ref(), checker, backups, shared, self.id);
         if let Some((path, backup)) = self.backups_ui(ui.ctx()) {
             self.restore_backup(path, backup, shared);
@@ -3502,8 +3498,7 @@ impl Session {
                 let fs = self.fs.clone();
                 match fs {
                     Some(fs) if r.backup && !keep.is_empty() => {
-                        let host_dir =
-                            edit::host_backup_dir(&shared.paths.backups_dir(), &self.profile.host, self.profile.port);
+                        let host_dir = self.profile.backup_dir(&shared.paths.backups_dir());
                         let (events, sid) = (shared.events.clone(), self.id);
                         shared.rt.spawn(async move {
                             let b = malasdoh_core::replace::back_up(&fs, &job, &keep, &host_dir).await;

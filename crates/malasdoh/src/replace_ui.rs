@@ -167,6 +167,12 @@ impl Review {
                                 } else if !same {
                                     ui.label(RichText::new("too big to show").weak().small());
                                 }
+                                if self.backup && self.job.way == Way::Up && !same && r.old_size > BACKUP_MAX {
+                                    let most = human_size(BACKUP_MAX);
+                                    ui.colored_label(ui.visuals().warn_fg_color, "no backup").on_hover_text(format!(
+                                        "Over {most}: what is there now is not kept, and cannot be brought back"
+                                    ));
+                                }
                                 match (r.old_mtime, r.new_mtime) {
                                     (Some(o), Some(n)) if o > n + 1 && !same => {
                                         ui.colored_label(ui.visuals().warn_fg_color, "the current copy is newer")
@@ -233,7 +239,10 @@ impl Review {
                         (n, m) => format!("Replace {n} and copy {m} new"),
                     };
                     // Red where what is replaced is gone; Enter only where nothing is.
-                    let gone = n > 0 && !(self.job.way == Way::Up && self.backup);
+                    let large = |(t, r): (&bool, &Replaced)| *t && r.same != Some(true) && r.old_size > BACKUP_MAX;
+                    let kept =
+                        self.job.way == Way::Up && self.backup && !self.tick.iter().zip(&self.replaced).any(large);
+                    let gone = n > 0 && !kept;
                     let b = if gone { crate::look::danger(ui, label) } else { crate::look::primary(ui, label) };
                     if ui.add(b).clicked() || (n == 0 && crate::dlg::window_enter(ui, false)) {
                         action = Some(ReviewAction::Go);

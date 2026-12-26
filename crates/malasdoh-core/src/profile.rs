@@ -209,6 +209,23 @@ impl Profile {
         s
     }
 
+    /// Where this server's backups are kept.
+    pub fn backup_dir(&self, backups_root: &std::path::Path) -> std::path::PathBuf {
+        use crate::proxy::Proxy;
+        let through = match &self.proxy {
+            Proxy::None => String::new(),
+            Proxy::Socks5 { host, port, .. } | Proxy::Http { host, port, .. } => format!("{host}:{port}"),
+            Proxy::Command { command } => command.clone(),
+            Proxy::WireGuard { tunnel, .. } => tunnel.to_string(),
+            Proxy::TeleportTls { .. } => String::new(),
+        };
+        let route = match self.jump {
+            Some(j) => format!("{j} {through}"),
+            None => through,
+        };
+        crate::edit::route_backup_dir(backups_root, &self.host, self.port, &route)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.host.trim().is_empty() {
             bail!("host is required");

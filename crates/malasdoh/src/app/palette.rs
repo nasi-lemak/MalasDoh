@@ -197,6 +197,33 @@ struct Item {
 
 /// How well `name` answers `text`: every word has to be in it; lower is
 /// better, with names that start with the text first.
+/// What else people call it, for the search.
+fn also(c: Cmd) -> &'static str {
+    match c {
+        Cmd::NewConnection => "add host server session",
+        Cmd::NewTerminal => "shell console tab",
+        Cmd::Forwards => "tunnel socks proxy",
+        Cmd::EditConnection => "settings properties host",
+        Cmd::Disconnect | Cmd::CloseConnection => "log out exit",
+        Cmd::RunOnMany => "cluster ansible parallel",
+        Cmd::TypeIntoMany => "broadcast multiexec cluster ssh",
+        Cmd::Snippets => "macros scripts",
+        Cmd::Keys => "generate keygen id_ed25519 public private",
+        Cmd::Journal => "undo restore backup log audit",
+        Cmd::Settings => "preferences options theme font colours colors",
+        Cmd::Root => "sudo administrator",
+        Cmd::Maximise => "zoom full screen",
+        Cmd::Sync => "mirror synchronise rsync",
+        Cmd::FindFiles => "search grep locate",
+        Cmd::LargerText | Cmd::SmallerText => "font size zoom",
+        Cmd::Larger | Cmd::Smaller => "scale zoom dpi",
+        Cmd::Export | Cmd::Import => "backup move computer",
+        Cmd::Help => "hotkeys keybindings",
+        Cmd::LocalFiles => "local dual pane",
+        _ => "",
+    }
+}
+
 fn rank(name: &str, side: &str, text: &str) -> Option<usize> {
     let (name, text) = (name.to_lowercase(), text.trim().to_lowercase());
     let all = format!("{name} {}", side.to_lowercase());
@@ -394,7 +421,7 @@ impl App {
         }
         for &c in ALL.iter().filter(|c| self.can(**c)) {
             let (name, keys, hint) = c.info();
-            add(c, name.into(), keys.into(), hint);
+            add(c, name.into(), keys.into(), &format!("{hint} {}", also(c)));
         }
         // With nothing typed, a long list of these would bury the rest.
         if !text.trim().is_empty() {

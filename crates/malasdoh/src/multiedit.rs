@@ -387,7 +387,7 @@ impl MultiEdit {
         for (index, h) in self.hosts.iter().enumerate() {
             let (Check::Ready { prep, .. }, Some(p)) = (&h.check, profiles.get(h.id)) else { continue };
             let opts = SaveOptions {
-                local_backup_dir: Some(edit::host_backup_dir(&shared.paths.backups_dir(), &p.host, p.port)),
+                local_backup_dir: Some(p.backup_dir(&shared.paths.backups_dir())),
                 remote_backup: p.remote_backup,
                 over: edit::Over::Nothing,
                 validation: find_rule(rules, &path).cloned(),
@@ -418,7 +418,7 @@ impl MultiEdit {
                         saved.map(|rep| SaveNote::new(rep, &server))
                     }
                     None => {
-                        let made = io.create_new(&path, text.as_bytes(), 0o644).await;
+                        let made = io.create_checked(&path, text.as_bytes(), 0o644).await;
                         if made.is_ok() {
                             let e = journal::Entry { time: journal::now(), ..entry }.with_change("", &text);
                             let _ = journal.append(&e);

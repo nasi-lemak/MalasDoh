@@ -1,6 +1,7 @@
 //! The local file pane: this computer's files next to the server's, for
 //! WinSCP-style transfers by button or drag and drop.
 
+use crate::browser::{Columns, SortBy};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -72,7 +73,10 @@ const BIN: &str = "Trash";
 struct Entry {
     name: String,
     path: PathBuf,
+    /// Also a link to one.
     is_dir: bool,
+    link: bool,
+    hidden: bool,
     size: u64,
     modified: Option<SystemTime>,
 }
@@ -87,6 +91,8 @@ pub struct LocalBrowser {
     list_view: (f32, f32),
     filter: String,
     show_hidden: bool,
+    sort: SortBy,
+    descending: bool,
     dialog: Dialog,
     /// Folders visited, for Back, and left by Back, for Forward.
     back: Vec<PathBuf>,
@@ -140,6 +146,8 @@ impl LocalBrowser {
             list_view: (0.0, 0.0),
             filter: String::new(),
             show_hidden: false,
+            sort: SortBy::Name,
+            descending: false,
             dialog: Dialog::None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -208,18 +216,37 @@ impl LocalBrowser {
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let meta = e.metadata().ok()?;
+                let link = meta.is_symlink();
+                // Of what a link leads to, if it leads anywhere.
+                let meta = if link { std::fs::metadata(e.path()).unwrap_or(meta) } else { meta };
+                let name = e.file_name().to_string_lossy().into_owned();
                 Some(Entry {
-                    name: e.file_name().to_string_lossy().into_owned(),
+                    hidden: Self::hidden(&name, &e.path()),
+                    name,
                     path: e.path(),
                     is_dir: meta.is_dir(),
+                    link,
                     size: meta.len(),
                     modified: meta.modified().ok(),
                 })
             })
             .collect();
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        self.sort(&mut entries);
         self.entries = entries;
         self.sel.retain(|p| p.exists());
+    }
+
+    fn sort(&self, entries: &mut [Entry]) {
+        entries.sort_by_cached_key(|e| e.name.to_lowercase());
+        match self.sort {
+            SortBy::Name => {}
+            SortBy::Size => entries.sort_by_key(|e| e.size),
+            SortBy::Modified => entries.sort_by_key(|e| e.modified),
+        }
+        if self.descending {
+            entries.reverse();
+        }
+        entries.sort_by_key(|e| !e.is_dir);
     }
 
     fn start_rename(&mut self, from: PathBuf) {
@@ -506,8 +533,7 @@ impl LocalBrowser {
         let visible: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                (self.show_hidden || !Self::hidden(&e.name, &e.path))
-                    && (filter.is_empty() || e.name.to_lowercase().contains(&filter))
+                (self.show_hidden || !e.hidden) && (filter.is_empty() || e.name.to_lowercase().contains(&filter))
             })
             .collect();
         // As in the server's list: only what is in view stays selected, so
@@ -516,6 +542,24 @@ impl LocalBrowser {
             let shown: std::collections::HashSet<&Path> =
                 visible.iter().map(|&i| self.entries[i].path.as_path()).collect();
             self.sel.retain(|p| shown.contains(p.as_path()));
+        }
+        let cols = Columns::new(ui, self.sort);
+        let set: std::collections::HashSet<PathBuf> = self.sel.selected.iter().cloned().collect();
+        let picked = self.entries.iter().filter(|e| !e.is_dir && set.contains(&e.path)).map(|e| e.size).sum::<u64>();
+        let of = match set.len() {
+            0 => crate::dlg::count(visible.len(), "item"),
+            n => format!("{n} selected"),
+        };
+        let texts = [format!("Name ({of})"), if picked > 0 { human_size(picked) } else { "Size".into() }];
+        let before = (self.sort, self.descending);
+        let id = egui::Id::new(("local-sort", session));
+        crate::browser::header(ui, id, &cols, (&mut self.sort, &mut self.descending), texts);
+        if before != (self.sort, self.descending) {
+            let mut entries = std::mem::take(&mut self.entries);
+            self.sort(&mut entries);
+            self.entries = entries;
+            ui.ctx().request_repaint();
+            return actions;
         }
         // Rows a finger can hit on a touch screen.
         let pad = if crate::look::is_touch(ui.ctx()) { 18.0 } else { 4.0 };
@@ -566,7 +610,7 @@ impl LocalBrowser {
         let pane = crate::listsel::rows(ui, area, (row_h, visible.len()), scroll_to, &mut view, |ui, range| {
             for &i in &visible[range] {
                 let e = &self.entries[i];
-                let selected = self.sel.contains(&e.path);
+                let selected = set.contains(&e.path);
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), Sense::click_and_drag());
                 if selected {
@@ -577,21 +621,27 @@ impl LocalBrowser {
                 let inner = rect.shrink2(egui::vec2(6.0, 0.0));
                 let body = egui::TextStyle::Body.resolve(ui.style());
                 let weak = crate::look::row_weak(ui.visuals(), selected);
-                let mut right = inner.right();
+                let x = cols.edges(inner);
+                let cell = |span: egui::Rangef, text: String| {
+                    if span.span() >= 1.0 {
+                        let at = egui::pos2(span.max, inner.center().y);
+                        ui.painter_at(rect).text(at, egui::Align2::RIGHT_CENTER, text, body.clone(), weak);
+                    }
+                };
+                let secs = e.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+                cell(x.time, secs.map(|s| crate::browser::short_time(s as u32)).unwrap_or_default());
                 if !e.is_dir {
-                    let r = ui.painter().text(
-                        egui::pos2(right, inner.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        human_size(e.size),
-                        body.clone(),
-                        weak,
-                    );
-                    right = r.left() - 10.0;
+                    cell(x.size, human_size(e.size));
                 }
                 let color =
                     if e.is_dir || selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
-                let icon = if e.is_dir { "🗀" } else { "🗋" };
-                ui.painter_at(egui::Rect::from_min_max(inner.min, egui::pos2(right, inner.max.y))).text(
+                let icon = match (e.is_dir, e.link) {
+                    (true, false) => "🗀",
+                    (true, true) => "🗁",
+                    (false, true) => "🔗",
+                    (false, false) => "🗋",
+                };
+                ui.painter_at(egui::Rect::from_x_y_ranges(x.name, inner.y_range())).text(
                     egui::pos2(inner.left(), inner.center().y),
                     egui::Align2::LEFT_CENTER,
                     format!("{icon}  {}", e.name),
@@ -609,11 +659,10 @@ impl LocalBrowser {
                 if resp.drag_started() && !selected {
                     self.sel.only(&e.path);
                 }
-                resp.dnd_set_drag_payload(LocalDrag(if selected {
-                    self.sel.selected.clone()
-                } else {
-                    vec![e.path.clone()]
-                }));
+                if resp.dragged() {
+                    let paths = if selected { self.sel.selected.clone() } else { vec![e.path.clone()] };
+                    resp.dnd_set_drag_payload(LocalDrag(paths));
+                }
                 if resp.secondary_clicked() && !selected {
                     self.sel.only(&e.path);
                 }
@@ -657,7 +706,7 @@ impl LocalBrowser {
         });
         self.list_view = view;
         if visible.is_empty() && self.error.is_none() {
-            let hidden = self.entries.iter().filter(|e| Self::hidden(&e.name, &e.path)).count();
+            let hidden = self.entries.iter().filter(|e| e.hidden).count();
             let of = (self.entries.len(), hidden);
             crate::browser::empty_list(ui, pane, of, false, &mut self.filter, &mut self.show_hidden);
         }

@@ -367,7 +367,7 @@ impl ProfileStore {
     /// Group names in display order.
     pub fn groups(&self) -> Vec<String> {
         let mut groups: Vec<String> = self.profiles.iter().map(|p| p.group.trim().to_string()).collect();
-        groups.sort_by_key(|g| g.to_lowercase());
+        groups.sort_by_cached_key(|g| crate::names::name_key(g));
         groups.dedup();
         groups
     }

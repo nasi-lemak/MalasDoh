@@ -1234,8 +1234,8 @@ impl Browser {
 
 /// Folders first, then by the chosen key (name breaks ties).
 pub fn sort_entries(v: &mut Vec<RemoteEntry>, by: SortBy, descending: bool) {
-    // The lower-case names once, not at every comparison.
-    let mut keyed: Vec<(String, RemoteEntry)> = v.drain(..).map(|e| (e.name.to_lowercase(), e)).collect();
+    // The names' keys once, not at every comparison.
+    let mut keyed: Vec<_> = v.drain(..).map(|e| (malasdoh_core::names::name_key(&e.name), e)).collect();
     keyed.sort_by(|(an, a), (bn, b)| {
         let key = match by {
             SortBy::Name => an.cmp(bn),

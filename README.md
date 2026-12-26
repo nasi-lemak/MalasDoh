@@ -392,6 +392,11 @@ Phones and tablets, all early: [Android](docs/android.md),
 [iPhone and iPad](docs/ios.md), [HarmonyOS](docs/harmonyos.md) (PCs and
 tablets).
 
+## When something does not work
+
+See [troubleshooting](docs/troubleshooting.md). Why things are built as they
+are is in [design decisions](docs/decisions.md).
+
 ## Where things are kept
 
 | What | Where |
@@ -399,7 +404,7 @@ tablets).
 | Profiles | `profiles.toml` in the config directory (`%APPDATA%\MalasDoh\config`, `~/.config/malasdoh`, `~/Library/Application Support/MalasDoh`) |
 | Settings | `settings.toml` beside it |
 | Host keys you accepted | `known_hosts` in the data directory (`~/.ssh/known_hosts` is read but never written) |
-| Backups of edited files | `backups/<host>/<remote path>/<file>.<UTC time>` in the data directory, owner-only permissions |
+| Backups of edited files | `backups/<host>/<remote path>/<file>.<UTC time>` in the data directory, owner-only permissions; `<host>~…` for a server reached through a jump host, proxy or tunnel. Kept until you delete them (Settings → General) |
 | Change journal | `journal.jsonl` in the data directory (one JSON line per save, owner-only permissions; the patches can contain secrets from config files) |
 | Snippets | `snippets.toml` in the config directory |
 | What was open last time | `session.toml` in the config directory (paths only) |

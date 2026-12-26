@@ -340,7 +340,7 @@ impl MultiEdit {
             let host = Host { id: *id, who: Who::of(p), check: Check::Waiting, saved: None };
             hosts.push((host, chain));
         }
-        hosts.sort_by_key(|(h, _)| h.who.name.to_lowercase());
+        hosts.sort_by_key(|(h, _)| malasdoh_core::names::name_key(&h.who.name));
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
         let original = self.original.clone().unwrap_or_default();
         for (index, (_, chain)) in hosts.iter().enumerate() {
@@ -653,7 +653,7 @@ impl MultiEdit {
 
     fn confirm_ui(&mut self, ctx: &egui::Context, rules: &[ValidationRule], save: &mut bool) {
         let mut servers: Vec<Who> = self.to_save().map(|h| h.who.clone()).collect();
-        servers.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
+        servers.sort_by_key(|w| (!w.is_production(), malasdoh_core::names::name_key(&w.name)));
         let loose = self.to_save().filter(|h| matches!(&h.check, Check::Ready { prep, .. } if prep.loose)).count();
         if servers.is_empty() || self.saving {
             self.confirm = false;

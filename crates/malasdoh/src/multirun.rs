@@ -113,7 +113,7 @@ impl MultiRun {
             None => {
                 self.ran = (self.command.clone(), self.as_root);
                 let mut picked: Vec<&Profile> = self.selected.iter().filter_map(|id| profiles.get(*id)).collect();
-                picked.sort_by_key(|p| p.display_name().to_lowercase());
+                picked.sort_by_cached_key(|p| malasdoh_core::names::name_key(&p.display_name()));
                 self.runs =
                     picked.iter().map(|p| HostRun { id: p.id, who: Who::of(p), state: HostState::Waiting }).collect();
                 (0..self.runs.len()).collect()
@@ -313,7 +313,7 @@ impl MultiRun {
             }
         };
         // Production first: they are why it asks.
-        servers.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
+        servers.sort_by_key(|w| (!w.is_production(), malasdoh_core::names::name_key(&w.name)));
         crate::dlg::modal(ctx, "multi-run-confirm".into(), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 560.0));
             let production = servers.iter().filter(|w| w.is_production()).count();
@@ -505,7 +505,7 @@ pub fn targets_line(ui: &mut egui::Ui, servers: &[Who]) {
         return;
     }
     let mut sorted: Vec<&Who> = servers.iter().collect();
-    sorted.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
+    sorted.sort_by_key(|w| (!w.is_production(), malasdoh_core::names::name_key(&w.name)));
     let names: Vec<&str> = sorted.iter().map(|w| w.name.as_str()).collect();
     ui.horizontal_wrapped(|ui| {
         ui.label("On");
@@ -565,7 +565,7 @@ pub fn host_picker(
                 .filter(|p| shows(p, filter))
                 .collect();
             // In the order of the connection list.
-            members.sort_by_key(|p| p.display_name().to_lowercase());
+            members.sort_by_cached_key(|p| malasdoh_core::names::name_key(&p.display_name()));
             (group, members)
         })
         .filter(|(_, m)| !m.is_empty())

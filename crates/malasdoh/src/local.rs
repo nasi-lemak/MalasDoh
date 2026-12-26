@@ -237,7 +237,7 @@ impl LocalBrowser {
     }
 
     fn sort(&self, entries: &mut [Entry]) {
-        entries.sort_by_cached_key(|e| e.name.to_lowercase());
+        entries.sort_by_cached_key(|e| malasdoh_core::names::name_key(&e.name));
         match self.sort {
             SortBy::Name => {}
             SortBy::Size => entries.sort_by_key(|e| e.size),
@@ -447,8 +447,23 @@ impl LocalBrowser {
         }
     }
 
+    fn path_box(&mut self, ui: &mut egui::Ui, session: crate::bridge::SessionId) {
+        let id = egui::Id::new(("local-path", session));
+        let r = crate::browser::path_field(ui, id, &mut self.input, "");
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let to = malasdoh_core::paths::expand_tilde(self.input.trim());
+                self.navigate(to);
+            } else {
+                // Left without Enter: the box says where the list is.
+                self.input = self.path.display().to_string();
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, session: crate::bridge::SessionId) -> Vec<LocalAction> {
         let mut actions = Vec::new();
+        let narrow = ui.available_width() < 270.0;
         ui.horizontal(|ui| {
             let here = if crate::share::available() { "This device" } else { "This computer" };
             ui.label(RichText::new(here).strong());
@@ -501,18 +516,13 @@ impl LocalBrowser {
                     }
                 }
             });
-            let id = egui::Id::new(("local-path", session));
-            let r = crate::browser::path_field(ui, id, &mut self.input, "");
-            if r.lost_focus() {
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let to = malasdoh_core::paths::expand_tilde(self.input.trim());
-                    self.navigate(to);
-                } else {
-                    // Left without Enter: the box says where the list is.
-                    self.input = self.path.display().to_string();
-                }
+            if !narrow {
+                self.path_box(ui, session);
             }
         });
+        if narrow {
+            self.path_box(ui, session);
+        }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
@@ -521,8 +531,9 @@ impl LocalBrowser {
                     .desired_width(120.0),
             );
             ui.checkbox(&mut self.show_hidden, "Hidden");
+            let new = if narrow { "+" } else { "+ Folder" };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("+ Folder").on_hover_text("New folder (Ctrl+Shift+N)").clicked() {
+                if ui.button(new).on_hover_text("New folder (Ctrl+Shift+N)").clicked() {
                     self.dialog = Dialog::NewFolder(String::new());
                 }
             });

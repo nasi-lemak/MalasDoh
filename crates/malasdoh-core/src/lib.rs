@@ -15,6 +15,7 @@ pub mod import;
 pub mod journal;
 pub mod keys;
 pub mod known_hosts;
+pub mod names;
 pub mod patch;
 pub mod paths;
 pub mod pgconf;

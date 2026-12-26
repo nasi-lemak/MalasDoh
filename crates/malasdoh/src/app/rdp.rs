@@ -50,7 +50,7 @@ impl App {
                 .iter()
                 .filter(|q| q.teleport == Some(cluster) && q.rdp.is_none() && q.jump.is_some() && Some(q.id) != via)
                 .collect();
-            others.sort_by_key(|q| q.display_name().to_lowercase());
+            others.sort_by_cached_key(|q| malasdoh_core::names::name_key(&q.display_name()));
             for q in others {
                 if let Ok(chain) = self.profiles.chain(q.id) {
                     routes.push((q.id, chain, q.display_name()));

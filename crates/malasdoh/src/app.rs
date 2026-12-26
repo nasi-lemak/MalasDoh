@@ -949,7 +949,7 @@ impl App {
                 if members.is_empty() {
                     continue;
                 }
-                members.sort_by_key(|p| p.display_name().to_lowercase());
+                members.sort_by_cached_key(|p| malasdoh_core::names::name_key(&p.display_name()));
                 let ids: Vec<ProfileId> = members.iter().map(|p| p.id).collect();
                 let title = if group.is_empty() { "Ungrouped".to_string() } else { group.clone() };
                 // Open while searching; otherwise as it was left.
@@ -1909,7 +1909,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(1040.0)
+            .default_width(760.0)
             .fit_to_screen(ctx)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {

@@ -161,6 +161,11 @@ pub enum SessionMsg {
         path: String,
         result: Result<Vec<RemoteEntry>, String>,
     },
+    /// The folder asked for is a file.
+    NotAFolder {
+        seq: u64,
+        path: String,
+    },
     OpDone {
         result: Result<String, String>,
     },
@@ -1327,6 +1332,13 @@ impl Session {
                     self.browser.set_listing(path, result);
                 }
             }
+            SessionMsg::NotAFolder { seq, path } => {
+                if seq == self.listing {
+                    self.reveal(&path, shared);
+                    let sudo = self.browser.root;
+                    self.open_file(path, sudo, shared, settings);
+                }
+            }
             SessionMsg::OpDone { result } => {
                 match result {
                     Ok(msg) => self.notify(msg, false),
@@ -1419,7 +1431,9 @@ impl Session {
                         ed.trouble = None;
                         ed.moved = false;
                         ed.message = None;
-                        let saved = Saved::new(report, &server);
+                        let told = report.check.as_ref().is_some_and(|c| c.reload.is_some());
+                        let root = self.profile.user == "root";
+                        let saved = Saved::new(report, &server).applying(&ed.session.path, told, root);
                         // Stays open if there is something to read about it.
                         let close =
                             self.close_after_save == Some(editor) && !ed.is_modified() && saved.warning.is_none();
@@ -1674,6 +1688,17 @@ impl Session {
                 anyhow::Ok((path, entries))
             }
             .await;
+            if result.is_err() {
+                // A file's path, typed or pasted: that file is wanted.
+                match fs.stat(&path).await {
+                    Ok(m) if !m.is_dir() => return events.session(id, SessionMsg::NotAFolder { seq, path }),
+                    Err(_) if matches!(fs.exists(&path).await, Ok(false)) => {
+                        let result = Err(format!("There is no {path} on this server."));
+                        return events.session(id, SessionMsg::Listing { seq, path, result });
+                    }
+                    _ => {}
+                }
+            }
             let msg = match result {
                 Ok((path, entries)) => SessionMsg::Listing { seq, path, result: Ok(entries) },
                 Err(e) => SessionMsg::Listing { seq, path, result: Err(format!("{e:#}")) },
@@ -2382,6 +2407,22 @@ impl Session {
                 let dir = self.browser.path.clone();
                 self.start_upload(files, dir, shared);
             }
+            A::UploadInto(files, dir) => self.start_upload(files, dir, shared),
+            A::Relocate { paths, to, copy } => {
+                let (what, did) = if copy { ("copy", "Copied") } else { ("move", "Moved") };
+                let done = format!("{did} {} to {to}", count(paths.len(), "item"));
+                match commands::relocate(&paths, &to, copy) {
+                    Ok(cmd) => self.run_op(cmd, what, done, self.browser.root, shared),
+                    Err(e) => self.notify(format!("{e:#}"), true),
+                }
+            }
+            A::Duplicate(path) => match commands::duplicate(&path) {
+                Ok(cmd) => {
+                    let done = format!("Copied {}", sftp::file_name(&path));
+                    self.run_op(cmd, "copy", done, self.browser.root, shared)
+                }
+                Err(e) => self.notify(format!("{e:#}"), true),
+            },
             A::Mkdir(p) => self.fs_op(shared, format!("Created {p}"), move |fs| async move { fs.mkdir(&p).await }),
             A::NewFile(p) => {
                 self.fs_op(shared, format!("Created {p}"), move |fs| async move { fs.create_new(&p, b"", None).await })
@@ -2440,6 +2481,7 @@ impl Session {
             EditorAction::Save { over, check } => self.save_editor(editor, over, check, shared, settings),
             EditorAction::Reload => self.reload_editor(editor, None, shared),
             EditorAction::ReadAs(e) => self.reload_editor(editor, Some(e), shared),
+            EditorAction::TypeInTerminal(cmd) => self.type_in_terminal(&cmd, shared, settings),
             EditorAction::LookAgain => self.look_again(editor, shared),
             EditorAction::PutBack => self.put_back(editor, shared),
             EditorAction::Reveal | EditorAction::Backups | EditorAction::History | EditorAction::Compare => {
@@ -2473,6 +2515,27 @@ impl Session {
     }
 
     /// Notice saves made in an external editor (checked about once a second).
+    /// Put a command at a shell's prompt, for the user to read and run: in a
+    /// terminal shown lately, or a new one where that runs a program.
+    fn type_in_terminal(&mut self, cmd: &str, shared: &Shared, settings: &Settings) {
+        let free = |t: &&TermPane| t.tx.is_some() && t.term.at_a_shell();
+        let id = match self.terms.iter().rev().find(free) {
+            Some(t) => t.id,
+            None => {
+                self.open_ordinary_terminal(shared, settings);
+                let Some(t) = self.terms.last() else { return };
+                t.id
+            }
+        };
+        let Some(t) = self.terms.iter_mut().find(|t| t.id == id) else { return };
+        if let Some(tx) = &t.tx {
+            let _ = tx.send(ShellCmd::Input(cmd.as_bytes().to_vec()));
+        }
+        t.term.take_focus = true;
+        self.active = Some(Pane::Term(id));
+        self.compact_view = CompactView::Panes;
+    }
+
     /// Files open in an external editor that were saved there. `shown`: this
     /// server's tab is in front. Returns what to say when it is not.
     pub fn poll_external(&mut self, shown: bool, shared: &Shared, settings: &Settings) -> Option<String> {
@@ -2818,8 +2881,7 @@ impl Session {
         let connected = self.state == ConnState::Connected;
         let who = Who::of(&self.profile);
         let mut answer = None;
-        egui::Modal::new(egui::Id::new(("close-file", self.id))).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, egui::Id::new(("close-file", self.id)), |ui| {
             ui.heading(format!("Save {} before closing it?", sftp::file_name(&ed.session.path)));
             who.line(ui);
             ui.monospace(&ed.session.path);
@@ -2867,6 +2929,12 @@ impl Session {
     }
 
     /// The terminal shown has the keyboard (on a phone, the rest makes room).
+    /// In a terminal, or in a file.
+    pub fn typing_in_pane(&self) -> bool {
+        self.typing_in_terminal()
+            || matches!(self.active, Some(Pane::Editor(id)) if self.editors.iter().any(|e| e.id == id && e.typing))
+    }
+
     pub fn typing_in_terminal(&self) -> bool {
         matches!(self.active, Some(Pane::Term(id)) if self.terms.iter().any(|t| t.id == id && t.term.had_focus))
     }
@@ -3077,8 +3145,7 @@ impl Session {
         let name = sftp::file_name(&n.path);
         let mut again = None;
         let mut close = false;
-        let r = egui::Modal::new(egui::Id::new(("not-opened", self.id))).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        let r = crate::dlg::modal(ctx, egui::Id::new(("not-opened", self.id)), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 420.0));
             match &n.why {
                 OpenWhy::Denied => {
@@ -3286,6 +3353,7 @@ impl Session {
                     on_screen_keys: crate::look::is_touch(ui.ctx())
                         && (!crate::look::hardware_keyboard(ui.ctx()) || crate::look::keyboard_up(ui.ctx())),
                     compact: crate::dlg::narrow(ui.ctx()),
+                    tools: self.split.is_some() && !crate::dlg::narrow(ui.ctx()),
                 };
                 let out = t.term.ui(ui, &opts);
                 if out.again {
@@ -3545,8 +3613,7 @@ impl Session {
         let mut close = false;
         let mut restore = None;
         let mut compare = None;
-        egui::Modal::new(egui::Id::new(("backups", self.id))).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, egui::Id::new(("backups", self.id)), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 620.0));
             ui.heading(format!("Backups of {}", sftp::file_name(path)));
             who.line(ui);

@@ -1,6 +1,8 @@
 use std::ptr::NonNull;
+use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::SystemTime;
 
 use block2::RcBlock;
 use malasdoh::app::App;
@@ -8,7 +10,8 @@ use objc2::DefinedClass as _;
 use objc2::rc::Retained;
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString, NSValue};
 use objc2_ui_kit::{
-    NSValueUIGeometryExtensions, UIDocumentPickerDelegate, UIKeyboardFrameEndUserInfoKey,
+    NSValueUIGeometryExtensions, UIApplicationDidEnterBackgroundNotification,
+    UIApplicationWillEnterForegroundNotification, UIDocumentPickerDelegate, UIKeyboardFrameEndUserInfoKey,
     UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPasteboard,
 };
 
@@ -125,6 +128,14 @@ impl eframe::App for Mobile {
             self.app.resumed();
         }
         self.focused = focused;
+        // The window may keep its focus in the background; the system's own
+        // word counts too, and says since when.
+        if BACK.swap(false, Ordering::Relaxed)
+            && let Some(since) = AWAY.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            self.app.went_away_at(since);
+            self.app.resumed();
+        }
         // A hardware keyboard (an iPad's, say) has the keys the terminal's
         // row would add.
         // SAFETY: a class property, read on the main thread.
@@ -164,6 +175,9 @@ fn copy_to_clipboard(ctx: &egui::Context) {
 /// The top of the on-screen keyboard, in points from the top of the screen
 /// (f32 bits); infinity while it is hidden.
 static KEYBOARD_TOP: AtomicU32 = AtomicU32::new(0x7f80_0000);
+/// Since when the app has been in the background, and whether it is back.
+static AWAY: Mutex<Option<SystemTime>> = Mutex::new(None);
+static BACK: AtomicBool = AtomicBool::new(false);
 /// To redraw when the keyboard moves.
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 
@@ -192,6 +206,15 @@ fn watch_keyboard() {
             ctx.request_repaint();
         }
     });
+    let away = RcBlock::new(|_note: NonNull<NSNotification>| {
+        *AWAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(SystemTime::now());
+    });
+    let back = RcBlock::new(|_note: NonNull<NSNotification>| {
+        BACK.store(true, Ordering::Relaxed);
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    });
     let center = NSNotificationCenter::defaultCenter();
     let queue = NSOperationQueue::mainQueue();
     // SAFETY: UIKit constants; the blocks only touch atomics and egui's
@@ -209,8 +232,20 @@ fn watch_keyboard() {
             Some(&queue),
             &hidden,
         );
+        let c = center.addObserverForName_object_queue_usingBlock(
+            Some(UIApplicationDidEnterBackgroundNotification),
+            None,
+            Some(&queue),
+            &away,
+        );
+        let d = center.addObserverForName_object_queue_usingBlock(
+            Some(UIApplicationWillEnterForegroundNotification),
+            None,
+            Some(&queue),
+            &back,
+        );
         // Observed for as long as the app runs.
-        std::mem::forget((a, b));
+        std::mem::forget((a, b, c, d));
     }
 }
 

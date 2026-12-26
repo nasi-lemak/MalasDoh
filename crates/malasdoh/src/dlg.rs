@@ -121,9 +121,10 @@ pub fn any_window(ctx: &egui::Context) -> bool {
 /// Narrower than this (in points) is a phone's screen: windows fill it.
 pub const NARROW: f32 = 640.0;
 
-/// Whether the screen is a phone's.
+/// Whether the screen is a phone's, upright or on its side. (The keyboard
+/// over a tablet's does not make it one.)
 pub fn narrow(ctx: &egui::Context) -> bool {
-    ctx.content_rect().width() < NARROW
+    ctx.content_rect().width() < NARROW || (crate::look::is_touch(ctx) && ctx.viewport_rect().height() < 480.0)
 }
 
 fn bars_id() -> egui::Id {
@@ -172,8 +173,24 @@ impl FitScreen for egui::Window<'_> {
 /// Inside a modal dialog: no wider than the screen, so its text wraps on a
 /// phone, nor than what reads well (a line or a text box would stretch it).
 /// One that shows a file or a diff sets a width of its own after this.
-pub fn fit_modal(ui: &mut egui::Ui) {
+fn fit_modal(ui: &mut egui::Ui) {
     ui.set_max_width(at_most(ui, 600.0));
+}
+
+/// A modal dialog that fits the screen: one too tall for it (a phone on its
+/// side, or with its keyboard up) scrolls, so its buttons can be reached.
+pub fn modal<R>(ctx: &egui::Context, id: egui::Id, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::ModalResponse<R> {
+    egui::Modal::new(id).show(ctx, |ui| {
+        fit_modal(ui);
+        let most = (ctx.content_rect().height() - 36.0).max(120.0);
+        let body = |ui: &mut egui::Ui| {
+            let got = body(ui);
+            // The last row's edges are drawn just outside it.
+            ui.add_space(3.0);
+            got
+        };
+        egui::ScrollArea::vertical().max_height(most).show(ui, body).inner
+    })
 }
 
 /// `width`, or less if the screen is narrower.

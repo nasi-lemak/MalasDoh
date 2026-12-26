@@ -33,6 +33,8 @@ pub(super) enum Cmd {
     Maximise,
     LargerText,
     SmallerText,
+    Larger,
+    Smaller,
     NewTerminal,
     CloseTab,
     Forwards,
@@ -108,6 +110,8 @@ impl Cmd {
             Cmd::Maximise => ("Maximise", "Ctrl+Shift+M", "Only the terminal or file, and back"),
             Cmd::LargerText => ("Larger terminal and editor text", "", ""),
             Cmd::SmallerText => ("Smaller terminal and editor text", "", ""),
+            Cmd::Larger => ("Larger interface", "Ctrl++", "Everything; Ctrl+0 for the usual size"),
+            Cmd::Smaller => ("Smaller interface", "Ctrl+-", "Everything; Ctrl+0 for the usual size"),
             Cmd::NewTerminal => ("New terminal", "Ctrl+Shift+T", ""),
             Cmd::CloseTab => ("Close this terminal or file", "Ctrl+Shift+W", ""),
             Cmd::Forwards => ("Port forwards…", "", "-L, -R and SOCKS"),
@@ -163,6 +167,8 @@ const ALL: &[Cmd] = &[
     Cmd::Journal,
     Cmd::LargerText,
     Cmd::SmallerText,
+    Cmd::Larger,
+    Cmd::Smaller,
     Cmd::ImportSshConfig,
     Cmd::ImportPutty,
     Cmd::ImportWinScp,
@@ -213,12 +219,36 @@ impl App {
     /// A menu row for `cmd`.
     pub(super) fn item(&mut self, ui: &mut egui::Ui, cmd: Cmd) {
         let (name, keys, hint) = cmd.info();
-        let r = ui.add_enabled(self.can(cmd), egui::Button::new(name).shortcut_text(keys));
+        let on = match cmd {
+            Cmd::Connections => Some(self.layout.list_shown() && !self.layout.maximised),
+            Cmd::Files => Some(self.layout.show_files && !self.layout.maximised),
+            Cmd::LocalFiles => Some(self.shown().is_some_and(|s| s.local.is_some()) && !self.layout.maximised),
+            Cmd::Split => Some(self.shown().is_some_and(|s| s.split.is_some())),
+            Cmd::Maximise => Some(self.layout.maximised),
+            _ => None,
+        };
+        let button = match on {
+            Some(on) => egui::Button::selectable(on, name),
+            None => egui::Button::new(name),
+        };
+        let r = ui.add_enabled(self.can(cmd), button.shortcut_text(keys));
         let r = if hint.is_empty() { r } else { r.on_hover_text(hint) };
         if r.clicked() {
             self.run(ui.ctx(), cmd);
             ui.close();
         }
+    }
+
+    /// The size of everything. Kept.
+    pub(super) fn set_scale(&mut self, to: f32) {
+        self.settings.scale = ((to * 10.0).round() / 10.0).clamp(0.7, 2.5);
+        if let Err(e) = self.settings.save(&self.shared.paths.settings_file()) {
+            self.notify(format!("Could not save settings: {e:#}"), true);
+        }
+    }
+
+    fn shown(&self) -> Option<&crate::session::Session> {
+        self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id))
     }
 
     /// Whether it makes sense now.
@@ -249,7 +279,7 @@ impl App {
             Cmd::NewConnection => self.form = Some(ProfileForm::new(Profile::default(), true)),
             Cmd::FindConnection => {
                 self.layout.maximised = false;
-                self.layout.show_connections = true;
+                self.layout.show_list(true);
                 let end = self.filter.chars().count();
                 crate::shortcut::focus_select(ctx, egui::Id::new(super::shortcuts::SEARCH_ID), end);
             }
@@ -264,7 +294,7 @@ impl App {
             Cmd::Settings => self.show_settings = true,
             Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Cmd::Connections => {
-                self.layout.show_connections = self.layout.maximised || !self.layout.show_connections;
+                self.layout.show_list(self.layout.maximised || !self.layout.list_shown());
                 self.layout.maximised = false;
             }
             Cmd::GoToFiles => {
@@ -296,6 +326,8 @@ impl App {
                 self.layout.maximised = !self.layout.maximised;
                 session.into_iter().for_each(|s| s.focus_active());
             }
+            Cmd::Larger => self.set_scale(self.settings.scale + 0.1),
+            Cmd::Smaller => self.set_scale(self.settings.scale - 0.1),
             Cmd::LargerText | Cmd::SmallerText => {
                 let step = if cmd == Cmd::LargerText { 1.0 } else { -1.0 };
                 for size in [&mut self.settings.terminal_font_size, &mut self.settings.editor_font_size] {
@@ -421,22 +453,25 @@ impl App {
                 };
                 ui.label(RichText::new(hint).weak());
             }
-            egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                    for (i, it) in found.iter().enumerate() {
-                        let b = egui::Button::selectable(i == p.at, &it.name)
-                            .right_text(RichText::new(&it.side).weak())
-                            .truncate();
-                        let r = ui.add(b);
-                        if i == p.at && step != 0 {
-                            r.scroll_to_me(None);
+            egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(380.0).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                        for (i, it) in found.iter().enumerate() {
+                            let b = egui::Button::selectable(i == p.at, &it.name)
+                                .right_text(RichText::new(&it.side).weak())
+                                .truncate();
+                            let r = ui.add(b);
+                            if i == p.at && step != 0 {
+                                r.scroll_to_me(None);
+                            }
+                            if r.clicked() || (enter && i == p.at) {
+                                chosen = Some(it.cmd);
+                            }
                         }
-                        if r.clicked() || (enter && i == p.at) {
-                            chosen = Some(it.cmd);
-                        }
-                    }
-                });
-            });
+                    });
+                },
+            );
         });
         match chosen {
             Some(cmd) => self.run(ctx, cmd),

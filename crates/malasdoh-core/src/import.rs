@@ -12,6 +12,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::profile::{AuthMethod, Profile};
+use crate::proxy::Proxy;
+
+/// A saved session of another program.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub profile: Profile,
+    /// The SSH server it goes through (WinSCP's tunnel, PuTTY's SSH proxy).
+    pub through: Option<Profile>,
+    /// A way there that MalasDoh does not have: without it the connection
+    /// would go directly, so this has to be said.
+    pub lost: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -49,7 +61,7 @@ pub fn unescape(s: &str) -> String {
 
 /// A profile from one saved session, or `None` for something that is not an
 /// SSH/SFTP session (FTP, Telnet, defaults, no host).
-pub fn from_fields(source: Source, raw_name: &str, f: &HashMap<String, String>) -> Option<Profile> {
+pub fn from_fields(source: Source, raw_name: &str, f: &HashMap<String, String>) -> Option<Found> {
     let name = unescape(raw_name);
     if name.is_empty() || name == "Default Settings" {
         return None;
@@ -92,14 +104,123 @@ pub fn from_fields(source: Source, raw_name: &str, f: &HashMap<String, String>) 
     {
         p.start_dir = unescape(dir);
     }
-    Some(p)
+    let (mut through, mut lost) = (None, None);
+    let number = |k: &str| get(k).and_then(|v| v.parse::<u16>().ok());
+    let jump = |host: String, port: Option<u16>, user: Option<&str>, key: Option<&str>| Profile {
+        name: host.clone(),
+        group: p.group.clone(),
+        host,
+        port: port.filter(|n| *n != 0).unwrap_or(22),
+        user: user.map(unescape).unwrap_or_default(),
+        auth: key.map_or(AuthMethod::Auto, |k| AuthMethod::Key { path: unescape(k) }),
+        ..Default::default()
+    };
+    let proxy_host = get("ProxyHost").map(unescape).unwrap_or_default();
+    let proxy_user = get("ProxyUsername").map(unescape).unwrap_or_default();
+    match get("ProxyMethod").unwrap_or("0") {
+        "0" => {}
+        "2" if !proxy_host.is_empty() => {
+            p.proxy = Proxy::Socks5 { host: proxy_host, port: number("ProxyPort").unwrap_or(1080), user: proxy_user };
+        }
+        "3" if !proxy_host.is_empty() => {
+            p.proxy = Proxy::Http { host: proxy_host, port: number("ProxyPort").unwrap_or(8080), user: proxy_user };
+        }
+        "5" => {
+            let command = get("ProxyLocalCommand").or(get("ProxyTelnetCommand")).map(unescape).unwrap_or_default();
+            match proxy_command(&command) {
+                Some(command) => p.proxy = Proxy::Command { command },
+                None => lost = Some("a local proxy command".into()),
+            }
+        }
+        // PuTTY: through another SSH server.
+        "6" if source == Source::Putty && !proxy_host.is_empty() => {
+            through = Some(jump(proxy_host, number("ProxyPort"), get("ProxyUsername"), None));
+        }
+        other => {
+            let what = match other {
+                "1" => "a SOCKS 4 proxy",
+                "4" => "a Telnet proxy",
+                "6" => "the system's proxy",
+                _ => "a proxy",
+            };
+            lost = Some(what.into());
+        }
+    }
+    if source == Source::WinScp
+        && get("Tunnel").is_some_and(|t| t != "0")
+        && let Some(host) = get("TunnelHostName").map(unescape)
+    {
+        // The proxy is then the way to the tunnel's server.
+        let key = get("TunnelPublicKeyFile");
+        let mut j = jump(host, number("TunnelPortNumber"), get("TunnelUserName"), key);
+        j.proxy = std::mem::take(&mut p.proxy);
+        through = Some(j);
+    }
+    Some(Found { profile: p, through, lost })
+}
+
+/// PuTTY's proxy command in OpenSSH's terms, if it only uses what both have.
+fn proxy_command(command: &str) -> Option<String> {
+    let c = command.replace("%host", "%h").replace("%port", "%p").replace("%user", "%r");
+    let known =
+        |rest: &str| rest.starts_with(['h', 'p', 'r', '%']) && !rest.starts_with("proxy") && !rest.starts_with("pass");
+    let fine = c.replace("%%", "").split('%').skip(1).all(known);
+    (fine && !c.trim().is_empty()).then_some(c)
+}
+
+/// Adds what is not there yet, with the servers in between. Returns how many
+/// were added, how many were there, and those whose way there was lost.
+pub fn add(store: &mut crate::profile::ProfileStore, found: Vec<Found>, user: &str) -> (usize, usize, Vec<String>) {
+    let (mut added, mut there, mut lost) = (0, 0, Vec::new());
+    for Found { mut profile, through, lost: way } in found {
+        if profile.user.is_empty() {
+            profile.user = user.into();
+        }
+        let same_place = |e: &Profile, p: &Profile| e.host == p.host && e.port == p.port && e.user == p.user;
+        let known = store.profiles.iter().any(|e| {
+            same_place(e, &profile)
+                && (e.name == profile.name
+                    || (e.auth == profile.auth && e.proxy == profile.proxy && e.start_dir == profile.start_dir))
+        });
+        if known {
+            there += 1;
+            continue;
+        }
+        if let Some(mut j) = through {
+            if j.user.is_empty() {
+                j.user = user.into();
+            }
+            let id = match store.profiles.iter().find(|e| same_place(e, &j)) {
+                Some(e) => Some(e.id),
+                None => {
+                    let id = j.id;
+                    store.upsert(j).is_ok().then_some(id)
+                }
+            };
+            match id {
+                Some(id) => profile.jump = Some(id),
+                None => lost.push(format!("{} (its tunnel)", profile.display_name())),
+            }
+        }
+        let name = profile.display_name();
+        if let Some(way) = &way {
+            profile.notes = format!("Went through {way} in the program it was imported from.");
+        }
+        if store.upsert(profile).is_ok() {
+            added += 1;
+            if let Some(way) = way {
+                lost.push(format!("{name} ({way})"));
+            }
+        }
+    }
+    (added, there, lost)
 }
 
 /// `[Sessions\name]` sections of a `WinSCP.ini`.
-pub fn parse_winscp_ini(text: &str) -> Vec<Profile> {
+pub fn parse_winscp_ini(text: &str) -> Vec<Found> {
     let mut out = Vec::new();
     let mut current: Option<(String, HashMap<String, String>)> = None;
-    let flush = |c: Option<(String, HashMap<String, String>)>, out: &mut Vec<Profile>| {
+    let flush = |c: Option<(String, HashMap<String, String>)>, out: &mut Vec<Found>| {
         if let Some((name, fields)) = c
             && let Some(p) = from_fields(Source::WinScp, &name, &fields)
         {
@@ -122,7 +243,7 @@ pub fn parse_winscp_ini(text: &str) -> Vec<Profile> {
 }
 
 /// One file from `~/.putty/sessions` (PuTTY on Linux and macOS).
-pub fn parse_putty_file(file_name: &str, text: &str) -> Option<Profile> {
+pub fn parse_putty_file(file_name: &str, text: &str) -> Option<Found> {
     let fields = text
         .lines()
         .filter_map(|l| l.split_once('='))
@@ -144,7 +265,7 @@ pub fn winscp_ini_candidates() -> Vec<PathBuf> {
     v
 }
 
-pub fn read_putty_dir(dir: &Path) -> Result<Vec<Profile>> {
+pub fn read_putty_dir(dir: &Path) -> Result<Vec<Found>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let e = e?;
@@ -159,7 +280,7 @@ pub fn read_putty_dir(dir: &Path) -> Result<Vec<Profile>> {
 
 /// Sessions from PuTTY: the registry on Windows, `~/.putty/sessions`
 /// elsewhere.
-pub fn putty() -> Result<Vec<Profile>> {
+pub fn putty() -> Result<Vec<Found>> {
     #[cfg(windows)]
     {
         registry(Source::Putty, r"Software\SimonTatham\PuTTY\Sessions")
@@ -175,7 +296,7 @@ pub fn putty() -> Result<Vec<Profile>> {
 
 /// Sessions from WinSCP: the registry (its default) on Windows, plus the
 /// ini file in its usual place.
-pub fn winscp() -> Result<Vec<Profile>> {
+pub fn winscp() -> Result<Vec<Found>> {
     #[allow(unused_mut)]
     let mut out = Vec::new();
     #[cfg(windows)]
@@ -189,7 +310,7 @@ pub fn winscp() -> Result<Vec<Profile>> {
 }
 
 #[cfg(windows)]
-fn registry(source: Source, path: &str) -> Result<Vec<Profile>> {
+fn registry(source: Source, path: &str) -> Result<Vec<Found>> {
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, REG_DWORD};
     let root = match RegKey::predef(HKEY_CURRENT_USER).open_subkey(path) {
@@ -230,17 +351,46 @@ mod tests {
             [Sessions\\plain]\nHostName=plain.example\n";
         let found = parse_winscp_ini(ini);
         assert_eq!(found.len(), 2, "{found:?}");
-        let p = &found[0];
+        let p = &found[0].profile;
         assert_eq!((p.name.as_str(), p.group.as_str()), ("web 1", "WinSCP / Customers / Acme"));
         assert_eq!((p.host.as_str(), p.port, p.user.as_str()), ("10.0.0.5", 2222, "deploy"));
         assert_eq!(p.auth, AuthMethod::Key { path: r"C:\Users\me\acme.ppk".into() });
         assert_eq!(p.start_dir, "/var/www");
-        assert_eq!((found[1].name.as_str(), found[1].port), ("plain", 22));
+        assert_eq!((found[1].profile.name.as_str(), found[1].profile.port), ("plain", 22));
+    }
+
+    #[test]
+    fn the_way_there_comes_along() {
+        let putty = |t: &str| parse_putty_file("x", &format!("Protocol=ssh\nHostName=db.example\n{t}")).unwrap();
+        let f = putty("ProxyMethod=2\nProxyHost=px\nProxyPort=1081\nProxyUsername=me\n");
+        assert_eq!(f.profile.proxy, Proxy::Socks5 { host: "px".into(), port: 1081, user: "me".into() });
+        let f = putty("ProxyMethod=5\nProxyTelnetCommand=plink -nc %host:%port gw\n");
+        assert_eq!(f.profile.proxy, Proxy::Command { command: "plink -nc %h:%p gw".into() });
+        // With a password in it, or the proxy's own fields: not the same here.
+        assert!(putty("ProxyMethod=5\nProxyTelnetCommand=nc %proxyhost %pass\n").lost.is_some());
+        assert!(putty("ProxyMethod=1\nProxyHost=px\n").lost.unwrap().contains("SOCKS 4"));
+        assert!(putty("ProxyMethod=0\nProxyHost=px\n").lost.is_none());
+
+        let two = "[Sessions\\a]\nHostName=10.0.0.5\nTunnel=1\nTunnelHostName=gw\nTunnelUserName=hop\nTunnelPortNumber=2200\n\
+            [Sessions\\b]\nHostName=10.0.0.6\nTunnel=1\nTunnelHostName=gw\nTunnelUserName=hop\nTunnelPortNumber=2200\n\
+            [Sessions\\c]\nHostName=10.0.0.6\nPublicKeyFile=k2\nTunnel=0\nTunnelHostName=gw\n";
+        let mut store = crate::profile::ProfileStore::default();
+        assert_eq!(add(&mut store, parse_winscp_ini(two), "me"), (3, 0, vec![]));
+        // One server in between for both, and the same place with another key is another connection.
+        assert_eq!(store.profiles.len(), 4);
+        let gw = store.profiles.iter().find(|p| p.host == "gw").unwrap();
+        assert_eq!((gw.user.as_str(), gw.port), ("hop", 2200));
+        let jumps: Vec<_> = store.profiles.iter().filter(|p| p.host != "gw").map(|p| p.jump == Some(gw.id)).collect();
+        assert_eq!(jumps, [true, true, false]);
+        // Once more: nothing new.
+        assert_eq!(add(&mut store, parse_winscp_ini(two), "me"), (0, 3, vec![]));
     }
 
     #[test]
     fn putty_session_files() {
-        let p = parse_putty_file("db%20primary", "Protocol=ssh\nHostName=admin@db.example\nPortNumber=22\n").unwrap();
+        let p = parse_putty_file("db%20primary", "Protocol=ssh\nHostName=admin@db.example\nPortNumber=22\n")
+            .unwrap()
+            .profile;
         assert_eq!((p.name.as_str(), p.host.as_str(), p.user.as_str()), ("db primary", "db.example", "admin"));
         assert_eq!(p.group, "Imported from PuTTY");
         assert!(parse_putty_file("router", "Protocol=telnet\nHostName=r\n").is_none());

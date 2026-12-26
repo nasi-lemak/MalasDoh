@@ -84,6 +84,26 @@ pub fn builtin_rules() -> Vec<ValidationRule> {
     ]
 }
 
+/// What has to be told about a change of `path` before it counts: the service,
+/// and the command that usually does it.
+pub fn takes_effect_after(path: &str) -> Option<(&'static str, &'static str)> {
+    const KNOWN: &[(&str, &str, &str)] = &[
+        ("/etc/nginx/**", "nginx", "systemctl reload nginx"),
+        ("/etc/apache2/**", "Apache", "systemctl reload apache2"),
+        ("/etc/httpd/**", "Apache", "systemctl reload httpd"),
+        ("/etc/haproxy/**", "HAProxy", "systemctl reload haproxy"),
+        ("/etc/bind/**|/etc/named.conf|/etc/named/**", "BIND", "systemctl reload named"),
+        ("/etc/caddy/**", "Caddy", "systemctl reload caddy"),
+        ("/etc/ssh/sshd_config|/etc/ssh/sshd_config.d/**", "sshd", "systemctl reload sshd"),
+        ("/etc/systemd/system/**", "systemd", "systemctl daemon-reload"),
+        ("/etc/postgresql/**|postgresql.conf|pg_hba.conf|pg_ident.conf", "PostgreSQL", "systemctl reload postgresql"),
+        ("/etc/prometheus/**", "Prometheus", "systemctl reload prometheus"),
+        ("/etc/netplan/**", "The network", "netplan try"),
+        ("/etc/sysctl.conf|/etc/sysctl.d/**", "The kernel", "sysctl --system"),
+    ];
+    KNOWN.iter().find(|k| matches_path(k.0, path)).map(|k| (k.1, k.2))
+}
+
 /// The first enabled rule that matches `path`.
 pub fn find_rule<'a>(rules: &'a [ValidationRule], path: &str) -> Option<&'a ValidationRule> {
     rules.iter().find(|r| r.enabled && !r.check.trim().is_empty() && matches_path(&r.pattern, path))
@@ -167,6 +187,15 @@ pub enum CheckOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_change_waits_for() {
+        let of = |p| takes_effect_after(p).map(|x| x.1);
+        assert_eq!(of("/etc/nginx/sites-enabled/shop.conf"), Some("systemctl reload nginx"));
+        assert_eq!(of("/var/lib/pgsql/16/data/pg_hba.conf"), Some("systemctl reload postgresql"));
+        assert_eq!(of("/etc/sudoers"), None);
+        assert_eq!(of("/srv/app/config.json"), None);
+    }
 
     #[test]
     fn globs() {

@@ -8,7 +8,7 @@ use malasdoh_core::edit::{Access, EditSession, Over, SaveReport, Settled, Stage}
 use malasdoh_core::text::Encoding;
 use malasdoh_core::validate::{CheckOutcome, CheckWhen, ValidationRule};
 
-use crate::dlg::{at_most, count, enter, escape, fit_modal};
+use crate::dlg::{at_most, count, enter, escape};
 use crate::highlight;
 use crate::identity::Who;
 use crate::look;
@@ -137,6 +137,8 @@ pub struct Saved {
     pub warning: Option<String>,
     pub local_backup: Option<PathBuf>,
     pub remote_backup: Option<String>,
+    /// Who has to be told before the change counts, and the command for it.
+    pub applies: Option<(&'static str, String)>,
     /// The text it replaced, to go back to.
     pub previous: String,
 }
@@ -168,8 +170,11 @@ impl Saved {
                 }
                 None => {}
             }
+        } else {
+            steps.push("contents not checked".into());
         }
         Self {
+            applies: None,
             at: malasdoh_core::journal::now(),
             steps,
             warning,
@@ -177,6 +182,17 @@ impl Saved {
             remote_backup: report.remote_backup,
             previous: report.previous,
         }
+    }
+}
+
+impl Saved {
+    /// Say who has to be told of the change in `path`, unless a rule of the
+    /// user's has done it. `root`: the connection's user can.
+    pub fn applying(mut self, path: &str, told: bool, root: bool) -> Self {
+        self.applies = malasdoh_core::validate::takes_effect_after(path)
+            .filter(|_| !told)
+            .map(|(name, cmd)| (name, if root { cmd.to_string() } else { format!("sudo {cmd}") }));
+        self
     }
 }
 
@@ -225,6 +241,8 @@ pub enum EditorAction {
     /// Load again, as text in this encoding.
     ReadAs(Encoding),
     RetryWithSudo,
+    /// Put this command at a terminal's prompt, not run.
+    TypeInTerminal(String),
     /// After a save cut short: which version does the server have?
     LookAgain,
     /// Put the version from before the failed save back on the server.
@@ -243,6 +261,14 @@ pub struct Place<'a> {
     pub font_size: f32,
     /// Show the changes before every save.
     pub review: bool,
+}
+
+/// Larger files (in bytes) open to be read, in a view that only looks at the
+/// lines on the screen.
+const LIGHT_ABOVE: usize = 1_500_000;
+
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0).chain(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i + 1)).collect()
 }
 
 pub struct Editor {
@@ -272,6 +298,9 @@ pub struct Editor {
     pub wrap: bool,
     /// Edits made in an external editor arrive here; true once uploaded.
     pub external: Option<std::path::PathBuf>,
+    /// A large file, shown to be read: where its lines start. Typing in it
+    /// would be slow; it can be asked for.
+    light: Option<Vec<usize>>,
     /// Length of the text last looked through for writing that needs a font.
     fonts_for: usize,
     /// What was last taken from the external editor.
@@ -293,6 +322,13 @@ pub struct Editor {
     pending_select: Option<std::ops::Range<usize>>,
     scroll_to_line: Option<usize>,
     focus_text: bool,
+    /// Whether the text had the keyboard in the last frame.
+    pub typing: bool,
+    /// The height it had then: less all at once is a phone's keyboard.
+    last_height: f32,
+    /// A finger on the text: what was selected before, and whether it was
+    /// held long enough to select rather than scroll.
+    finger: Option<(Option<egui::text::CCursorRange>, bool)>,
     /// Input held back to the next frame so it is applied after an Enter/Tab
     /// we handled ourselves, in the order it was typed.
     deferred: Vec<egui::Event>,
@@ -315,6 +351,7 @@ struct Find {
 impl Editor {
     pub fn new(id: u64, session: EditSession, access: Access, check: Option<ValidationRule>) -> Self {
         let indent = detect_indent(&session.base_text);
+        let light = (session.base_text.len() > LIGHT_ABOVE).then(|| line_starts(&session.base_text));
         Self {
             draft_saved: None,
             saving: false,
@@ -339,12 +376,17 @@ impl Editor {
             external: None,
             external_text: None,
             fonts_for: 0,
+            light,
             find: Find::default(),
             goto: None,
             indent,
-            pending_select: None,
+            // The caret at the top, not after the last line.
+            pending_select: Some(0..0),
             scroll_to_line: None,
             focus_text: false,
+            typing: false,
+            last_height: 0.0,
+            finger: None,
             deferred: Vec::new(),
         }
     }
@@ -497,7 +539,12 @@ impl Editor {
                         ui.label(RichText::new(" as root ").color(s.on_danger).background_color(s.danger))
                             .on_hover_text("Read and saved with sudo");
                     }
-                    ui.add(egui::Label::new(RichText::new(&self.session.path).monospace()).truncate())
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let wide = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
+                    let most = (ui.available_width() / wide) as usize;
+                    let path = &self.session.path;
+                    let end = crate::browser::path_end(path, |t| t.chars().count() <= most);
+                    ui.add(egui::Label::new(RichText::new(end.as_ref().unwrap_or(path)).monospace()).truncate())
                         .on_hover_text(format!("{} on {}", self.session.path, at.who.name));
                 });
             });
@@ -505,8 +552,11 @@ impl Editor {
         if let Some(a) = self.standing_ui(ui, at) {
             action = Some(a);
         }
+        let touch = crate::look::is_touch(ui.ctx());
+        let keys_up = touch && self.typing && crate::look::keyboard_up(ui.ctx());
+        let status_id = egui::Id::new(("editor-status", self.id));
         // How the file is read and checked; wraps when narrow.
-        ui.horizontal_wrapped(|ui| {
+        let row = |ui: &mut egui::Ui| {
             // Always there (not only once the text has the cursor), so the
             // editor does not jump down when you start typing.
             let lines = count(self.text.lines().count(), "line");
@@ -539,7 +589,12 @@ impl Editor {
                     .config(egui::containers::menu::MenuConfig::new().close_behavior(keep))
                     .ui(ui, |ui| self.options_ui(ui));
             }
-        });
+        };
+        if !keys_up {
+            egui::Panel::bottom(status_id)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)))
+                .show(ui, |ui| ui.horizontal_wrapped(row));
+        }
 
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && matches!(self.state, State::Ready)
         {
@@ -549,10 +604,21 @@ impl Editor {
         self.update_matches();
         self.find_ui(ui);
 
+        if self.light.is_some() {
+            self.light_ui(ui, font_size);
+            if let Some(a) = self.modal_ui(ui.ctx(), at) {
+                action = Some(a);
+            }
+            return action;
+        }
         self.pg_findings_ui(ui);
         ui.separator();
         let te_id = egui::Id::new(("editor-text", self.id));
+        if keys_up {
+            self.touch_keys(ui, te_id);
+        }
         let editing = ui.memory(|m| m.has_focus(te_id));
+        self.typing = editing;
         if editing {
             self.edit_keys(ui, te_id);
         } else if !self.deferred.is_empty() {
@@ -610,6 +676,13 @@ impl Editor {
             crate::fonts::need_all(ui.ctx(), &self.text);
         }
         let marks = self.line_marks();
+        let height = ui.available_height();
+        let mut show_caret = touch && editing && height < self.last_height - 60.0;
+        self.last_height = height;
+        if show_caret && ui.is_sizing_pass() {
+            show_caret = false;
+        }
+        let before = egui::text_edit::TextEditState::load(ui.ctx(), te_id).and_then(|s| s.cursor.char_range());
         // As tall as the pane, so the text area reaches its bottom.
         let fill_h = (ui.available_height() - 4.0).max(row_h * 10.0);
         let lines = self.text.lines().count().max(1) + usize::from(self.text.ends_with('\n'));
@@ -630,6 +703,13 @@ impl Editor {
                     .min_size(egui::vec2(0.0, fill_h))
                     .layouter(&mut layouter)
                     .show(ui);
+                if touch {
+                    self.finger = finger(ui, &out, self.finger.take(), before);
+                }
+                if show_caret && let Some(c) = out.cursor_range {
+                    let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
+                    ui.scroll_to_rect(at.expand(row_h), None);
+                }
                 // Where each line starts: a long one takes several rows.
                 let tops = line_tops(&out.galley);
                 let y = |line: usize| out.galley_pos.y + tops[line.min(tops.len() - 1)];
@@ -664,6 +744,110 @@ impl Editor {
             action = Some(a);
         }
         action
+    }
+
+    /// What a touch screen's keyboard lacks for editing.
+    fn touch_keys(&mut self, ui: &mut egui::Ui, te_id: egui::Id) {
+        use egui::{Event, Key, Modifiers};
+        const KEYS: [(&str, Key, Modifiers); 9] = [
+            ("Undo", Key::Z, Modifiers::COMMAND),
+            ("Redo", Key::Y, Modifiers::COMMAND),
+            ("Tab", Key::Tab, Modifiers::NONE),
+            ("⏴", Key::ArrowLeft, Modifiers::NONE),
+            ("⏷", Key::ArrowDown, Modifiers::NONE),
+            ("⏶", Key::ArrowUp, Modifiers::NONE),
+            ("⏵", Key::ArrowRight, Modifiers::NONE),
+            ("Home", Key::Home, Modifiers::NONE),
+            ("End", Key::End, Modifiers::NONE),
+        ];
+        let mut events = Vec::new();
+        egui::ScrollArea::horizontal().id_salt("touch-keys").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (label, key, modifiers) in KEYS {
+                    if ui.button(label).clicked() {
+                        events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                    }
+                }
+                if ui.button("Select all").clicked() {
+                    let (key, modifiers) = (Key::A, Modifiers::COMMAND);
+                    events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                }
+                if ui.button("Copy").clicked() {
+                    events.push(Event::Copy);
+                }
+                if ui.button("Cut").clicked() {
+                    events.push(Event::Cut);
+                }
+                if crate::clipboard::available()
+                    && ui.button("Paste").clicked()
+                    && let Some(text) = crate::clipboard::read()
+                {
+                    events.push(Event::Paste(text));
+                }
+                if ui.button("Find").clicked() {
+                    self.find.open = true;
+                    self.find.focus = true;
+                }
+            });
+        });
+        if !events.is_empty() {
+            ui.memory_mut(|m| m.request_focus(te_id));
+            ui.input_mut(|i| i.events.extend(events));
+        }
+    }
+
+    /// A large file: only the lines on the screen are laid out.
+    fn light_ui(&mut self, ui: &mut egui::Ui, font_size: f32) {
+        let Some(starts) = &self.light else { return };
+        let mut edit = false;
+        ui.horizontal_wrapped(|ui| {
+            let size = malasdoh_core::sftp::human_size(self.text.len() as u64);
+            ui.label(format!("{size}: shown to be read."));
+            edit = ui.button("Edit").on_hover_text("Typing in a file this large can be slow").clicked();
+        });
+        ui.separator();
+        // Changed from outside the view: a backup or an external editor.
+        if edit || self.is_modified() {
+            self.light = None;
+            self.focus_text = edit;
+            return;
+        }
+        let font = egui::FontId::monospace(font_size);
+        let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+        let digits = starts.len().to_string().len();
+        let found = self.find.open.then(|| self.find.matches.get(self.find.current)).flatten();
+        let mark = crate::look::sem(ui.ctx()).warn;
+        let mut area = egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("light", self.id));
+        if let Some(line) = self.scroll_to_line.take() {
+            let row = row_h + ui.spacing().item_spacing.y;
+            area = area.vertical_scroll_offset((line as f32 * row - ui.available_height() / 2.0).max(0.0));
+        }
+        self.pending_select = None;
+        area.show_rows(ui, row_h, starts.len(), |ui, range| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            for n in range {
+                let (from, to) = (starts[n], starts.get(n + 1).map_or(self.text.len(), |e| e - 1));
+                let line = &self.text[from..to];
+                // One endless line (minified) is cut: it would take as long
+                // as the whole file.
+                let line = &line[..textops::floor(line, 4000)];
+                let mut job = egui::text::LayoutJob::default();
+                let plain = |color| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+                job.append(&format!("{:>digits$}  ", n + 1), 0.0, plain(ui.visuals().weak_text_color()));
+                let text = ui.visuals().text_color();
+                match found.filter(|r| r.start >= from && r.end <= from + line.len()) {
+                    Some(r) => {
+                        let (a, b) = (r.start - from, r.end - from);
+                        job.append(&line[..a], 0.0, plain(text));
+                        let hit = egui::TextFormat { background: mark.gamma_multiply(0.4), ..plain(text) };
+                        job.append(&line[a..b], 0.0, hit);
+                        job.append(&line[b..], 0.0, plain(text));
+                    }
+                    None => job.append(line, 0.0, plain(text)),
+                }
+                ui.label(job);
+            }
+        });
     }
 
     /// Warn about settings the PostgreSQL version will refuse (it would not
@@ -1041,6 +1225,15 @@ impl Editor {
                 ui.label(RichText::new(format!("No changes. As it was on {} when opened.", at.who.name)).weak());
             }
         });
+        if let Some((name, cmd)) = self.saved.as_ref().filter(|_| !modified).and_then(|s| s.applies.clone()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{name} goes on with the old version until it is told."));
+                let tip = format!("Puts “{cmd}” in a terminal, for you to run");
+                if at.connected && ui.small_button(&cmd).on_hover_text(tip).clicked() {
+                    action = Some(EditorAction::TypeInTerminal(cmd));
+                }
+            });
+        }
         if let Some(w) = self.saved.as_ref().and_then(|s| s.warning.as_ref()) {
             ui.colored_label(sem.warn, format!("⚠ {w}"));
         }
@@ -1082,8 +1275,7 @@ impl Editor {
         let mut action = None;
         let mut close = false;
         let mut done = false;
-        egui::Modal::new(egui::Id::new(("trouble", self.id))).show(ctx, |ui| {
-            fit_modal(ui);
+        crate::dlg::modal(ctx, egui::Id::new(("trouble", self.id)), |ui| {
             ui.set_max_width(at_most(ui, 620.0));
             ui.heading(format!("⚠ {}", t.title()));
             at.who.line(ui);
@@ -1197,7 +1389,6 @@ impl Editor {
         let height = (ctx.content_rect().height() - 330.0).clamp(160.0, 640.0);
         // Who and what, at the top of each dialog.
         let head = |ui: &mut egui::Ui, title: String, width: f32| {
-            fit_modal(ui);
             ui.set_max_width(at_most(ui, width));
             ui.heading(title);
             at.who.line(ui);
@@ -1207,7 +1398,7 @@ impl Editor {
         let wide = (ctx.content_rect().width() - 120.0).clamp(300.0, 1200.0);
         match &self.state {
             State::Review(d) => {
-                egui::Modal::new(egui::Id::new(("review", self.id))).show(ctx, |ui| {
+                crate::dlg::modal(ctx, egui::Id::new(("review", self.id)), |ui| {
                     ui.set_min_width(at_most(ui, wide.min(760.0)));
                     head(ui, format!("Save changes to {name}?"), wide);
                     // Not "now": whether it has changed since is checked when saving.
@@ -1245,7 +1436,7 @@ impl Editor {
             }
             State::Conflict { diff: d, theirs, merged, own } => {
                 let mut take_merge = false;
-                egui::Modal::new(egui::Id::new(("conflict", self.id))).show(ctx, |ui| {
+                crate::dlg::modal(ctx, egui::Id::new(("conflict", self.id)), |ui| {
                     ui.set_min_width(at_most(ui, wide.min(760.0)));
                     head(ui, format!("{name} changed on the server"), wide);
                     ui.label(if *own {
@@ -1325,7 +1516,7 @@ impl Editor {
                 }
             }
             State::NeedsSudo(err) => {
-                egui::Modal::new(egui::Id::new(("sudo", self.id))).show(ctx, |ui| {
+                crate::dlg::modal(ctx, egui::Id::new(("sudo", self.id)), |ui| {
                     head(ui, format!("No permission to change {name}"), 560.0);
                     ui.label("Nothing was written. Your edits are still in the editor.");
                     let root = at.who.is_root();
@@ -1348,7 +1539,7 @@ impl Editor {
                 });
             }
             State::CheckFailed { rule, output, rolled_back } => {
-                egui::Modal::new(egui::Id::new(("check-failed", self.id))).show(ctx, |ui| {
+                crate::dlg::modal(ctx, egui::Id::new(("check-failed", self.id)), |ui| {
                     head(ui, format!("Not saved: the {rule} check failed"), 900.0);
                     ui.label(if *rolled_back {
                         "Your version was written, failed the check, and the original was put back and verified. The \
@@ -1387,7 +1578,7 @@ impl Editor {
                 });
             }
             State::Deleted => {
-                egui::Modal::new(egui::Id::new(("deleted", self.id))).show(ctx, |ui| {
+                crate::dlg::modal(ctx, egui::Id::new(("deleted", self.id)), |ui| {
                     head(ui, format!("{name} is no longer on the server"), 560.0);
                     ui.label(
                         "It was deleted or moved after you opened it. Nothing was written; your edits are still in \
@@ -1408,7 +1599,7 @@ impl Editor {
                 });
             }
             State::AskReload => {
-                egui::Modal::new(egui::Id::new(("reload", self.id))).show(ctx, |ui| {
+                crate::dlg::modal(ctx, egui::Id::new(("reload", self.id)), |ui| {
                     head(ui, format!("Reload {name} without your changes?"), 560.0);
                     ui.label(
                         "The server's version replaces the text in the editor. Your unsaved changes can be brought \
@@ -1516,6 +1707,32 @@ fn gutter_ui(
     });
 }
 
+/// A finger drawn over the text scrolls it, as everywhere else on a touch
+/// screen; held still for a moment first, it selects.
+fn finger(
+    ui: &mut egui::Ui,
+    out: &egui::text_edit::TextEditOutput,
+    was: Option<(Option<egui::text::CCursorRange>, bool)>,
+    before: Option<egui::text::CCursorRange>,
+) -> Option<(Option<egui::text::CCursorRange>, bool)> {
+    let r = &out.response;
+    if !r.is_pointer_button_down_on() {
+        return None;
+    }
+    let (kept, mut selects) = was.unwrap_or((before, false));
+    if r.drag_started() {
+        let held = ui.input(|i| i.pointer.press_start_time().map_or(0.0, |t| i.time - t));
+        selects = held > 0.4;
+    }
+    if r.dragged() && !selects {
+        let mut state = out.state.clone();
+        state.cursor.set_char_range(kept);
+        state.store(ui.ctx(), r.id);
+        ui.scroll_with_delta_animation(r.drag_delta(), egui::style::ScrollAnimation::none());
+    }
+    Some((kept, selects))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1544,6 +1761,20 @@ mod tests {
             got = e.ui(ui, &at).or(got.take());
         });
         got
+    }
+
+    #[test]
+    fn a_large_file_opens_to_be_read() {
+        let text = "a line of text\n".repeat(LIGHT_ABOVE / 15 + 1);
+        let mut e = editor(&text, &text);
+        assert!(e.light.is_some());
+        press(&mut e, &who(""), Key::X, Modifiers::NONE);
+        assert!(e.light.is_some() && !e.is_modified());
+        // A backup put into it is edited as any other text.
+        e.replace_text("short\n".into());
+        press(&mut e, &who(""), Key::X, Modifiers::NONE);
+        assert!(e.light.is_none());
+        assert!(editor("a\n", "a\n").light.is_none());
     }
 
     #[test]

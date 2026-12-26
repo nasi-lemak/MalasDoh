@@ -314,8 +314,7 @@ impl Compares {
             .map(|s| (s.id, s.profile.display_name()))
             .collect();
         let mut result = None;
-        egui::Modal::new("compare-pick".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, "compare-pick".into(), |ui| {
             ui.set_min_width(crate::dlg::at_most(ui, 520.0));
             ui.heading("Compare with…");
             match sessions.iter().find(|s| s.id == p.session) {

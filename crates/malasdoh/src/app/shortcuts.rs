@@ -20,7 +20,25 @@ impl App {
         if crate::shortcut::blocked(ctx) {
             return;
         }
+        // Without Shift: with it, Ctrl+_ is for programs in the terminal.
+        let zoom = ctx.input_mut(|i| {
+            let mut hit = |k| crate::shortcut::consume(i, Modifiers::COMMAND, k);
+            if hit(Key::Plus) || hit(Key::Equals) {
+                Some(0.1)
+            } else if hit(Key::Minus) {
+                Some(-0.1)
+            } else {
+                hit(Key::Num0).then_some(0.0)
+            }
+        });
+        if let Some(by) = zoom {
+            self.set_scale(if by == 0.0 { 1.0 } else { self.settings.scale + by });
+        }
         let typing = crate::shortcut::typing(ctx);
+        let in_terminal = self
+            .active
+            .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+            .is_some_and(|s| s.typing_in_terminal());
         let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
         let (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, files, find, new_conn, help) = ctx
             .input_mut(|i| {
@@ -37,7 +55,7 @@ impl App {
                     || !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::K);
                 let new_conn = !typing && crate::shortcut::consume(i, Modifiers::COMMAND, Key::N);
                 // F1 means help to programs in the terminal too.
-                let help = !typing && i.consume_key(Modifiers::NONE, Key::F1);
+                let help = !in_terminal && i.consume_key(Modifiers::NONE, Key::F1);
                 (next_tab, prev_tab, next_pane, prev_pane, new_term, close, cmds, max, files, find, new_conn, help)
             });
         if help {

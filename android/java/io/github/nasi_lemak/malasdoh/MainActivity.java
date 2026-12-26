@@ -107,6 +107,23 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** Called from Rust: the text was changed or the cursor moved by the app. */
+    public void restartInput() {
+        runOnUiThread(() -> {
+            input.composing = "";
+            ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE)).restartInput(input);
+        });
+    }
+
+    /** Called from Rust: keep the screen out of the recent apps and screenshots. */
+    public void setPrivate(final boolean on) {
+        runOnUiThread(() -> {
+            int flag = android.view.WindowManager.LayoutParams.FLAG_SECURE;
+            if (on) getWindow().addFlags(flag);
+            else getWindow().clearFlags(flag);
+        });
+    }
+
     /** Called from Rust. */
     public void setClipboard(final String text) {
         runOnUiThread(() -> {
@@ -335,7 +352,9 @@ public class MainActivity extends NativeActivity {
                             | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
                     break;
                 default:
-                    info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
+                    // Host names, paths, commands, settings: a word "corrected" in
+                    // one of these is a mistake no one sees.
+                    info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             }
             info.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_ACTION_NONE;

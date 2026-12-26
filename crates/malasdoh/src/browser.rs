@@ -29,6 +29,16 @@ pub enum Action {
     Download(Vec<String>),
     UploadPick,
     Upload(Vec<std::path::PathBuf>),
+    /// Into this folder rather than the one shown.
+    UploadInto(Vec<std::path::PathBuf>, String),
+    /// To another folder of the same server.
+    Relocate {
+        paths: Vec<String>,
+        to: String,
+        copy: bool,
+    },
+    /// A copy next to it.
+    Duplicate(String),
     Mkdir(String),
     NewFile(String),
     Rename {
@@ -110,6 +120,11 @@ enum Dialog {
         mode: String,
     },
     ConfirmDelete(Vec<String>),
+    /// Move or copy to another folder.
+    Relocate {
+        paths: Vec<String>,
+        to: String,
+    },
     Owner {
         paths: Vec<String>,
         owner: String,
@@ -152,6 +167,8 @@ pub struct Browser {
     going: Option<(bool, String)>,
     dialog: Dialog,
     pub transfers: crate::queue::Queue,
+    /// The folder a drag is over.
+    drop_into: Option<String>,
     /// The owning session, for drag and drop.
     pub session: crate::bridge::SessionId,
     sort: SortBy,
@@ -257,7 +274,7 @@ impl Browser {
                     Some((false, to)) => self.forward.push(to),
                     None => {}
                 }
-                self.path_input = self.path.clone();
+                // What was typed stays, to be corrected.
                 self.error = Some(e);
             }
         }
@@ -380,12 +397,21 @@ impl Browser {
         if let Some(n) = inside.or((outside > 0).then_some(outside)) {
             let s = crate::look::sem(ui.ctx());
             let painter = ui.painter();
-            painter.rect_filled(into, 4.0, ui.visuals().panel_fill.gamma_multiply(0.85));
             painter.rect_stroke(into, 4.0, egui::Stroke::new(2.0, s.accent), egui::StrokeKind::Inside);
-            let text = format!("Upload {} to {}\n{}", count(n, "item"), who.name, self.path);
+            let dir = match self.drop_into.take() {
+                Some(name) => sftp::join(&self.path, &name),
+                None => self.path.clone(),
+            };
+            let text = format!("Upload {} to {}\n{dir}", count(n, "item"), who.name);
             let font = egui::TextStyle::Body.resolve(ui.style());
             let galley = painter.layout(text, font, ui.visuals().strong_text_color(), into.width() - 24.0);
-            painter.galley(into.center() - galley.size() / 2.0, galley, ui.visuals().strong_text_color());
+            // At the bottom: the folders above can be dropped on.
+            let at = egui::Rect::from_center_size(
+                into.center_bottom() - egui::vec2(0.0, galley.size().y / 2.0 + 14.0),
+                galley.size() + egui::vec2(20.0, 12.0),
+            );
+            painter.rect(at, 4.0, ui.visuals().panel_fill, egui::Stroke::new(1.0, s.accent), egui::StrokeKind::Inside);
+            painter.galley(at.center() - galley.size() / 2.0, galley, ui.visuals().strong_text_color());
         }
         if let Some(p) = drop.dnd_release_payload::<crate::local::LocalDrag>() {
             actions.push(Action::Upload(p.0.clone()));
@@ -400,6 +426,8 @@ impl Browser {
     }
 
     fn path_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // The path is what one looks for: then it has a line of its own.
+        let narrow = ui.available_width() < 270.0;
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked()
             {
@@ -422,9 +450,14 @@ impl Browser {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.folders_menu(ui, actions);
-                self.path_box(ui, actions);
+                if !narrow {
+                    self.path_box(ui, actions);
+                }
             });
         });
+        if narrow {
+            self.path_box(ui, actions);
+        }
     }
 
     /// Saved folders, the ones visited lately, and each folder above.
@@ -479,6 +512,7 @@ impl Browser {
         if r.lost_focus() {
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 actions.push(Action::Navigate(self.path_input.trim().to_string()));
+                self.take_keyboard();
             } else {
                 // Left without Enter: the box says where the list is.
                 self.path_input = self.path.clone();
@@ -730,6 +764,23 @@ impl Browser {
             name_color,
         );
 
+        // Let go over a folder: into that one.
+        if e.is_dir_like() {
+            use crate::local::{LocalDrag, RemoteDrag};
+            let mine = |d: &RemoteDrag| d.session == self.session && !d.paths.contains(&e.path);
+            let over = resp.dnd_hover_payload::<LocalDrag>().is_some()
+                || resp.dnd_hover_payload::<RemoteDrag>().is_some_and(|d| mine(&d));
+            if over {
+                let line = egui::Stroke::new(2.0, crate::look::sem(ui.ctx()).accent);
+                ui.painter().rect_stroke(rect, 2.0, line, egui::StrokeKind::Inside);
+                self.drop_into = Some(e.name.clone());
+            }
+            if over && let Some(d) = resp.dnd_release_payload::<LocalDrag>() {
+                actions.push(Action::UploadInto(d.0.clone(), e.path.clone()));
+            } else if over && let Some(d) = resp.dnd_release_payload::<RemoteDrag>() {
+                self.dialog = Dialog::Relocate { paths: d.paths.clone(), to: e.path.clone() };
+            }
+        }
         if resp.drag_started() && !selected {
             self.sel.only(&e.path);
         }
@@ -862,6 +913,14 @@ impl Browser {
                 self.dialog = Dialog::Rename { from: e.path.clone(), name: e.name.clone() };
                 ui.close();
             }
+            if ui.button("Move or copy to…").on_hover_text("Another folder on this server").clicked() {
+                self.dialog = Dialog::Relocate { paths: self.sel.selected.clone(), to: self.path.clone() };
+                ui.close();
+            }
+            if n == 1 && ui.button("Duplicate").on_hover_text("A copy in this folder").clicked() {
+                actions.push(Action::Duplicate(e.path.clone()));
+                ui.close();
+            }
             if n == 1 && ui.button("Permissions…").clicked() {
                 self.dialog = Dialog::Chmod {
                     path: e.path.clone(),
@@ -929,8 +988,7 @@ impl Browser {
                     ([one], _) => sftp::file_name(one).to_string(),
                     _ => count(paths.len(), "item"),
                 };
-                egui::Modal::new("confirm-delete".into()).show(ctx, |ui| {
-                    crate::dlg::fit_modal(ui);
+                crate::dlg::modal(ctx, "confirm-delete".into(), |ui| {
                     ui.set_max_width(crate::dlg::at_most(ui, 560.0));
                     ui.heading(format!("Delete {what} from the server?"));
                     who.line(ui);
@@ -998,8 +1056,7 @@ impl Browser {
                 }
             }
             Dialog::Owner { paths, owner, recursive, sudo, has_dir } => {
-                egui::Modal::new("owner-dialog".into()).show(ctx, |ui| {
-                    crate::dlg::fit_modal(ui);
+                crate::dlg::modal(ctx, "owner-dialog".into(), |ui| {
                     ui.heading("Change owner");
                     who.line(ui);
                     for p in paths.iter().take(6) {
@@ -1042,9 +1099,41 @@ impl Browser {
                     });
                 });
             }
+            Dialog::Relocate { paths, to } => {
+                crate::dlg::modal(ctx, "relocate-dialog".into(), |ui| {
+                    ui.set_max_width(crate::dlg::at_most(ui, 520.0));
+                    let what = match paths.as_slice() {
+                        [one] => sftp::file_name(one).to_string(),
+                        all => count(all.len(), "item"),
+                    };
+                    ui.heading(format!("Move or copy {what}"));
+                    who.line(ui);
+                    let from = paths.first().map(|p| sftp::parent(p)).unwrap_or_default();
+                    ui.label(RichText::new(format!("From {from}")).weak());
+                    ui.horizontal(|ui| {
+                        ui.label("To");
+                        path_field(ui, egui::Id::new("relocate-to"), to, "/folder");
+                    });
+                    ui.label(RichText::new("A name that is taken there stops it: nothing is replaced.").weak());
+                    let ok = to.starts_with('/') && to.trim_end_matches('/') != from.trim_end_matches('/');
+                    ui.horizontal(|ui| {
+                        let mut go = None;
+                        if ui.add_enabled(ok, egui::Button::new("Move")).clicked() {
+                            go = Some(false);
+                        }
+                        if ui.add_enabled(ok, egui::Button::new("Copy")).clicked() {
+                            go = Some(true);
+                        }
+                        if let Some(copy) = go {
+                            actions.push(Action::Relocate { paths: paths.clone(), to: to.trim().to_string(), copy });
+                            close = true;
+                        }
+                        close |= ui.button("Cancel").clicked() || crate::dlg::escape(ui);
+                    });
+                });
+            }
             Dialog::Symlink { dir, name, target } => {
-                egui::Modal::new("symlink-dialog".into()).show(ctx, |ui| {
-                    crate::dlg::fit_modal(ui);
+                crate::dlg::modal(ctx, "symlink-dialog".into(), |ui| {
                     ui.heading("New symbolic link");
                     who.line(ui);
                     egui::Grid::new("symlink-grid").num_columns(2).show(ui, |ui| {
@@ -1074,8 +1163,7 @@ impl Browser {
                 });
             }
             Dialog::Compress { names, out, kind } => {
-                egui::Modal::new("compress-dialog".into()).show(ctx, |ui| {
-                    crate::dlg::fit_modal(ui);
+                crate::dlg::modal(ctx, "compress-dialog".into(), |ui| {
                     ui.heading(format!("Compress {}", count(names.len(), "item")));
                     who.line(ui);
                     ui.label(format!("The archive is made in {dir}. The originals stay."));
@@ -1192,8 +1280,7 @@ impl Columns {
 /// `Some(Some(mode))` = set it, `Some(None)` = cancelled.
 fn chmod_dialog(ctx: &egui::Context, who: &Who, path: &str, dir: bool, mode: &mut String) -> Option<Option<u32>> {
     let mut result = None;
-    egui::Modal::new(egui::Id::new("chmod-dialog")).show(ctx, |ui| {
-        crate::dlg::fit_modal(ui);
+    crate::dlg::modal(ctx, egui::Id::new("chmod-dialog"), |ui| {
         ui.heading(format!("Permissions of {}", sftp::file_name(path)));
         who.line(ui);
         ui.monospace(path);
@@ -1263,8 +1350,7 @@ pub(crate) fn name_dialog(
 ) -> Option<bool> {
     let mut result = None;
     let id = egui::Id::new(("name-dialog", title));
-    egui::Modal::new(id).show(ctx, |ui| {
-        crate::dlg::fit_modal(ui);
+    crate::dlg::modal(ctx, id, |ui| {
         ui.set_max_width(crate::dlg::at_most(ui, 460.0));
         ui.heading(title);
         if let Some(who) = who {
@@ -1327,7 +1413,7 @@ pub fn path_field(ui: &mut egui::Ui, id: egui::Id, path: &mut String, hint: &str
 
 /// The end of a path too long to show, from a folder's start (`…/app/config`);
 /// `None` if all of it fits.
-fn path_end(path: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+pub fn path_end(path: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
     if fits(path) {
         return None;
     }
@@ -1386,6 +1472,15 @@ mod tests {
             address: "me@web-1".into(),
             env: malasdoh_core::environment::Environment::named(env),
         }
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_stays_to_be_corrected() {
+        let mut b = listed();
+        b.path_input = "/x/nginx.cnof".into();
+        b.set_listing("/x/nginx.cnof".into(), Err("There is no /x/nginx.cnof on this server.".into()));
+        assert_eq!((b.path_input.as_str(), b.path.as_str()), ("/x/nginx.cnof", "/x"));
+        assert_eq!(b.entries.len(), 3);
     }
 
     #[test]

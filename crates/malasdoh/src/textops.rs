@@ -12,6 +12,11 @@ pub enum Indent {
     Spaces(usize),
 }
 
+/// The start of `s`, no longer than `most` bytes, cut between characters.
+pub fn floor(s: &str, most: usize) -> usize {
+    (0..=most.min(s.len())).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
+}
+
 impl Indent {
     pub fn unit(self) -> String {
         match self {

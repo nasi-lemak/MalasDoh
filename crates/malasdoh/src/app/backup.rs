@@ -56,8 +56,7 @@ impl App {
         let Some(d) = &mut self.export_dlg else { return };
         let mut go = false;
         let mut close = false;
-        egui::Modal::new("export-dialog".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, "export-dialog".into(), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 460.0));
             ui.heading("Export connections");
             ui.label(format!(
@@ -135,8 +134,7 @@ impl App {
         let Some(d) = &mut self.import_dlg else { return };
         let mut go = false;
         let mut close = false;
-        egui::Modal::new("import-dialog".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, "import-dialog".into(), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 460.0));
             ui.heading("Import connections");
             ui.monospace(d.path.display().to_string());

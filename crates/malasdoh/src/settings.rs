@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The size of everything, 1.0 being the system's.
+    pub scale: f32,
     pub terminal_font_size: f32,
     pub editor_font_size: f32,
     /// Show the diff and ask before every save.
@@ -73,6 +75,7 @@ const NEW_INSTALLATION: &str = "right_click_menu = true\n";
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            scale: 1.0,
             terminal_font_size: 14.0,
             editor_font_size: 14.0,
             review_before_save: true,

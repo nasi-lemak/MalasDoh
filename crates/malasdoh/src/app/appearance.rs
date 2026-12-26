@@ -63,6 +63,15 @@ pub(super) fn appearance_ui(
         });
         ui.end_row();
 
+        ui.label("Size of everything");
+        // A list, not a slider: that would move under the pointer.
+        let percent = |v: f32| format!("{:.0} %", v * 100.0);
+        egui::ComboBox::from_id_salt("scale").selected_text(percent(s.scale)).show_ui(ui, |ui| {
+            for v in [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.5, 1.7, 2.0] {
+                ui.selectable_value(&mut s.scale, v, percent(v));
+            }
+        });
+        ui.end_row();
         ui.label("Terminal font size");
         ui.add(egui::Slider::new(&mut s.terminal_font_size, 9.0..=28.0));
         ui.end_row();

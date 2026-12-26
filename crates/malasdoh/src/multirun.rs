@@ -314,8 +314,7 @@ impl MultiRun {
         };
         // Production first: they are why it asks.
         servers.sort_by_key(|w| (!w.is_production(), w.name.to_lowercase()));
-        egui::Modal::new("multi-run-confirm".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, "multi-run-confirm".into(), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 560.0));
             let production = servers.iter().filter(|w| w.is_production()).count();
             let all = count(servers.len(), "server");

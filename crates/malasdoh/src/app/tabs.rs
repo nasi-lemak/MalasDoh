@@ -167,6 +167,7 @@ impl App {
         if self.compact {
             self.layout.show_connections = false;
         }
+        self.layout.tucked = self.small;
     }
 
     /// Connect a tab again, as the connection is set up now: it may have been
@@ -316,27 +317,20 @@ impl App {
                             for (s, name) in self.sessions.iter().zip(&names) {
                                 let selected = self.active == Some(s.id);
                                 let text = tab_text(ui, s, name, selected);
-                                let r = super::bar::tab(ui, egui::Id::new(("connection-tab", s.id)), selected, text)
-                                    .on_hover_text(hint(s));
+                                let id = egui::Id::new(("connection-tab", s.id));
+                                let (r, closed) = super::bar::tab(ui, id, selected, text, "Close this connection");
+                                let r = r.on_hover_text(hint(s));
                                 if r.clicked() {
                                     act = Some(Act::Show(s.id));
                                 }
-                                if r.middle_clicked() {
+                                if r.middle_clicked() || closed {
                                     act = Some(Act::Close(s.id));
                                 }
                                 r.context_menu(|ui| tab_menu(ui, s, self.sessions.len(), &mut act));
-                                let mut right = r.clone();
-                                placed.push(r);
-                                if selected {
-                                    let x = ui.small_button("✖").on_hover_text("Close this connection");
-                                    if x.clicked() {
-                                        act = Some(Act::Close(s.id));
-                                    }
-                                    right = right.union(x);
-                                }
                                 if selected && moved {
-                                    right.scroll_to_me(None);
+                                    r.scroll_to_me(None);
                                 }
+                                placed.push(r);
                             }
                         });
                     })

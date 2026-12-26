@@ -38,6 +38,9 @@ pub struct TermOptions {
     /// A phone's screen: the keys in one row that scrolls sideways, and Find
     /// and Log in the session's menu instead of a row of their own.
     pub compact: bool,
+    /// Find and Log in a row of its own: with two terminals side by side,
+    /// where the buttons by the tabs would not say which one they are for.
+    pub tools: bool,
 }
 
 /// The terminal's inner margin, in points.
@@ -311,6 +314,28 @@ impl Terminal {
         self.font_size = size;
     }
 
+    /// Find and Log, by the tabs.
+    pub fn tools_ui(&mut self, ui: &mut egui::Ui) {
+        match self.log_path() {
+            Some(p) => {
+                let tip = format!("Logging to {}. Click to stop.", p.display());
+                let text = egui::RichText::new("• logging").color(crate::look::sem(ui.ctx()).bad);
+                if ui.button(text).on_hover_text(tip).clicked() {
+                    self.log = None;
+                }
+            }
+            None => {
+                let tip = "Save this terminal's output (as plain text) from now on";
+                if ui.button("Log").on_hover_text(tip).clicked() {
+                    self.request_log();
+                }
+            }
+        }
+        if self.search.is_none() && ui.button("🔍").on_hover_text("Search the scrollback (Ctrl+Shift+F)").clicked() {
+            self.open_search();
+        }
+    }
+
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) {
         ui.horizontal(|ui| {
             if self.search.is_some() {
@@ -517,6 +542,11 @@ impl Terminal {
         }
     }
 
+    /// As far as can be told: no full-screen program, and nothing ended.
+    pub fn at_a_shell(&self) -> bool {
+        self.exited.is_none() && !self.engine.mode().contains(TermMode::ALT_SCREEN)
+    }
+
     /// The screen's size: (rows, columns).
     pub fn size(&self) -> (u16, u16) {
         self.engine.size()
@@ -545,7 +575,7 @@ impl Terminal {
         }
         // On a phone, Find and Log are in the session's menu; the search row
         // shows only once opened.
-        if !opts.compact || self.search.is_some() {
+        if opts.tools || self.search.is_some() || self.log_error.is_some() {
             self.toolbar_ui(ui, &mut out);
         }
         if std::mem::take(&mut self.log_requested) {
@@ -941,8 +971,7 @@ impl Terminal {
         let Some(p) = &self.pending_paste else { return };
         let lines: Vec<&str> = p.text.trim_end().lines().collect();
         let mut result = None;
-        egui::Modal::new(id.with("paste")).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, id.with("paste"), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 560.0));
             ui.heading(format!("Paste {} lines?", lines.len()));
             ui.label("In a shell each line runs as a command as soon as it arrives.");
@@ -1180,6 +1209,7 @@ mod tests {
                 touch: false,
                 on_screen_keys: false,
                 compact: false,
+                tools: true,
             };
             let mut again = false;
             let mut sent = Vec::new();

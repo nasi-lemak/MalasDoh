@@ -126,8 +126,7 @@ impl App {
     pub(super) fn group_proxy_ui(&mut self, ctx: &egui::Context) {
         let Some((group, proxy, plan)) = &self.group_proxy else { return };
         let mut answer = None;
-        egui::Modal::new(egui::Id::new("group-proxy")).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, egui::Id::new("group-proxy"), |ui| {
             ui.set_max_width(crate::dlg::at_most(ui, 480.0));
             ui.heading(format!("Use {} for all of {group}?", proxy.label()));
             ui.label(format!("{} will change.", crate::dlg::count(plan.change.len(), "connection")));

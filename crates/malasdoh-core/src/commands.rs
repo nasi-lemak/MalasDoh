@@ -184,9 +184,81 @@ pub fn follow(path: &str, lines: u32) -> String {
     format!("exec tail -n {lines} -F -- {}", q(path))
 }
 
+fn absolute(p: &str) -> Result<()> {
+    anyhow::ensure!(p.starts_with('/'), "{p} is not a full path");
+    Ok(())
+}
+
+/// Move (or copy, with owner, mode and times) `paths` into the folder `to`.
+/// A name that is taken there stops it before anything has moved.
+pub fn relocate(paths: &[String], to: &str, copy: bool) -> Result<String> {
+    absolute(to)?;
+    for p in paths {
+        absolute(p)?;
+    }
+    let all: Vec<String> = paths.iter().map(|p| q(p)).collect();
+    let (to, all) = (q(to), all.join(" "));
+    let act = if copy { "cp -Rp" } else { "mv" };
+    Ok(format!(
+        "d={to}; [ -d \"$d\" ] || {{ echo \"there is no folder $d\" >&2; exit 1; }}; \
+         for f in {all}; do n=\"$d/${{f##*/}}\"; \
+         if [ -e \"$n\" ] || [ -L \"$n\" ]; then echo \"$n is there already\" >&2; exit 1; fi; done; \
+         for f in {all}; do {act} -- \"$f\" \"$d/\" || exit 1; done"
+    ))
+}
+
+/// Copy `path` next to itself: `app.conf` as `app (copy).conf`.
+pub fn duplicate(path: &str) -> Result<String> {
+    absolute(path)?;
+    let name = crate::sftp::file_name(path);
+    let (stem, end) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let stem = crate::sftp::join(&crate::sftp::parent(path), stem);
+    let (from, stem, end) = (q(path), q(&stem), q(end));
+    Ok(format!(
+        "s={stem}; e={end}; n=\"$s (copy)$e\"; i=2; \
+         while [ -e \"$n\" ] || [ -L \"$n\" ]; do n=\"$s (copy $i)$e\"; i=$((i+1)); done; cp -Rp -- {from} \"$n\""
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_and_copying_on_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        let path = |n: &str| at(n).display().to_string();
+        let run = |cmd: anyhow::Result<String>| {
+            let out = std::process::Command::new("sh").arg("-c").arg(cmd.unwrap()).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).trim().to_string())
+        };
+        std::fs::create_dir_all(at("to/-d")).unwrap();
+        for f in ["it's.conf", "-n", "b.conf", "to/b.conf"] {
+            std::fs::write(at(f), f).unwrap();
+        }
+        // One name is taken: nothing is moved.
+        let (ok, said) = run(relocate(&[path("-n"), path("b.conf")], &path("to"), false));
+        assert!(!ok && said.contains("already"), "{said}");
+        assert!(at("-n").exists() && std::fs::read(at("to/b.conf")).unwrap() == b"to/b.conf");
+        assert_eq!(run(relocate(&[path("it's.conf"), path("-n")], &path("to/-d"), false)), (true, String::new()));
+        assert!(at("to/-d/it's.conf").exists() && !at("-n").exists());
+        assert_eq!(run(relocate(&[path("b.conf")], &path("to/-d"), true)), (true, String::new()));
+        assert!(at("to/-d/b.conf").exists() && at("b.conf").exists());
+        assert!(!run(relocate(&[path("b.conf")], &path("nowhere"), false)).0);
+        // Next to it, under a name that is free.
+        for want in ["b (copy).conf", "b (copy 2).conf"] {
+            assert_eq!(run(duplicate(&path("b.conf"))), (true, String::new()));
+            assert_eq!(std::fs::read(at(want)).unwrap(), b"b.conf");
+        }
+        assert_eq!(run(duplicate(&path("to"))), (true, String::new()));
+        assert!(at("to (copy)/-d/-n").exists());
+        assert!(relocate(&["relative".into()], "/x", false).is_err());
+    }
 
     #[test]
     fn owners() {

@@ -121,6 +121,7 @@ fn android_main(android: AndroidApp) {
                 keyboard_up: false,
                 connections: 0,
                 hardware_keyboard: false,
+                private: false,
             }))
         }),
     );
@@ -165,6 +166,8 @@ struct Mobile {
     connections: usize,
     /// Whether a hardware keyboard is attached, as last told to the app.
     hardware_keyboard: bool,
+    /// Whether the screen is kept out of the recent apps.
+    private: bool,
 }
 
 impl eframe::App for Mobile {
@@ -203,6 +206,16 @@ impl eframe::App for Mobile {
         self.copy_to_clipboard(&ctx);
         self.keyboard(&ctx);
         self.keep_alive();
+        let private = self.app.is_private();
+        if private != self.private {
+            self.private = private;
+            if let Err(e) = with_activity(&self.android, |env, activity| {
+                env.call_method(activity, "setPrivate", "(Z)V", &[JValue::Bool(private.into())])?;
+                Ok(())
+            }) {
+                log::warn!("could not keep the screen private: {e}");
+            }
+        }
 
         // A hardware keyboard (attached to a tablet, say) has the keys the
         // terminal's row would add.
@@ -267,7 +280,17 @@ impl Mobile {
     /// winit would show) only sends key presses, so egui's request for it is
     /// taken here instead.
     fn keyboard(&mut self, ctx: &egui::Context) {
-        let wanted = ctx.output_mut(|o| o.ime.take()).map(|ime| match ime.purpose {
+        let ime = ctx.output_mut(|o| o.ime.take());
+        // A word still being composed would be put where the cursor is now.
+        if ime.is_some_and(|i| i.should_interrupt_composition)
+            && let Err(e) = with_activity(&self.android, |env, activity| {
+                env.call_method(activity, "restartInput", "()V", &[])?;
+                Ok(())
+            })
+        {
+            log::warn!("could not restart the keyboard's input: {e}");
+        }
+        let wanted = ime.map(|ime| match ime.purpose {
             egui::IMEPurpose::Password => PASSWORD,
             egui::IMEPurpose::Terminal => TERMINAL,
             egui::IMEPurpose::Normal => TEXT,

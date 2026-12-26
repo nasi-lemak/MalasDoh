@@ -659,8 +659,7 @@ impl MultiEdit {
             self.confirm = false;
             return;
         }
-        egui::Modal::new("multi-edit-confirm".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, "multi-edit-confirm".into(), |ui| {
             let production = servers.iter().filter(|w| w.is_production()).count();
             let all = count(servers.len(), "server");
             ui.heading(if production == servers.len() {

@@ -6,7 +6,7 @@ use malasdoh_core::destination;
 use malasdoh_core::profile::{AuthMethod, Profile, ProfileId};
 use malasdoh_core::secrets::SecretKey;
 
-use super::{App, COMPACT_WIDTH};
+use super::App;
 
 pub(super) struct ProfileForm {
     profile: Profile,
@@ -238,11 +238,10 @@ impl App {
             .map(|p| (p.id, p.display_name()))
             .collect();
         let groups = self.profiles.groups();
-        egui::Modal::new("profile-form".into()).show(ctx, |ui| {
-            crate::dlg::fit_modal(ui);
+        crate::dlg::modal(ctx, "profile-form".into(), |ui| {
             // On a phone: as wide as the screen, each label above its field.
             let screen = ctx.content_rect();
-            let compact = screen.width() < COMPACT_WIDTH;
+            let compact = screen.width() < crate::dlg::NARROW;
             if compact {
                 ui.set_width(screen.width() - 40.0);
             } else {

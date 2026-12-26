@@ -1,7 +1,7 @@
 //! Over a connection: whose it is, how it is reached and what is shown of
 //! it; and the row of its terminals, logs and open files.
 
-use egui::RichText;
+use egui::{AtomExt as _, RichText};
 
 use super::lasting;
 use super::layout::Layout;
@@ -187,9 +187,33 @@ pub(super) fn tab<'a>(
     id: egui::Id,
     selected: bool,
     text: impl egui::IntoAtoms<'a>,
-) -> egui::Response {
-    let button = egui::Button::selectable(selected, text).sense(egui::Sense::click_and_drag());
-    ui.scope_builder(egui::UiBuilder::new().id(id), |ui| ui.add(button)).inner
+    close: &str,
+) -> (egui::Response, bool) {
+    ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+        let side = ui.spacing().interact_size.y.clamp(18.0, 30.0);
+        let mut atoms = text.into_atoms();
+        atoms.push_right(egui::Atom::default().atom_size(egui::vec2(side - 8.0, 0.0)));
+        let r = ui.add(egui::Button::selectable(selected, atoms).sense(egui::Sense::click_and_drag()));
+        // Its ✖ is part of it: the current tab's, and the one pointed at.
+        let mut closed = false;
+        if selected || ui.rect_contains_pointer(r.rect) {
+            let at = egui::Rect::from_center_size(
+                egui::pos2(r.rect.right() - side / 2.0 - 1.0, r.rect.center().y),
+                egui::Vec2::splat(side),
+            );
+            let x = ui.interact(at, id.with("close"), egui::Sense::click());
+            let color = if selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+            if x.hovered() {
+                ui.painter().rect_filled(at.shrink(2.0), 3.0, ui.visuals().widgets.hovered.bg_fill);
+            }
+            let font = egui::FontId::proportional(10.0);
+            ui.painter().text(at.center(), egui::Align2::CENTER_CENTER, "✖", font, color);
+            x.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, close));
+            closed = x.on_hover_text(close).clicked();
+        }
+        (r, closed)
+    })
+    .inner
 }
 
 /// The tab being dragged and the place it is over: move it there. `tabs`
@@ -224,7 +248,9 @@ pub(super) fn pane_tabs(ui: &mut egui::Ui, s: &mut Session, shared: &Shared, set
                 Pane::Editor(_) => "📝",
             };
             let selected = s.active == Some(*pane);
-            let r = tab(ui, egui::Id::new(("pane-tab", s.id, pane)), selected, format!("{icon} {}", shorten(name, 34)));
+            let id = egui::Id::new(("pane-tab", s.id, pane));
+            let text = format!("{icon} {}", shorten(name, 34));
+            let (r, closed) = tab(ui, id, selected, text, "Close (Ctrl+Shift+W)");
             let r = r.on_hover_text(s.pane_hint(*pane));
             if r.clicked() {
                 show = Some(*pane);
@@ -232,8 +258,7 @@ pub(super) fn pane_tabs(ui: &mut egui::Ui, s: &mut Session, shared: &Shared, set
             if r.double_clicked() {
                 act = Some(BarAct::Run(Cmd::Maximise));
             }
-            if r.middle_clicked() || (selected && ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked())
-            {
+            if r.middle_clicked() || closed {
                 close = Some(*pane);
             }
             r.context_menu(|ui| {
@@ -299,6 +324,13 @@ pub(super) fn pane_tabs(ui: &mut egui::Ui, s: &mut Session, shared: &Shared, set
             if menu.response.on_hover_text("More terminals, and the lasting ones on the server").clicked() {
                 s.list_lasting(shared);
             }
+        }
+        if s.split.is_none()
+            && let Some(Pane::Term(id)) = s.active
+            && let Some(t) = s.terms.iter_mut().find(|t| t.id == id)
+            && ui.available_width() > 90.0
+        {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| t.term.tools_ui(ui));
         }
         if let Some(p) = close {
             s.close_pane(p);

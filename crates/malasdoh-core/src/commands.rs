@@ -46,9 +46,8 @@ pub fn chmod_all(files: &[String], dirs: &[String], modes: [Option<u32>; 2]) -> 
     // that, after all that is in it.
     let entered = dir.is_some_and(|m| m & 0o500 == 0o500);
     let of_dirs = dir.map(|m| match entered {
-        // One by one, whose failures find does not tell of itself: it names
-        // those folders.
-        true => format!("o=$(find -H {} -type d ! -exec chmod {m:o} {{}} \\; -print) && [ -z \"$o\" ]", list(dirs)),
+        // Not by find: on macOS it opens a folder before chmod has run on it.
+        true => format!("sh -c {} sh {m:o} {}", q(OPEN_FOLDERS), list(dirs)),
         false => format!("find -H {} -depth -type d -exec chmod {m:o} {{}} +", list(dirs)),
     });
     if let Some(m) = file.filter(|_| !files.is_empty()) {
@@ -62,6 +61,15 @@ pub fn chmod_all(files: &[String], dirs: &[String], modes: [Option<u32>; 2]) -> 
     // All of it, whatever fails; and that is said.
     format!("s=0; {}; exit $s", each.iter().map(|c| format!("{{ {c}; }} || s=1")).collect::<Vec<_>>().join("; "))
 }
+
+/// Sets the mode `$1` on the folders after it and all in them, each before
+/// what is inside is looked for. In `sh`: zsh stops at a pattern that finds
+/// nothing.
+const OPEN_FOLDERS: &str = concat!(
+    r#"m=$1; shift; s=0; each() { chmod -- "$m" "$1" || s=1; for d in "$1"/* "$1"/.[!.]* "$1"/..?*; do "#,
+    r#"if [ -d "$d" ] && [ ! -L "$d" ]; then each "$d"; fi; done; }; "#,
+    r#"for t; do each "$t"; done; exit $s"#,
+);
 
 /// A new symlink at `link` pointing to `target`. Never replaces anything.
 pub fn symlink(target: &str, link: &str) -> Result<String> {
@@ -310,6 +318,15 @@ mod tests {
         assert_eq!(mode("it's"), 0o600);
         run([Some(0o644), Some(0o755)]);
         assert_eq!((mode("it's/deep"), mode("it's/deep/b")), (0o755, 0o644));
+        // Hidden ones and odd names too, but no folder behind a link.
+        for d in ["it's/.hidden/..x/a b\n*", "elsewhere"] {
+            std::fs::create_dir_all(p(d)).unwrap();
+            std::fs::set_permissions(p(d), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::os::unix::fs::symlink(p("elsewhere"), p("it's/deep/away")).unwrap();
+        run([None, Some(0o755)]);
+        assert_eq!((mode("it's/.hidden/..x"), mode("it's/.hidden/..x/a b\n*")), (0o755, 0o755));
+        assert_eq!(mode("elsewhere"), 0o700, "not through a link");
         // One that is refused is no success, whatever the rest did. (A chmod
         // that refuses this folder stands in for somebody else's.)
         std::fs::create_dir(p("bin")).unwrap();

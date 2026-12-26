@@ -1103,7 +1103,10 @@ async fn a_big_paste_does_not_hold_up_the_connection() {
     let conn = env.connect().await;
     let ssh::Shell { input, mut events } = conn.open_shell(80, 24, Arc::new(|| {})).await.unwrap();
     let writing = tokio::spawn(async move {
-        input.send(b"stty raw -echo; echo rea''dy; sleep 2; head -c 6000000; echo do''ne\n").await.unwrap();
+        input
+            .send(b"stty raw -echo; echo rea''dy; sleep 2; head -c 6000000; printf 'do%s\\n%0150d' ne 0\n")
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         input.send(&vec![b'x'; 6_000_000]).await.unwrap();
         input
@@ -1114,10 +1117,11 @@ async fn a_big_paste_does_not_hold_up_the_connection() {
         while let Some(ShellEvent::Output(b)) = events.recv().await {
             read += b.len();
             last.extend(b);
-            last.drain(..last.len().saturating_sub(100));
+            // Looked at before it is cut: a long prompt may follow at once.
             if String::from_utf8_lossy(&last).contains("done") {
                 return;
             }
+            last.drain(..last.len().saturating_sub(100));
         }
     });
     let other = tokio::time::timeout(Duration::from_secs(40), async {

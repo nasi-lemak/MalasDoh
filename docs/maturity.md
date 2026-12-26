@@ -35,6 +35,7 @@ or Windows computer.**
 | A later refusal took back the warning that a file is incomplete | Traced in the code | Only a try that went well does | – | – |
 | Recursive permissions were called set although folders were refused | Reproduced with a protected folder | Any refusal is an error, with its reason | `permissions_of_a_whole_folder` | – |
 | On macOS and BSD servers, setting permissions of files gave an error although they were set | CI on macOS | The command is in the order all of them take | `permissions_of_a_whole_folder` | – |
+| On macOS servers, a folder that was closed to its owner could not be opened again with all in it | CI on macOS | Folders are walked one by one, each opened before it is looked into | The same test, there and on Linux as an ordinary user | One command for each folder: about 3 s for 2,000 |
 | "Permissions…" on several files made all like the first | Reproduced: 600 became 644 | Where they differ, nothing is set until it is chosen | `different_permissions_are_not_made_the_same_unasked` | – |
 | Sync did not say that it replaces a newer file | Reproduced | Said in the warning colour | – | – |
 | A folder that cannot be read stopped the whole transfer | Reproduced | Left out and named; the result is "not all", not success | `a_folder_that_could_not_be_read_is_not_all_well` | – |

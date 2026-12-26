@@ -190,13 +190,19 @@ pub(super) fn tab<'a>(
     text: impl egui::IntoAtoms<'a>,
     close: &str,
 ) -> (egui::Response, bool) {
+    // As wide as it was: one that does not fit goes on a new row, whole.
+    let width = id.with("width");
+    let need = ui.data(|d| d.get_temp::<f32>(width)).unwrap_or(110.0);
+    if ui.layout().main_wrap() && ui.available_size_before_wrap().x < need {
+        ui.end_row();
+    }
     ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
         let side = ui.spacing().interact_size.y.clamp(18.0, 30.0);
         let mut atoms = text.into_atoms();
         atoms.push_right(egui::Atom::default().atom_size(egui::vec2(side - 8.0, 0.0)));
-        // Whole, on a new row if need be, and not letter by letter.
         let button = egui::Button::selectable(selected, atoms).wrap_mode(egui::TextWrapMode::Extend);
         let r = ui.add(button.sense(egui::Sense::click_and_drag()));
+        ui.data_mut(|d| d.insert_temp(width, r.rect.width()));
         // Its ✖ is part of it: the current tab's, and the one pointed at.
         let mut closed = false;
         if selected || ui.rect_contains_pointer(r.rect) {

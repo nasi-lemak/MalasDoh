@@ -193,6 +193,32 @@ pub fn modal<R>(ctx: &egui::Context, id: egui::Id, body: impl FnOnce(&mut egui::
     })
 }
 
+/// The part of a dialog above its buttons: scrolls by itself where the screen
+/// is too low for all of it, so the buttons ([`foot`], with the same `id`)
+/// are always in view.
+pub fn above<R>(ui: &mut egui::Ui, id: egui::Id, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let foot: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(60.0);
+    let most = (ui.ctx().content_rect().height() - 64.0 - foot).max(90.0);
+    let area = egui::ScrollArea::vertical().id_salt((id, "above")).auto_shrink([true, true]);
+    area.max_height(most).min_scrolled_height(most).show(ui, body).inner
+}
+
+/// A dialog's buttons, below what [`above`] shows.
+pub fn foot<R>(ui: &mut egui::Ui, id: egui::Id, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let got = ui.scope(body);
+    let height = got.response.rect.height();
+    if ui.data(|d| d.get_temp::<f32>(id)).is_none_or(|h| (h - height).abs() > 1.0) {
+        ui.data_mut(|d| d.insert_temp(id, height));
+        ui.ctx().request_repaint();
+    }
+    got.inner
+}
+
+/// A phone on its side with its keyboard up: a few lines are all there is.
+pub fn very_low(ctx: &egui::Context) -> bool {
+    crate::look::is_touch(ctx) && crate::look::keyboard_up(ctx) && ctx.content_rect().height() < 330.0
+}
+
 /// A menu's contents: scrolls where the screen is too low for all of it.
 pub fn tall<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let most = (ui.ctx().content_rect().height() - 24.0).max(120.0);

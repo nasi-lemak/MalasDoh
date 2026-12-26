@@ -556,7 +556,11 @@ impl Editor {
                 });
             });
         });
-        if let Some(a) = self.standing_ui(ui, at) {
+        // Where there is room for a few lines only, just what must be known.
+        let calm = self.trouble.is_none() && matches!(self.state, State::Ready) && self.message.is_none();
+        if !(self.typing && calm && crate::dlg::very_low(ui.ctx()))
+            && let Some(a) = self.standing_ui(ui, at)
+        {
             action = Some(a);
         }
         let touch = crate::look::is_touch(ui.ctx());
@@ -1460,38 +1464,47 @@ impl Editor {
                         (format!("Save changes to {name}?"), [last, "Your version".to_string()])
                     };
                     let names = [names[0].as_str(), names[1].as_str()];
-                    head(ui, title, wide);
-                    crate::diffview::show(ui, d, egui::Id::new(("review-diff", self.id)), height, names);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(self.steps(&at.who.name)).weak());
-                    if self.access.is_sudo() {
-                        ui.label("It is written as root.");
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        // Production: a second Enter by habit does not save.
-                        let careful = at.who.is_production();
-                        let label = match self.undoing {
-                            true => format!("Put it back on {}", at.who.name),
-                            false => format!("Save to {}", at.who.name),
-                        };
-                        let save = if careful { look::danger(ui, label) } else { look::primary(ui, label) };
-                        let key = if careful { "Ctrl+Enter" } else { "Enter" };
-                        if ui.add_enabled(at.connected, save).on_hover_text(key).clicked()
-                            || (at.connected && enter(ui, careful))
-                        {
-                            action = Some(EditorAction::Save { over: Over::Nothing, check: true });
+                    let foot = egui::Id::new("review-foot");
+                    crate::dlg::above(ui, foot, |ui| {
+                        head(ui, title, wide);
+                        crate::diffview::show(ui, d, egui::Id::new(("review-diff", self.id)), height, names);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(self.steps(&at.who.name)).weak());
+                        if self.access.is_sudo() {
+                            ui.label("It is written as root.");
                         }
-                        if ui.button("Keep editing").on_hover_text("Esc").clicked() || escape(ui) {
-                            close = true;
-                        }
-                        if ui.button("Copy as patch").clicked() {
-                            ui.ctx().copy_text(diff::unified(&self.session.base_text, &self.text, &self.session.path));
-                        }
-                        if !at.connected {
-                            ui.colored_label(ui.visuals().warn_fg_color, "Not connected: reconnect to save.");
-                        } else if careful && !crate::look::is_touch(ui.ctx()) {
-                            ui.label(RichText::new("Ctrl+Enter saves (production)").weak());
-                        }
+                    });
+                    crate::dlg::foot(ui, foot, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            // Production: a second Enter by habit does not save.
+                            let careful = at.who.is_production();
+                            let label = match self.undoing {
+                                true => format!("Put it back on {}", at.who.name),
+                                false => format!("Save to {}", at.who.name),
+                            };
+                            let save = if careful { look::danger(ui, label) } else { look::primary(ui, label) };
+                            let key = if careful { "Ctrl+Enter" } else { "Enter" };
+                            if ui.add_enabled(at.connected, save).on_hover_text(key).clicked()
+                                || (at.connected && enter(ui, careful))
+                            {
+                                action = Some(EditorAction::Save { over: Over::Nothing, check: true });
+                            }
+                            if ui.button("Keep editing").on_hover_text("Esc").clicked() || escape(ui) {
+                                close = true;
+                            }
+                            if ui.button("Copy as patch").clicked() {
+                                ui.ctx().copy_text(diff::unified(
+                                    &self.session.base_text,
+                                    &self.text,
+                                    &self.session.path,
+                                ));
+                            }
+                            if !at.connected {
+                                ui.colored_label(ui.visuals().warn_fg_color, "Not connected: reconnect to save.");
+                            } else if careful && !crate::look::is_touch(ui.ctx()) {
+                                ui.label(RichText::new("Ctrl+Enter saves (production)").weak());
+                            }
+                        })
                     });
                 });
             }
@@ -1499,62 +1512,72 @@ impl Editor {
                 let mut take_merge = false;
                 crate::dlg::modal(ctx, egui::Id::new(("conflict", self.id)), |ui| {
                     ui.set_min_width(at_most(ui, wide.min(760.0)));
-                    head(ui, format!("{name} changed on the server"), wide);
-                    ui.label(if *own {
-                        "The server still has the version from your save that failed. Overwrite it if yours is now \
+                    let foot = egui::Id::new("conflict-foot");
+                    crate::dlg::above(ui, foot, |ui| {
+                        head(ui, format!("{name} changed on the server"), wide);
+                        ui.label(if *own {
+                            "The server still has the version from your save that failed. Overwrite it if yours is now \
                          right, or put the original back from the warning above the file."
-                    } else {
-                        "It was saved by someone else, or by a program, after you opened it. Nothing has been \
+                        } else {
+                            "It was saved by someone else, or by a program, after you opened it. Nothing has been \
                          written, and your edits are still in the editor."
+                        });
+                        let names = [&format!("On {} now", at.who.name) as &str, "Your version"];
+                        crate::diffview::show(ui, d, egui::Id::new(("conflict-diff", self.id)), height - 90.0, names);
                     });
-                    let names = [&format!("On {} now", at.who.name) as &str, "Your version"];
-                    crate::diffview::show(ui, d, egui::Id::new(("conflict-diff", self.id)), height - 90.0, names);
                     ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if merged.is_some() {
-                            let combine = ui.add(look::primary(ui, "Combine both, then review"));
-                            if combine.on_hover_text("Enter").clicked() || enter(ui, false) {
-                                take_merge = true;
-                            }
-                            ui.label(
+                    crate::dlg::foot(ui, foot, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if merged.is_some() {
+                                let combine = ui.add(look::primary(ui, "Combine both, then review"));
+                                if combine.on_hover_text("Enter").clicked() || enter(ui, false) {
+                                    take_merge = true;
+                                }
+                                ui.label(
                                 "Recommended. The two sets of changes are in different places, so both can be kept. \
                                  Nothing is saved yet.",
                             );
-                        } else {
-                            if ui.add(look::primary(ui, "Keep editing")).clicked() {
+                            } else {
+                                if ui.add(look::primary(ui, "Keep editing")).clicked() {
+                                    close = true;
+                                }
+                                ui.label(
+                                    "Recommended. Both changed the same lines, so they cannot be combined for you: \
+                                 bring what you need from the server's version into yours.",
+                                );
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if merged.is_some() && ui.button("Keep editing").on_hover_text("Esc").clicked() {
                                 close = true;
                             }
+                            if ui.button("Copy my version").clicked() {
+                                ui.ctx().copy_text(self.text.clone());
+                            }
+                            if ui.button("Copy the server's version").clicked() {
+                                let t = self.session.decode(theirs).map(|(t, _)| t);
+                                ui.ctx().copy_text(t.unwrap_or_else(|_| String::from_utf8_lossy(theirs).into_owned()));
+                            }
+                        });
+                        ui.separator();
+                        ui.label(RichText::new("Or keep only one of them").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(at.connected, look::danger(ui, "Overwrite the server's version"))
+                                .clicked()
+                            {
+                                action = Some(EditorAction::Save { over: Over::Seen(theirs.clone()), check: true });
+                            }
+                            ui.label("Their change is lost from the server. It is backed up on this computer first.");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(at.connected, look::danger(ui, "Drop my edits, load theirs")).clicked() {
+                                action = Some(EditorAction::Reload);
+                            }
                             ui.label(
-                                "Recommended. Both changed the same lines, so they cannot be combined for you: \
-                                 bring what you need from the server's version into yours.",
+                                "The server is not touched. Your edits can be brought back until you close the file.",
                             );
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if merged.is_some() && ui.button("Keep editing").on_hover_text("Esc").clicked() {
-                            close = true;
-                        }
-                        if ui.button("Copy my version").clicked() {
-                            ui.ctx().copy_text(self.text.clone());
-                        }
-                        if ui.button("Copy the server's version").clicked() {
-                            let t = self.session.decode(theirs).map(|(t, _)| t);
-                            ui.ctx().copy_text(t.unwrap_or_else(|_| String::from_utf8_lossy(theirs).into_owned()));
-                        }
-                    });
-                    ui.separator();
-                    ui.label(RichText::new("Or keep only one of them").strong());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(at.connected, look::danger(ui, "Overwrite the server's version")).clicked() {
-                            action = Some(EditorAction::Save { over: Over::Seen(theirs.clone()), check: true });
-                        }
-                        ui.label("Their change is lost from the server. It is backed up on this computer first.");
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(at.connected, look::danger(ui, "Drop my edits, load theirs")).clicked() {
-                            action = Some(EditorAction::Reload);
-                        }
-                        ui.label("The server is not touched. Your edits can be brought back until you close the file.");
+                        });
                     });
                     if escape(ui) {
                         close = true;

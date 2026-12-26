@@ -702,6 +702,10 @@ async fn upload(
         },
     };
     let part = remote_part(&task.remote);
+    let _mine = match checker {
+        Some(c) => Some(Sending::start(format!("{} {part}", c.conn.profile.destination()))?),
+        None => None,
+    };
     if task.how != How::InPlace {
         let start = match task.resume {
             true => fs.stat(&part).await.ok().and_then(|m| m.size).unwrap_or(0),
@@ -729,7 +733,7 @@ async fn upload(
             // All of it is there: another file can be sent meanwhile.
             drop(permit);
             let placed = tokio::select! {
-                r = c.copy_over(&part, &task.remote) => r,
+                r = c.copy_over(&part, &task.remote, task.size) => r,
                 // Usually done in a moment. If not, the server does not stop
                 // half way, and this need not wait for it.
                 _ = progress.stopped(Duration::from_secs(3)) => Err(Broken(format!(
@@ -751,6 +755,28 @@ async fn upload(
     task.resume = false;
     progress.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// A file on its way to a server. Two transfers of it at once would write to
+/// the same temporary file, and neither would arrive.
+struct Sending(String);
+
+static SENDING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+impl Sending {
+    fn start(what: String) -> Result<Self> {
+        if !SENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(what.clone()) {
+            bail!("another transfer is sending this file right now; Retry once it is done");
+        }
+        Ok(Self(what))
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
 }
 
 /// The server said no, rather than nothing.
@@ -808,8 +834,12 @@ async fn set_remote_mtime(fs: &RemoteFs, path: &str, mtime: Option<u64>) {
 /// Copies finished uploads into the existing files they are for, and removes
 /// them; goes on by itself if the connection goes. Says of each a status and
 /// errors, followed by `end`, which no file name can hold as it is made up
-/// each time.
-fn place_command(pairs: &[(String, String)], end: &str) -> String {
+/// each time. An upload goes with its size.
+///
+/// One at a time for each upload: a retry may come while the first command
+/// still copies, the connection it was started from being gone. The second
+/// waits, and says 45 if there is nothing left for it to do.
+fn place_command(pairs: &[(String, String, u64)], end: &str) -> String {
     // The old file is touched only once the new one was read (40), looks to
     // fit (41) and the old one can be written (42). Then first what makes it
     // longer, behind its end: with that there is room for all of it, and
@@ -817,7 +847,17 @@ fn place_command(pairs: &[(String, String)], end: &str) -> String {
     const SCRIPT: &str = concat!(
         r#"LC_ALL=C; export LC_ALL; trap "" HUP PIPE; s() { wc -c < "$1"; }; "#,
         r#"cut() { dd if=/dev/null of="$1" bs=1 seek="$2" count=0 2>/dev/null; }; "#,
-        r#"one() { n=$(s "$1") && o=$(s "$2") || return 40; n=$(($n)); o=$(($o)); "#,
+        // Made by whoever is first, with its process in it. One that is left
+        // over, its process gone, is taken away after a moment.
+        r#"lock() { k="$1.lock"; w=0; q=0; until (set -C; echo "$$" > "$k") 2>/dev/null; do "#,
+        r#"p=$(cat "$k" 2>/dev/null); if [ -n "$p" ] && [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null; then "#,
+        r#"w=$((w+1)); [ "$w" -gt 900 ] && k= && return 46; "#,
+        r#"else q=$((q+1)); if [ ! -e "$k" ]; then [ "$q" -gt 5 ] && k= && return 0; continue; fi; "#,
+        r#"[ "$q" -gt 2 ] && rm -f -- "$k"; [ "$q" -gt 9 ] && k= && return 0; fi; "#,
+        r#"sleep 1; done; [ "$w$q" = 00 ] || [ -e "$1" ] || return 45; }; "#,
+        r#"one() { lock "$1"; r=$?; [ "$r" = 0 ] && { put "$@"; r=$?; }; [ -n "$k" ] && rm -f -- "$k"; return "$r"; }; "#,
+        r#"put() { n=$(s "$1") && o=$(s "$2") || return 40; n=$(($n)); o=$(($o)); "#,
+        r#"[ "$n" = "$3" ] || { echo "the upload has $n bytes, not $3"; return 40; }; "#,
         r#"if [ "$n" -gt 1048576 ]; then "#,
         r#"a=$(df -Pk -- "$2" 2>/dev/null | awk "NR==2{print \$4}"); "#,
         // What the old one really takes: less than its size with holes in it.
@@ -831,12 +871,12 @@ fn place_command(pairs: &[(String, String)], end: &str) -> String {
         r#"{ echo "$d" | grep -v records; return 43; }; "#,
         r#"if [ "$n" -lt "$o" ]; then cut "$2" "$n"; fi; z=$(s "$2") && [ "$(($z))" = "$n" ] || return 43; "#,
         r#"touch -r "$1" -- "$2" 2>/dev/null; rm -f -- "$1"; return 0; }; "#,
-        r#"end=$1; shift; while [ $# -gt 1 ]; do e=$(one "$1" "$2" 2>&1); printf "%s %s%s" "$?" "$e" "$end"; shift 2; done; "#,
+        r#"end=$1; shift; while [ $# -gt 2 ]; do e=$(one "$1" "$2" "$3" 2>&1); printf "%s %s%s" "$?" "$e" "$end"; shift 3; done; "#,
         r#"exit 0"#,
     );
     let mut cmd = format!("sh -c {} sh {end}", shell_quote(SCRIPT));
-    for (part, target) in pairs {
-        cmd.push_str(&format!(" {} {}", shell_quote(part), shell_quote(target)));
+    for (part, target, size) in pairs {
+        cmd.push_str(&format!(" {} {} {size}", shell_quote(part), shell_quote(target)));
     }
     cmd
 }
@@ -863,8 +903,8 @@ pub struct Checker {
     runners: Semaphore,
 }
 
-/// The upload, its place, and where its status and errors go.
-type Waiting = (String, String, tokio::sync::oneshot::Sender<Placed>);
+/// The upload, its place, its size, and where its status and errors go.
+type Waiting = (String, String, u64, tokio::sync::oneshot::Sender<Placed>);
 
 /// The status and errors of putting one in place.
 enum Placed {
@@ -914,9 +954,9 @@ impl Checker {
 
     /// Copy the finished upload `part` into the existing file `target` and
     /// remove it. The server does it, and carries on if the connection goes.
-    async fn copy_over(&self, part: &str, target: &str) -> Result<()> {
+    async fn copy_over(&self, part: &str, target: &str, size: u64) -> Result<()> {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        self.waiting.lock().unwrap().push_back((part.to_string(), target.to_string(), tx));
+        self.waiting.lock().unwrap().push_back((part.to_string(), target.to_string(), size, tx));
         // Whoever gets to run one takes along what waits by then, so many
         // small files do not need a command each.
         let answer = loop {
@@ -940,7 +980,9 @@ impl Checker {
             }
         };
         match status {
-            0 => Ok(()),
+            // 45: an earlier try, cut off here, had finished by itself.
+            0 | 45 => Ok(()),
+            46 => bail!("the server is still replacing {target} from an earlier try; try again later"),
             41 => bail!("not enough space on the server; {target} was not touched"),
             40 | 42 => bail!("{target} cannot be written, and was not touched: {why}"),
             43 => Err(Broken(format!(
@@ -962,9 +1004,9 @@ impl Checker {
             let mut waiting = self.waiting.lock().unwrap();
             let mut length = 0;
             while batch.len() < AT_ONCE && length < 16_000 {
-                let Some((part, target, tx)) = waiting.pop_front() else { break };
+                let Some((part, target, size, tx)) = waiting.pop_front() else { break };
                 length += part.len() + target.len();
-                pairs.push((part, target));
+                pairs.push((part, target, size));
                 batch.push(tx);
             }
         }
@@ -1137,17 +1179,18 @@ mod tests {
         }
         std::fs::create_dir(p("dir")).unwrap();
         let pairs = [
-            (p("a.part"), p("a")),
-            // The upload is gone: what is there must stay.
-            (p("missing.part"), p("b")),
-            (p("c.part"), p("dir")),
-            (p("c.part"), p(odd)),
+            (p("a.part"), p("a"), 5),
+            // The upload is gone, or not all there: what is there must stay.
+            (p("missing.part"), p("b"), 5),
+            (p("c.part"), p("b"), 6),
+            (p("c.part"), p("dir"), 5),
+            (p("c.part"), p(odd), 5),
         ];
         let out = std::process::Command::new("sh").arg("-c").arg(place_command(&pairs, "END")).output().unwrap();
         let text = String::from_utf8(out.stdout).unwrap();
         let answers: Vec<_> = place_answers(&text, "END").collect();
         let status: Vec<_> = answers.iter().map(|a| a.as_ref().unwrap().0).collect();
-        assert_eq!(status, [0, 40, 40, 0], "{text}");
+        assert_eq!(status, [0, 40, 40, 40, 0], "{text}");
         assert_eq!((read("a").as_deref(), read("a.part")), (Some("new a"), None));
         assert_eq!(read("b").as_deref(), Some("old b"));
         assert_eq!(read(odd).as_deref(), Some("new c"));
@@ -1155,17 +1198,17 @@ mod tests {
         // limit on the size of files stands in for a full disk.)
         std::fs::write(p("e.part"), "n".repeat(60_000)).unwrap();
         std::fs::write(p("e"), "old e").unwrap();
-        let limited = format!("trap '' XFSZ; ulimit -f 40; {}", place_command(&[(p("e.part"), p("e"))], "END"));
+        let limited = format!("trap '' XFSZ; ulimit -f 40; {}", place_command(&[(p("e.part"), p("e"), 60_000)], "END"));
         let out = std::process::Command::new("sh").arg("-c").arg(limited).output().unwrap();
         let said = String::from_utf8(out.stdout).unwrap();
         assert_eq!(place_answers(&said, "END").next().flatten().unwrap().0, 41, "{said}");
         assert_eq!((read("e").as_deref(), read("e.part").map(|t| t.len())), (Some("old e"), Some(60_000)));
         // Longer, shorter, empty, and over more than a block.
-        for (old, new) in [(5, 3_000_000), (3_000_000, 7), (2_500_000, 2_600_000), (9, 0), (0, 9), (4, 4)] {
+        for (old, new) in [(5, 3_000_000), (3_000_000, 7), (2_500_000, 2_600_000), (9, 0), (0, 9), (4, 4u64)] {
             let text: String = (0..new).map(|i| char::from(b'a' + (i % 23) as u8)).collect();
             std::fs::write(p("f"), "#".repeat(old)).unwrap();
             std::fs::write(p("f.part"), &text).unwrap();
-            let cmd = place_command(&[(p("f.part"), p("f"))], "END");
+            let cmd = place_command(&[(p("f.part"), p("f"), new)], "END");
             let out = std::process::Command::new("sh").arg("-c").arg(cmd).output().unwrap();
             let said = String::from_utf8(out.stdout).unwrap();
             assert_eq!(place_answers(&said, "END").next().flatten().unwrap().0, 0, "{old} {new} {said}");
@@ -1185,15 +1228,63 @@ mod tests {
             if std::fs::metadata(p("b")).unwrap().uid() == 0 {
                 sh.uid(65534);
             }
-            let out = sh.arg("-c").arg(place_command(&[(p("d.part"), p("b"))], "END")).output().unwrap();
+            let out = sh.arg("-c").arg(place_command(&[(p("d.part"), p("b"), 5)], "END")).output().unwrap();
             let said = String::from_utf8(out.stdout).unwrap();
             assert_eq!(place_answers(&said, "END").next().flatten().unwrap().0, 42, "{said}");
             assert_eq!((read("d.part").as_deref(), read("b").as_deref()), (Some("new d"), Some("old b")));
         }
         // Cut off: only whole answers count.
         let cut = &text[..text.len() - 1];
-        assert_eq!(place_answers(cut, "END").count(), 3);
+        assert_eq!(place_answers(cut, "END").count(), 4);
+        assert!(
+            !std::fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "lock"))
+        );
         assert_eq!(place_answers("0 EN", "END").next(), Some(None));
+    }
+
+    /// A retry comes while the first command still copies.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_is_put_in_place_once_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).display().to_string();
+        let run = || {
+            let cmd = place_command(&[(p("a.part"), p("a"), 3)], "END");
+            let out = std::process::Command::new("sh").arg("-c").arg(cmd).output().unwrap();
+            place_answers(&String::from_utf8(out.stdout).unwrap(), "END").next().flatten().unwrap().0
+        };
+        std::fs::write(p("a.part"), "new").unwrap();
+        std::fs::write(p("a"), "old").unwrap();
+        // The first one: a process that lives, and is done a while later.
+        let mut first = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(p("a.part.lock"), first.id().to_string()).unwrap();
+        std::thread::scope(|s| {
+            let second = s.spawn(run);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            assert_eq!(std::fs::read_to_string(p("a")).unwrap(), "old", "it did not wait");
+            std::fs::write(p("a"), "new").unwrap();
+            std::fs::remove_file(p("a.part")).unwrap();
+            std::fs::remove_file(p("a.part.lock")).unwrap();
+            assert_eq!(second.join().unwrap(), 45);
+        });
+        assert_eq!(std::fs::read_to_string(p("a")).unwrap(), "new");
+        // One left over from a process that is gone holds nothing up.
+        std::fs::write(p("a.part.lock"), first.id().to_string()).unwrap();
+        first.kill().unwrap();
+        first.wait().unwrap();
+        std::fs::write(p("a.part"), "3rd").unwrap();
+        assert_eq!(run(), 0);
+        assert_eq!(std::fs::read_to_string(p("a")).unwrap(), "3rd");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the file is left");
+    }
+
+    #[test]
+    fn the_same_file_is_sent_once_at_a_time() {
+        let first = Sending::start("me@h /x/.a.part".into()).unwrap();
+        assert!(Sending::start("me@h /x/.a.part".into()).is_err());
+        let _other = Sending::start("me@h /x/.b.part".into()).unwrap();
+        drop(first);
+        assert!(Sending::start("me@h /x/.a.part".into()).is_ok());
     }
 
     #[test]

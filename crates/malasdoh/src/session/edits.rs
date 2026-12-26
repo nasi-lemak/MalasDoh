@@ -206,7 +206,7 @@ impl Session {
             {
                 tracing::warn!("could not write the change journal: {e:#}");
                 let msg = format!(
-                    "The change journal could not be written ({e:#}); the save itself is reported in the editor."
+                    "The change history could not be written ({e:#}); the save itself is reported in the editor."
                 );
                 events.session(id, SessionMsg::OpDone { result: Err(msg) });
             }

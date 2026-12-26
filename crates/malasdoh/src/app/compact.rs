@@ -35,6 +35,7 @@ pub(super) fn bar(
                 for (p, title) in &panes {
                     if ui.selectable_label(shown && s.active == Some(*p), title).clicked() {
                         s.active = Some(*p);
+                        s.focus_pane(*p);
                         s.compact_view = V::Panes;
                     }
                 }

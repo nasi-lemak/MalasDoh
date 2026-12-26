@@ -54,7 +54,7 @@ impl Backups {
             ui.label(RichText::new(format!("Delete {n} for good?")).strong());
             ui.label(format!(
                 "{} made more than {DAYS} days ago. The newest backup of each file is kept. Changes that need a \
-                 deleted one can no longer be undone from the change journal.",
+                 deleted one can no longer be undone from the change history.",
                 human_size(old)
             ));
             ui.horizontal(|ui| {

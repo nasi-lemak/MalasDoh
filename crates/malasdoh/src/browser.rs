@@ -307,21 +307,20 @@ impl Browser {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, who: &Who, confirm_delete: bool) -> Vec<Action> {
         let mut actions = Vec::new();
-        self.path_row(ui, &mut actions);
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .id(egui::Id::new(("filter", self.session)))
-                    .hint_text("Filter (Ctrl+F)")
-                    .desired_width(110.0),
-            );
-            if !self.filter.is_empty() && ui.small_button("✖").on_hover_text("Clear the filter").clicked() {
-                self.filter.clear();
-            }
-            ui.checkbox(&mut self.show_hidden, "Hidden").on_hover_text("Files whose name starts with a dot");
-            self.root_state(ui, &mut actions);
-        });
-        self.action_row(ui, &mut actions);
+        // With width to spare (a phone on its side has no height to), two rows
+        // instead of four.
+        let wide = ui.available_width() >= 640.0;
+        self.path_row(ui, wide, &mut actions);
+        if wide {
+            ui.horizontal(|ui| {
+                self.filter_ui(ui, &mut actions);
+                ui.separator();
+                self.action_buttons(ui, &mut actions);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| self.filter_ui(ui, &mut actions));
+            self.action_row(ui, &mut actions);
+        }
         if let Some(n) = &self.note {
             ui.label(RichText::new(n).weak().small());
         }
@@ -438,7 +437,21 @@ impl Browser {
         actions
     }
 
-    fn path_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    fn filter_ui(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.filter)
+                .id(egui::Id::new(("filter", self.session)))
+                .hint_text(if crate::look::is_touch(ui.ctx()) { "Filter" } else { "Filter (Ctrl+F)" })
+                .desired_width(110.0),
+        );
+        if !self.filter.is_empty() && ui.small_button("✖").on_hover_text("Clear the filter").clicked() {
+            self.filter.clear();
+        }
+        ui.checkbox(&mut self.show_hidden, "Hidden").on_hover_text("Files whose name starts with a dot");
+        self.root_state(ui, actions);
+    }
+
+    fn path_row(&mut self, ui: &mut egui::Ui, wide: bool, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked()
             {
@@ -461,10 +474,16 @@ impl Browser {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.folders_menu(ui, actions);
+                if wide {
+                    self.path_box(ui, actions);
+                }
             });
         });
-        // The path is what one looks for: it has a line of its own.
-        self.path_box(ui, actions);
+        // The path is what one looks for: where it is narrow, it has a line of
+        // its own.
+        if !wide {
+            self.path_box(ui, actions);
+        }
     }
 
     /// Saved folders, the ones visited lately, and each folder above.
@@ -1111,7 +1130,7 @@ impl Browser {
                         r.request_focus();
                     });
                     if *has_dir {
-                        ui.checkbox(recursive, "Also everything inside the folders");
+                        ui.checkbox(recursive, "Also everything inside");
                     }
                     ui.checkbox(sudo, "As root (sudo)").on_hover_text("Changing the owner usually needs root");
                     let valid = malasdoh_core::commands::check_owner(owner.trim());
@@ -1431,7 +1450,7 @@ fn chmod_dialog(ctx: &egui::Context, who: &Who, m: &mut Modes) -> Option<bool> {
         }
         if !m.dirs.is_empty() {
             let was = m.recursive;
-            ui.checkbox(&mut m.recursive, "Also everything inside the folders");
+            ui.checkbox(&mut m.recursive, "Also everything inside");
             // Files in there are left as they are unless asked for.
             if m.recursive != was && m.files.is_empty() {
                 m.set[0].0 = false;
@@ -1672,6 +1691,38 @@ mod tests {
         b.set_listing("/x/nginx.cnof".into(), Err("There is no /x/nginx.cnof on this server.".into()));
         assert_eq!((b.path_input.as_str(), b.path.as_str()), ("/x/nginx.cnof", "/x"));
         assert_eq!(b.entries.len(), 3);
+    }
+
+    /// Dropping a file on a folder in the list asks to move it there. (What
+    /// is dragged was once lost to the check for this computer's files.)
+    #[test]
+    fn a_file_dropped_on_a_folder_can_move_there() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        // Where the rows are is up to the layout: try all the way down.
+        let asked = (60..400).step_by(8).any(|y| {
+            let ctx = egui::Context::default();
+            let mut b = Browser::new(1);
+            b.set_listing("/x".into(), Ok(vec![entry("d", true, 0, 1), entry("a.conf", false, 1, 1)]));
+            let frame = |b: &mut Browser, events| {
+                crate::testui::frame(&ctx, events, |ui| drop(b.ui(ui, &who(""), true)));
+            };
+            let (folder, file) = (pos2(60.0, y as f32), pos2(60.0, y as f32 + 20.0));
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut b, vec![]);
+            frame(&mut b, vec![Event::PointerMoved(file)]);
+            frame(&mut b, vec![button(file, true)]);
+            for part in [0.5, 0.9, 1.0] {
+                frame(&mut b, vec![Event::PointerMoved(file + (folder - file) * part)]);
+            }
+            frame(&mut b, vec![button(folder, false)]);
+            matches!(&b.dialog, Dialog::Relocate { paths, to } if *paths == ["/x/a.conf"] && to == "/x/d")
+        });
+        assert!(asked);
     }
 
     #[test]

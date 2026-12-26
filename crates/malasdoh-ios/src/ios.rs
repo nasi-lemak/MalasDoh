@@ -10,9 +10,9 @@ use objc2::DefinedClass as _;
 use objc2::rc::Retained;
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue, NSString, NSValue};
 use objc2_ui_kit::{
-    NSValueUIGeometryExtensions, UIApplicationDidEnterBackgroundNotification,
-    UIApplicationWillEnterForegroundNotification, UIDocumentPickerDelegate, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPasteboard,
+    NSValueUIGeometryExtensions, UIApplicationDidBecomeActiveNotification, UIApplicationDidEnterBackgroundNotification,
+    UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification, UIDocumentPickerDelegate,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPasteboard,
 };
 
 pub fn main() {
@@ -128,6 +128,7 @@ impl eframe::App for Mobile {
             self.app.resumed();
         }
         self.focused = focused;
+        PRIVATE.store(self.app.is_private(), Ordering::Relaxed);
         // The window may keep its focus in the background; the system's own
         // word counts too, and says since when.
         if BACK.swap(false, Ordering::Relaxed)
@@ -175,6 +176,9 @@ fn copy_to_clipboard(ctx: &egui::Context) {
 /// The top of the on-screen keyboard, in points from the top of the screen
 /// (f32 bits); infinity while it is hidden.
 static KEYBOARD_TOP: AtomicU32 = AtomicU32::new(0x7f80_0000);
+/// Whether the app lock is on: then what is on the screen is covered before
+/// iOS takes its picture for the app switcher.
+static PRIVATE: AtomicBool = AtomicBool::new(false);
 /// Since when the app has been in the background, and whether it is back.
 static AWAY: Mutex<Option<SystemTime>> = Mutex::new(None);
 static BACK: AtomicBool = AtomicBool::new(false);
@@ -244,9 +248,51 @@ fn watch_keyboard() {
             Some(&queue),
             &back,
         );
+        let hide = RcBlock::new(|_note: NonNull<NSNotification>| cover(true));
+        let show = RcBlock::new(|_note: NonNull<NSNotification>| cover(false));
+        let e = center.addObserverForName_object_queue_usingBlock(
+            Some(UIApplicationWillResignActiveNotification),
+            None,
+            Some(&queue),
+            &hide,
+        );
+        let f = center.addObserverForName_object_queue_usingBlock(
+            Some(UIApplicationDidBecomeActiveNotification),
+            None,
+            Some(&queue),
+            &show,
+        );
         // Observed for as long as the app runs.
-        std::mem::forget((a, b, c, d));
+        std::mem::forget((a, b, c, d, e, f));
     }
+}
+
+thread_local! {
+    /// The plain view over the app while it is not in front.
+    static COVER: std::cell::RefCell<Option<Retained<objc2_ui_kit::UIView>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Hide what is on the screen under a plain view, or take that away.
+fn cover(on: bool) {
+    use objc2_ui_kit::{UIApplication, UIColor, UIView, UIViewAutoresizing};
+
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    COVER.with(|c| {
+        if let Some(v) = c.borrow_mut().take() {
+            v.removeFromSuperview();
+        }
+        if !on || !PRIVATE.load(Ordering::Relaxed) {
+            return;
+        }
+        #[allow(deprecated)] // One window: the key window is the app's.
+        let Some(window) = UIApplication::sharedApplication(mtm).keyWindow() else { return };
+        let view = UIView::new(mtm);
+        view.setFrame(window.bounds());
+        view.setAutoresizingMask(UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight);
+        view.setBackgroundColor(Some(&UIColor::darkGrayColor()));
+        window.addSubview(&view);
+        *c.borrow_mut() = Some(view);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -369,15 +415,17 @@ fn share_file(path: &std::path::Path) -> Result<(), String> {
 /// The app lock: Face ID, Touch ID or the passcode. A device with no
 /// passcode at all is let through: there is nothing to check against.
 fn ask_to_unlock() {
-    use objc2_local_authentication::{LAContext, LAPolicy};
+    use objc2_local_authentication::{LAContext, LAError, LAPolicy};
 
     let context = unsafe { LAContext::new() };
     let policy = LAPolicy::DeviceOwnerAuthentication;
     // SAFETY: plain calls on a fresh context; the reply block only touches
     // the lock's answer and egui's thread-safe context.
     unsafe {
-        if context.canEvaluatePolicy_error(policy).is_err() {
-            malasdoh::lock::answer(true);
+        if let Err(e) = context.canEvaluatePolicy_error(policy) {
+            // Only where there is no passcode at all is there nothing to
+            // check against; anything else keeps it locked, to try again.
+            malasdoh::lock::answer(e.code() == LAError::PasscodeNotSet.0);
             return;
         }
         let reply = RcBlock::new(|ok: objc2::runtime::Bool, _error: *mut objc2_foundation::NSError| {

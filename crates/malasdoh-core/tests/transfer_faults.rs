@@ -229,9 +229,19 @@ async fn replacing_many_files_continues_after_a_lost_connection() {
     });
     r.upload(&mut job, &p).await;
     assert!(!job.is_finished(), "it was cut");
-    for i in 0..30 {
+    // What the server was putting in place just then, it finishes by itself.
+    let whole = |i: usize| {
         let now = r.read(&format!("f{i}.bin"));
-        assert!(now == "old" || now == new(i), "f{i}: {} bytes", now.len());
+        now == "old" || now == new(i)
+    };
+    for _ in 0..100 {
+        if (0..30).all(whole) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for i in 0..30 {
+        assert!(whole(i), "f{i}: {} bytes", r.read(&format!("f{i}.bin")).len());
     }
 
     r.conn = r.env.connect().await;

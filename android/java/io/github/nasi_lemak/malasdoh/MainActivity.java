@@ -205,7 +205,8 @@ public class MainActivity extends NativeActivity {
                 android.hardware.biometrics.BiometricManager bm =
                         getSystemService(android.hardware.biometrics.BiometricManager.class);
                 if (bm.canAuthenticate(how) != android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS) {
-                    nativeUnlocked(true);
+                    // Not every "cannot" means there is no screen lock.
+                    askForPin(title);
                     return;
                 }
                 new android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle(title)
@@ -221,16 +222,26 @@ public class MainActivity extends NativeActivity {
                         .setDeviceCredentialAllowed(true).build()
                         .authenticate(new android.os.CancellationSignal(), getMainExecutor(), prompt());
             } else {
-                android.app.KeyguardManager km =
-                        (android.app.KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-                Intent ask = km.createConfirmDeviceCredentialIntent(title, null);
-                if (ask == null) {
-                    nativeUnlocked(true);
-                } else {
-                    startActivityForResult(ask, UNLOCK);
-                }
+                askForPin(title);
             }
         });
+    }
+
+    /** The device's own PIN, pattern or password; with none set there is
+     *  nothing to check against. */
+    @SuppressWarnings("deprecation")
+    private void askForPin(String title) {
+        android.app.KeyguardManager km = (android.app.KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        if (!km.isDeviceSecure()) {
+            nativeUnlocked(true);
+            return;
+        }
+        Intent ask = km.createConfirmDeviceCredentialIntent(title, null);
+        if (ask == null) {
+            nativeUnlocked(false);
+        } else {
+            startActivityForResult(ask, UNLOCK);
+        }
     }
 
     private android.hardware.biometrics.BiometricPrompt.AuthenticationCallback prompt() {

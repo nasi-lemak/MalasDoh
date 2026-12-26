@@ -15,6 +15,9 @@ iPhone keyboard lacks (Esc, Tab, Ctrl, arrows, Paste…), and a text field
 being typed in has a Paste button under it. In the terminal, swipe to
 scroll back, pinch to zoom, and press and hold to select text.
 
+With "Lock with fingerprint, face or PIN" on (Settings), the screen is also
+covered in the app switcher.
+
 iOS stops an app's connections soon after it goes to the background.
 MalasDoh reconnects them when you come back; what ran in a lasting terminal
 (tmux on the server) is still there, while an ordinary terminal starts

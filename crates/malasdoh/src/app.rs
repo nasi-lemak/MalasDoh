@@ -1307,7 +1307,11 @@ impl App {
         if crate::dialogs::ready(backup::IMPORT_ID) {
             self.start_import();
         }
-        egui::Panel::top("menu").show(ui, |ui| self.menu_ui(ui));
+        // Nor has one on its side with the keyboard up for the menu, while
+        // typing: hiding the keyboard brings it back.
+        if !(typing && crate::dlg::very_low(&ctx)) {
+            egui::Panel::top("menu").show(ui, |ui| self.menu_ui(ui));
+        }
         // A phone on its side has no row to spare for "1 connection open".
         let idle = self.sessions.iter().all(|s| s.work().is_empty() && !s.browser.root);
         if !typing && !(crate::look::is_touch(&ctx) && self.compact && idle) {

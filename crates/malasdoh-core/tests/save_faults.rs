@@ -362,15 +362,17 @@ async fn without_a_shell_it_still_checks_and_writes() {
 #[tokio::test]
 async fn temporary_files_are_cleaned_up() {
     let Some(sshd) = start_sshd_with(|d| {
-        std::fs::create_dir_all(d.join("home")).unwrap();
-        format!("SetEnv HOME={}", d.join("home").display())
+        // A home of its own: other tests leave things in the real one.
+        let home = d.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        format!(r#"ForceCommand cd {0} && HOME={0} exec sh -c "$SSH_ORIGINAL_COMMAND""#, home.display())
     }) else {
         return;
     };
     let env = Env::with(sshd).unwrap();
     let io = io_for(env.connect().await).await;
     let home = std::path::PathBuf::from(io.fs.home().await.unwrap());
-    let before = leftovers(&home, ".malasdoh-").len();
+    assert!(home.ends_with("home"), "{home:?}");
     let path = format!("{}/t.conf", env.scratch());
     std::fs::write(&path, "one\n").unwrap();
     let mut s = io.open(&path).await.unwrap();
@@ -378,7 +380,7 @@ async fn temporary_files_are_cleaned_up() {
         let opts = SaveOptions { validation: Some(rule(script, CheckWhen::AfterWrite, "")), ..Default::default() };
         assert_eq!(io.save(&mut s, &format!("{i}\n"), &opts).await.is_ok(), i == 0);
     }
-    assert_eq!(leftovers(&home, ".malasdoh-").len(), before);
+    assert_eq!(leftovers(&home, ".malasdoh-").len(), 0);
 }
 
 /// The server's half of the connection dies while it checks the new version.

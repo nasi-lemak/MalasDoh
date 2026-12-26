@@ -548,9 +548,15 @@ impl Terminal {
             }
         };
         if compact {
-            // One row, swiped sideways: the terminal keeps the height.
-            egui::ScrollArea::horizontal()
-                .id_salt("term-keys")
+            // One row, swiped sideways: the terminal keeps the height. Copy is
+            // its first button, so it goes back there when text is selected.
+            let mut area = egui::ScrollArea::horizontal();
+            let id = ui.id().with("had-selection");
+            let had = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(id), selected.is_some()));
+            if selected.is_some() && !had {
+                area = area.scroll_offset(egui::Vec2::ZERO);
+            }
+            area.id_salt("term-keys")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| ui.horizontal(|ui| row(ui)));
         } else {

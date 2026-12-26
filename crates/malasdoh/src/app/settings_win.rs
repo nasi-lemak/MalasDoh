@@ -126,7 +126,7 @@ fn transfers_ui(ui: &mut egui::Ui, t: &mut malasdoh_core::transfer::TransferOpti
     );
     ui.checkbox(&mut t.backup, "Back up files on the server before an upload replaces them").on_hover_text(
         "Kept with the editor's backups (up to 20 MB per file): see Backups… on the file. Replaced text files \
-         also go into the change journal, with what changed.",
+         also go into the change history, with what changed.",
     );
     ui.add_space(6.0);
     ui.label("Leave out of folder transfers (names or patterns, separated by commas):");
@@ -252,8 +252,9 @@ fn checks_ui(ui: &mut egui::Ui, rules: &mut Vec<ValidationRule>) {
 }
 
 fn rule_ui(ui: &mut egui::Ui, i: usize, r: &mut ValidationRule) {
+    // Beside the labels; a grid's cell would say there is no room.
+    let width = (ui.available_width() - 130.0).clamp(120.0, 420.0);
     egui::Grid::new(("rule-form", i)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-        let width = crate::dlg::field_width(ui, 420.0);
         let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, mono: bool| {
             ui.label(label);
             let mut edit = egui::TextEdit::singleline(text).desired_width(width).hint_text(hint);

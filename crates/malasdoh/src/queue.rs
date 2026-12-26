@@ -337,7 +337,9 @@ impl Queue {
                     }
                 })
                 .body_unindented(|ui| {
-                    egui::ScrollArea::vertical().id_salt(id.with("rows")).max_height(most).show(ui, |ui| {
+                    // As tall as the rows, though the panel was lower so far.
+                    let rows = egui::ScrollArea::vertical().id_salt(id.with("rows"));
+                    rows.max_height(most).min_scrolled_height(most).show(ui, |ui| {
                         // What went well folds away once there is more of it.
                         let fold = well > 2;
                         for t in self.items.iter_mut().rev().filter(|t| !fold || !t.went_well()) {
@@ -574,21 +576,24 @@ fn row(ui: &mut egui::Ui, t: &mut Transfer, out: &mut Vec<Control>) {
     if !t.show_details {
         return;
     }
-    egui::ScrollArea::vertical().id_salt(("queue-details", t.id)).max_height(160.0).show(ui, |ui| {
-        for (path, e) in &failures {
-            ui.add(egui::Label::new(RichText::new(format!("✖ {path}: {e}")).small().color(err)).wrap());
-        }
-        for f in &job.unreadable {
-            let text = format!("⚠ {f}: nothing in it was copied");
-            ui.add(egui::Label::new(RichText::new(text).small().color(warn)).wrap());
-        }
-        if let Some(why) = &job.unverified {
-            ui.label(RichText::new(format!("Not compared by checksum: {why}.")).small().weak());
-        }
-        for s in &job.skipped {
-            ui.label(RichText::new(format!("left out: {s}")).small().weak());
-        }
-    });
+    egui::ScrollArea::vertical().id_salt(("queue-details", t.id)).max_height(160.0).min_scrolled_height(160.0).show(
+        ui,
+        |ui| {
+            for (path, e) in &failures {
+                ui.add(egui::Label::new(RichText::new(format!("✖ {path}: {e}")).small().color(err)).wrap());
+            }
+            for f in &job.unreadable {
+                let text = format!("⚠ {f}: nothing in it was copied");
+                ui.add(egui::Label::new(RichText::new(text).small().color(warn)).wrap());
+            }
+            if let Some(why) = &job.unverified {
+                ui.label(RichText::new(format!("Not compared by checksum: {why}.")).small().weak());
+            }
+            for s in &job.skipped {
+                ui.label(RichText::new(format!("left out: {s}")).small().weak());
+            }
+        },
+    );
 }
 
 #[cfg(test)]

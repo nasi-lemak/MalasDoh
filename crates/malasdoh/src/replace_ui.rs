@@ -223,7 +223,7 @@ impl Review {
                 let note = match (self.job.way, self.backup) {
                     (Way::Up, true) => format!(
                         "The server's copies are backed up first (up to {} each): Backups… on a file shows them, \
-                         and text files go into the change journal.",
+                         and text files go into the change history.",
                         human_size(BACKUP_MAX)
                     ),
                     (Way::Up, false) => "The server's copies are not backed up (Settings > Transfers).".into(),

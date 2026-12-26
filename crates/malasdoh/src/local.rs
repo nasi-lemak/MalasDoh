@@ -527,7 +527,7 @@ impl LocalBrowser {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .id(egui::Id::new(("local-filter", session)))
-                    .hint_text("Filter (Ctrl+F)")
+                    .hint_text(if crate::look::is_touch(ui.ctx()) { "Filter" } else { "Filter (Ctrl+F)" })
                     .desired_width(120.0),
             );
             ui.checkbox(&mut self.show_hidden, "Hidden");

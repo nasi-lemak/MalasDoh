@@ -51,6 +51,15 @@ impl App {
             }
             return;
         }
+        // On a phone the list is what is seen first, not the welcome page.
+        if self.compact && self.sessions.is_empty() && !self.last.tabs.is_empty() {
+            if ui.add(crate::look::primary(ui, "Reopen last session")).clicked() {
+                self.reopen_last();
+                self.layout.show_connections = false;
+                return;
+            }
+            ui.separator();
+        }
         let mut connect = None;
         let mut another = None;
         let mut edit = None;

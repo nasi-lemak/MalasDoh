@@ -193,6 +193,12 @@ pub fn modal<R>(ctx: &egui::Context, id: egui::Id, body: impl FnOnce(&mut egui::
     })
 }
 
+/// A menu's contents: scrolls where the screen is too low for all of it.
+pub fn tall<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let most = (ui.ctx().content_rect().height() - 24.0).max(120.0);
+    egui::ScrollArea::vertical().max_height(most).show(ui, body).inner
+}
+
 /// `width`, or less if the screen is narrower.
 pub fn at_most(ui: &egui::Ui, width: f32) -> f32 {
     width.min((ui.ctx().content_rect().width() - 40.0).max(200.0))

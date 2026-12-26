@@ -806,6 +806,47 @@ fn parse_stamp(stamp: &str) -> Option<i64> {
     Some(time::PrimitiveDateTime::parse(stamp, &fmt).ok()?.assume_utc().unix_timestamp())
 }
 
+/// The backups on this computer.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StoredBackups {
+    pub files: usize,
+    pub bytes: u64,
+    /// Those made before the time asked for, except each file's newest: with
+    /// their sizes.
+    pub old: Vec<(PathBuf, u64)>,
+}
+
+/// What backups there are under `backups_root`, and which were made before
+/// `before` (seconds since the epoch). Anything that is not named like a
+/// backup is left out, and links are not followed.
+pub fn stored_backups(backups_root: &Path, before: i64) -> StoredBackups {
+    let mut out = StoredBackups::default();
+    let mut dirs = vec![backups_root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut files: std::collections::BTreeMap<String, Vec<(i64, PathBuf, u64)>> = Default::default();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            let path = e.path();
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if meta.is_file()
+                && let Some(at) = backup_time(&path)
+                && let Some((name, _)) = e.file_name().to_str().and_then(|n| n.rsplit_once('.'))
+            {
+                files.entry(name.to_string()).or_default().push((at, path, meta.len()));
+            }
+        }
+        for mut list in files.into_values() {
+            list.sort();
+            out.files += list.len();
+            out.bytes += list.iter().map(|(_, _, n)| n).sum::<u64>();
+            list.pop();
+            out.old.extend(list.into_iter().filter(|(at, ..)| *at < before).map(|(_, p, n)| (p, n)));
+        }
+    }
+    out
+}
+
 /// Local backups of a file, newest first.
 pub fn list_local_backups(host_dir: &Path, remote_path: &str) -> Vec<PathBuf> {
     let dir = backup_dir_for(host_dir, remote_path);
@@ -836,6 +877,25 @@ pub fn list_local_backups(host_dir: &Path, remote_path: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_backups_leave_each_files_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("web/etc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str| std::fs::write(dir.join(name), b"12345").unwrap();
+        put("a.conf.20200101-000000Z");
+        put("a.conf.20210101-000000Z");
+        put("a.conf.20210101-000000Z-1");
+        put("b.conf.20200101-000000Z");
+        put("notes.txt");
+        let s = stored_backups(tmp.path(), parse_stamp("20220101-000000Z").unwrap());
+        assert_eq!((s.files, s.bytes), (4, 20));
+        let mut old: Vec<_> = s.old.iter().map(|(p, _)| file_name(p.to_str().unwrap())).collect();
+        old.sort();
+        assert_eq!(old, ["a.conf.20200101-000000Z", "a.conf.20210101-000000Z"]);
+        assert_eq!(stored_backups(tmp.path(), 0).old, []);
+    }
 
     #[test]
     fn backup_paths_mirror_the_remote_tree() {

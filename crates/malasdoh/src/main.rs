@@ -84,7 +84,11 @@ fn append_log(path: &std::path::Path, text: &str) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    if let Ok(mut f) = opts.open(path) {
         let when = malasdoh_core::journal::format_time(malasdoh_core::journal::now());
         let _ = writeln!(f, "=== {when} · MalasDoh {} ===\n{text}\n", env!("CARGO_PKG_VERSION"));
     }
@@ -94,12 +98,12 @@ fn append_log(path: &std::path::Path, text: &str) {
 /// ends the program, so the user is told where the report is; one in a
 /// background task only fails that task.
 fn install_crash_log(path: std::path::PathBuf) {
-    let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let bt = std::backtrace::Backtrace::force_capture();
+        let info = malasdoh_core::paths::without_quotes(&info.to_string());
         append_log(&path, &format!("panic in thread '{thread}': {info}\n{bt}"));
-        default(info);
+        eprintln!("{info}");
         if thread == "main" {
             fatal(&format!("MalasDoh crashed: {info}\n\nDetails were written to {}", path.display()));
         }

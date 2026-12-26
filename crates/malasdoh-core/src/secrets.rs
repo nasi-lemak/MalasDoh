@@ -32,6 +32,11 @@ pub enum SecretKey {
 }
 
 impl SecretKey {
+    /// All that can be kept for a connection: to be deleted with it.
+    pub fn all_of(id: ProfileId) -> [Self; 4] {
+        [Self::Password(id), Self::ProxyPassword(id), Self::SudoPassword(id), Self::RdpPassword(id)]
+    }
+
     fn account(&self) -> String {
         match self {
             SecretKey::Password(id) => format!("password:{id}"),
@@ -125,5 +130,29 @@ impl SecretStore for MemoryStore {
 
     fn delete(&self, key: &SecretKey) {
         self.0.lock().unwrap().remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_of_a_deleted_connection_is_left() {
+        let (store, id) = (MemoryStore::default(), ProfileId(uuid::Uuid::new_v4()));
+        for k in SecretKey::all_of(id) {
+            store.set(&k, "hunter2").unwrap();
+        }
+        // Whatever is named after a connection must be in the list.
+        for k in [
+            SecretKey::Password(id),
+            SecretKey::ProxyPassword(id),
+            SecretKey::SudoPassword(id),
+            SecretKey::RdpPassword(id),
+        ] {
+            assert!(store.get(&k).is_some(), "{k:?}");
+        }
+        SecretKey::all_of(id).iter().for_each(|k| store.delete(k));
+        assert!(store.0.lock().unwrap().is_empty());
     }
 }

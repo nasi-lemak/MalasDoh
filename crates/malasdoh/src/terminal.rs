@@ -706,7 +706,7 @@ impl Terminal {
         // Programs that use the mouse get the click, unless Shift is held.
         if opts.right_click_menu && !touch && !reporting {
             let mut find = false;
-            let menu = response.context_menu(|ui| find = self.menu_ui(ui, &mut out));
+            let menu = response.context_menu(|ui| find = crate::dlg::tall(ui, |ui| self.menu_ui(ui, &mut out)));
             // A click in it, on a command or between two, took the keyboard
             // from the terminal: back again, but for the search box.
             let clicked = |r: Rect| {

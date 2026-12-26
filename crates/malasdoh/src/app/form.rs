@@ -421,7 +421,8 @@ impl ProfileForm {
         }
         ui.label("Host");
         let r = ui.add(
-            egui::TextEdit::singleline(&mut form.profile.host).hint_text("web.example.com, or paste an ssh command"),
+            egui::TextEdit::singleline(&mut form.profile.host)
+                .hint_text("e.g. web.example.com, or paste an ssh command"),
         );
         if focus == Some(Field::Host) {
             r.request_focus();
@@ -517,7 +518,7 @@ impl ProfileForm {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(path)
-                                    .hint_text("~/.ssh/id_ed25519")
+                                    .hint_text("e.g. ~/.ssh/id_ed25519")
                                     .desired_width(crate::dlg::field_width(ui, 260.0)),
                             );
                             if (ui.button("Browse…").clicked() || crate::dialogs::ready("profile-key"))

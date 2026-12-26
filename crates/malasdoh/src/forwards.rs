@@ -273,7 +273,7 @@ pub fn spec_editor(ui: &mut egui::Ui, spec: &mut ForwardSpec) {
     });
     ui.end_row();
     ui.label("Name");
-    ui.add(egui::TextEdit::singleline(&mut spec.name).hint_text("postgres, admin UI…").desired_width(200.0));
+    ui.add(egui::TextEdit::singleline(&mut spec.name).hint_text("e.g. postgres").desired_width(200.0));
     ui.end_row();
     ui.label(if spec.kind == ForwardKind::Remote { "Listen on server" } else { "Listen here" });
     ui.horizontal(|ui| {

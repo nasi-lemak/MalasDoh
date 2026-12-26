@@ -6,6 +6,7 @@ use crate::listsel::KeyAction;
 
 mod appearance;
 mod backup;
+mod backups;
 mod bar;
 mod compact;
 mod form;
@@ -74,6 +75,7 @@ pub struct App {
     /// The tab in front last frame: a new one is scrolled into view.
     tab_seen: Option<SessionId>,
     show_settings: bool,
+    backups: backups::Backups,
     answer: AnswerState,
     toast: Option<(String, bool, Instant)>,
     /// Asking whether to quit with unsaved changes; `quit`: yes, go.
@@ -439,6 +441,7 @@ impl App {
             confirm_close: None,
             tab_seen: None,
             show_settings: false,
+            backups: Default::default(),
             answer: AnswerState::default(),
             toast,
             confirm_quit: false,
@@ -1012,45 +1015,46 @@ impl App {
                         }
                         let picked = self.side_sel.selected.clone();
                         self.side_sel.menu_popup(&r, &p.id).show(|ui| {
-                            if picked.len() > 1 && picked.contains(&p.id) {
-                                if let Some(m) = organise::many_menu(ui, &groups, picked.len()) {
-                                    many = Some((picked, m));
+                            crate::dlg::tall(ui, |ui| {
+                                if picked.len() > 1 && picked.contains(&p.id) {
+                                    if let Some(m) = organise::many_menu(ui, &groups, picked.len()) {
+                                        many = Some((picked, m));
+                                        ui.close();
+                                    }
+                                    return;
+                                }
+                                let open = match (rdp, open_already) {
+                                    (true, _) => "Open Remote Desktop",
+                                    (false, true) => "Show its tab",
+                                    (false, false) => "Connect",
+                                };
+                                if ui.add(egui::Button::new(open).shortcut_text("Enter")).clicked() {
+                                    connect = Some(p.id);
                                     ui.close();
                                 }
-                                return;
-                            }
-                            let open = match (rdp, open_already) {
-                                (true, _) => "Open Remote Desktop",
-                                (false, true) => "Show its tab",
-                                (false, false) => "Connect",
-                            };
-                            if ui.add(egui::Button::new(open).shortcut_text("Enter")).clicked() {
-                                connect = Some(p.id);
-                                ui.close();
-                            }
-                            if open_already
-                                && ui
-                                    .button("Open another tab")
-                                    .on_hover_text("A second connection to the same server")
-                                    .clicked()
-                            {
-                                another = Some(p.id);
-                                ui.close();
-                            }
-                            if ui.add(egui::Button::new("Edit…").shortcut_text("F2")).clicked() {
-                                edit = Some(p.id);
-                                ui.close();
-                            }
-                            if ui.button("Duplicate").clicked() {
-                                duplicate = Some(p.id);
-                                ui.close();
-                            }
-                            if !rdp && ui.button("Copy ssh command").clicked() {
-                                let port = if p.port == 22 { String::new() } else { format!(" -p {}", p.port) };
-                                ui.ctx().copy_text(format!("ssh {}@{}{port}", p.user, p.host));
-                                ui.close();
-                            }
-                            if !rdp && ui
+                                if open_already
+                                    && ui
+                                        .button("Open another tab")
+                                        .on_hover_text("A second connection to the same server")
+                                        .clicked()
+                                {
+                                    another = Some(p.id);
+                                    ui.close();
+                                }
+                                if ui.add(egui::Button::new("Edit…").shortcut_text("F2")).clicked() {
+                                    edit = Some(p.id);
+                                    ui.close();
+                                }
+                                if ui.button("Duplicate").clicked() {
+                                    duplicate = Some(p.id);
+                                    ui.close();
+                                }
+                                if !rdp && ui.button("Copy ssh command").clicked() {
+                                    let port = if p.port == 22 { String::new() } else { format!(" -p {}", p.port) };
+                                    ui.ctx().copy_text(format!("ssh {}@{}{port}", p.user, p.host));
+                                    ui.close();
+                                }
+                                if !rdp && ui
                                 .button("Remote Desktop through this…")
                                 .on_hover_text(
                                     "A Windows machine this server can reach, opened in your Remote Desktop program",
@@ -1060,15 +1064,16 @@ impl App {
                                 rdp_via = Some(p.id);
                                 ui.close();
                             }
-                            if let Some(g) = organise::group_menu(ui, &groups, Some(p.group.trim())) {
-                                many = Some((vec![p.id], g));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.add(egui::Button::new("Delete…").shortcut_text("Del")).clicked() {
-                                many = Some((vec![p.id], ManyAct::Delete));
-                                ui.close();
-                            }
+                                if let Some(g) = organise::group_menu(ui, &groups, Some(p.group.trim())) {
+                                    many = Some((vec![p.id], g));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.add(egui::Button::new("Delete…").shortcut_text("Del")).clicked() {
+                                    many = Some((vec![p.id], ManyAct::Delete));
+                                    ui.close();
+                                }
+                            })
                         });
                     }
                 });
@@ -1959,16 +1964,14 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(RichText::new("External editor").strong());
                         ui.label("Command ({file} = path; empty = system default):");
-                        ui.add(egui::TextEdit::singleline(&mut s.external_editor).hint_text("code --wait {file}"));
+                        ui.add(egui::TextEdit::singleline(&mut s.external_editor).hint_text("e.g. code --wait {file}"));
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!("Settings and connections: {}", paths.config_dir.display()))
                                 .weak()
                                 .small(),
                         );
-                        ui.label(
-                            RichText::new(format!("Local backups: {}", paths.backups_dir().display())).weak().small(),
-                        );
+                        self.backups.ui(ui, &paths.backups_dir());
                     }
                     SettingsTab::Appearance => {
                         appearance::appearance_ui(ui, s, &self.themes, &self.theme_errors, &mut theme_action);
@@ -1981,6 +1984,9 @@ impl App {
             open = false;
         }
         self.show_settings = open;
+        if !open {
+            self.backups = Default::default();
+        }
         if let Some(a) = theme_action {
             self.theme_action(ctx, a);
         }

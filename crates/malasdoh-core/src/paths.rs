@@ -139,7 +139,16 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let path = real.as_path();
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let write = || {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        // Where you connect, and as whom, is nobody else's business; a file
+        // you have opened to others stays so.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            opts.mode(std::fs::metadata(path).map_or(0o600, |m| m.permissions().mode() & 0o777));
+        }
+        let mut f = opts.open(&tmp)?;
         // On the disk before the old one is gone: a crash or power cut leaves
         // one of the two, not an empty file.
         f.write_all(contents)?;
@@ -163,6 +172,16 @@ pub fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     write_private(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// A panic's message without what it quotes: with older compilers, slicing
+/// text at a wrong place prints the text, which can be a line of someone's
+/// file.
+pub fn without_quotes(message: &str) -> String {
+    match (message.find('`'), message.rfind('`')) {
+        (Some(a), Some(b)) if a < b => format!("{}`…`{}", &message[..a], &message[b + 1..]),
+        _ => message.to_string(),
+    }
 }
 
 /// Create a directory (and parents) readable only by the current user. Backups
@@ -223,4 +242,32 @@ pub fn remove_older_than(dir: &Path, age: std::time::Duration) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod private_tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_report_quotes_nobodys_file() {
+        // As older compilers word it; later ones leave the text out.
+        let message = "byte index 10 is not a char boundary; it is inside 'é' (bytes 9..11) of `password=é`x`hunter2`";
+        let kept = without_quotes(message);
+        assert!(kept.starts_with("byte index 10") && !kept.contains("hunter2") && !kept.contains("password"), "{kept}");
+        assert_eq!(without_quotes("index out of bounds: the len is 3"), "index out of bounds: the len is 3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_private_until_opened_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        write_atomic(&path, b"a").unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, b"b").unwrap();
+        assert_eq!(mode(), 0o644);
+    }
 }

@@ -352,6 +352,7 @@ impl Browser {
                 Some(_) => actions.push(Action::Edit { path: p, sudo: self.root }),
                 None => {}
             },
+            Some(KeyAction::Send) => actions.push(Action::Download(self.sel.selected.clone())),
             Some(KeyAction::Delete) => self.dialog = Dialog::ConfirmDelete(self.sel.selected.clone()),
             Some(KeyAction::Rename(p)) => {
                 self.dialog = Dialog::Rename { name: sftp::file_name(&p).to_string(), from: p };
@@ -551,8 +552,14 @@ impl Browser {
     /// Straight into this computer's folder when that is shown; asks otherwise.
     fn download_button(&self, ui: &mut egui::Ui) -> bool {
         match &self.local_dir {
-            Some(d) => ui.button("Download").on_hover_text(format!("Into {d}, shown for this computer")).clicked(),
-            None => ui.button("Download…").on_hover_text("Asks for a folder on this computer").clicked(),
+            Some(d) => ui
+                .button("Download")
+                .on_hover_text(format!("Into {d}, shown for this computer (Ctrl+Enter in the list)"))
+                .clicked(),
+            None => ui
+                .button("Download…")
+                .on_hover_text("Asks for a folder on this computer (Ctrl+Enter in the list)")
+                .clicked(),
         }
     }
 
@@ -578,7 +585,7 @@ impl Browser {
             if ui.button("Delete…").on_hover_text("Del").clicked() {
                 self.dialog = Dialog::ConfirmDelete(self.sel.selected.clone());
             }
-            ui.menu_button("More ⏷", |ui| self.entry_menu(ui, first, actions));
+            ui.menu_button("More ⏷", |ui| crate::dlg::tall(ui, |ui| self.entry_menu(ui, first, actions)));
             if ui.button("✖").on_hover_text("Select nothing (Esc)").clicked() {
                 self.sel.clear();
             }
@@ -793,10 +800,12 @@ impl Browser {
         );
         let resp = resp.on_hover_text(tooltip);
         self.sel.menu_popup(&resp, &e.path).show(|ui| {
-            if !selected && !self.sel.contains(&e.path) {
-                self.sel.only(&e.path);
-            }
-            self.entry_menu(ui, e, actions);
+            crate::dlg::tall(ui, |ui| {
+                if !selected && !self.sel.contains(&e.path) {
+                    self.sel.only(&e.path);
+                }
+                self.entry_menu(ui, e, actions);
+            })
         });
     }
 

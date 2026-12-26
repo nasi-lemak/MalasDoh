@@ -150,6 +150,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Letters", "Jump to a name"),
             ("Ctrl+A, Esc", "Select all, select none"),
             ("Enter", "Open"),
+            ("Ctrl+Enter", "Copy to the other side: download, or upload"),
             ("F2, Delete", "Rename, delete"),
             ("Ctrl+C", "Copy the paths"),
             ("Ctrl+Shift+N", "New folder"),

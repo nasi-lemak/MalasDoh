@@ -67,6 +67,8 @@ pub enum KeyAction<T> {
     NewFolder,
     /// Ctrl+C: copy what is selected (its paths).
     Copy,
+    /// Ctrl+Enter: copy what is selected to the other side.
+    Send,
     /// Space, when not in the middle of typing a name: tick, pause…
     Toggle,
 }
@@ -265,6 +267,9 @@ impl<T: Clone + PartialEq> Selection<T> {
             if i.events.len() != before && !self.selected.is_empty() {
                 act = Some(KeyAction::Copy);
             }
+            if crate::shortcut::consume(i, Modifiers::COMMAND, Key::Enter) && !self.selected.is_empty() {
+                act = Some(KeyAction::Send);
+            }
             let one = (self.selected.len() == 1).then(|| self.selected[0].clone());
             if i.consume_key(Modifiers::NONE, Key::Enter)
                 && let Some(x) = one.clone()
@@ -317,7 +322,8 @@ impl<T: Clone + PartialEq> Selection<T> {
     }
 
     /// The right-click menu for `item`'s row: opens on a right-click, or at
-    /// the row after Shift+F10. Show it with `.show(...)`.
+    /// the row after Shift+F10. Show it with `.show(...)`, its contents in
+    /// [`crate::dlg::tall`].
     pub fn menu_popup<'a>(&mut self, resp: &'a egui::Response, item: &T) -> egui::Popup<'a> {
         let mut popup = egui::Popup::context_menu(resp);
         if let Some((x, fresh)) = &mut self.menu

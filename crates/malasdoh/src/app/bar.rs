@@ -50,7 +50,8 @@ pub(super) fn identity_bar(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.menu_button("Snippets ⏷", |ui| {
                 let can_type = s.terms.iter().any(|t| t.is_live());
-                if let Some((sn, how)) = snippets::menu(ui, snippet_store, can_type) {
+                let picked = crate::dlg::tall(ui, |ui| snippets::menu(ui, snippet_store, can_type));
+                if let Some((sn, how)) = picked {
                     act = Some(BarAct::Snippet(sn, how));
                 }
             });

@@ -463,7 +463,10 @@ impl LocalBrowser {
                     self.error = Some(format!("Could not share {}: {e}", one.display()));
                 }
                 if !self.sel.selected.is_empty()
-                    && ui.button("Upload ⏵").on_hover_text("Upload the selected items to the server folder").clicked()
+                    && ui
+                        .button("Upload ⏵")
+                        .on_hover_text("Upload the selected items to the server folder (Ctrl+Enter in the list)")
+                        .clicked()
                 {
                     actions.push(LocalAction::Upload(self.sel.selected.clone()));
                 }
@@ -578,6 +581,7 @@ impl LocalBrowser {
                 }
             }
             Some(KeyAction::Rename(p)) => self.start_rename(p),
+            Some(KeyAction::Send) => actions.push(LocalAction::Upload(self.sel.selected.clone())),
             Some(KeyAction::Delete) => self.start_delete(),
             Some(KeyAction::Back) => self.history(false),
             Some(KeyAction::Forward) => self.history(true),
@@ -670,37 +674,40 @@ impl LocalBrowser {
                 let is_dir = e.is_dir;
                 let resp = resp.on_hover_text(format!("{}\n{}", e.path.display(), modified(e.modified)));
                 self.sel.menu_popup(&resp, &path).show(|ui| {
-                    let n = self.sel.selected.len();
-                    if is_dir && n == 1 && ui.button("Open").clicked() {
-                        open_dir = Some(path.clone());
-                        ui.close();
-                    }
-                    if ui.button("Upload").clicked() {
-                        actions.push(LocalAction::Upload(self.sel.selected.clone()));
-                        ui.close();
-                    }
-                    // Phones: hand the file to another app (mail, a viewer…).
-                    if !is_dir && n == 1 && crate::share::available() && ui.button("Share…").clicked() {
-                        if let Err(e) = crate::share::share(&path) {
-                            self.error = Some(format!("Could not share {}: {e}", path.display()));
+                    crate::dlg::tall(ui, |ui| {
+                        let n = self.sel.selected.len();
+                        if is_dir && n == 1 && ui.button("Open").clicked() {
+                            open_dir = Some(path.clone());
+                            ui.close();
                         }
-                        ui.close();
-                    }
-                    if ui.add(egui::Button::new("Copy path").shortcut_text("Ctrl+C")).clicked() {
-                        let paths: Vec<String> = self.sel.selected.iter().map(|p| p.display().to_string()).collect();
-                        ui.ctx().copy_text(paths.join("\n"));
-                        ui.close();
-                    }
-                    if n == 1 && ui.add(egui::Button::new("Rename…").shortcut_text("F2")).clicked() {
-                        self.start_rename(path.clone());
-                        ui.close();
-                    }
-                    ui.separator();
-                    let label = if n > 1 { format!("Delete {n} items…") } else { "Delete…".into() };
-                    if ui.add(egui::Button::new(label).shortcut_text("Del")).clicked() {
-                        self.start_delete();
-                        ui.close();
-                    }
+                        if ui.button("Upload").clicked() {
+                            actions.push(LocalAction::Upload(self.sel.selected.clone()));
+                            ui.close();
+                        }
+                        // Phones: hand the file to another app (mail, a viewer…).
+                        if !is_dir && n == 1 && crate::share::available() && ui.button("Share…").clicked() {
+                            if let Err(e) = crate::share::share(&path) {
+                                self.error = Some(format!("Could not share {}: {e}", path.display()));
+                            }
+                            ui.close();
+                        }
+                        if ui.add(egui::Button::new("Copy path").shortcut_text("Ctrl+C")).clicked() {
+                            let paths: Vec<String> =
+                                self.sel.selected.iter().map(|p| p.display().to_string()).collect();
+                            ui.ctx().copy_text(paths.join("\n"));
+                            ui.close();
+                        }
+                        if n == 1 && ui.add(egui::Button::new("Rename…").shortcut_text("F2")).clicked() {
+                            self.start_rename(path.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                        let label = if n > 1 { format!("Delete {n} items…") } else { "Delete…".into() };
+                        if ui.add(egui::Button::new(label).shortcut_text("Del")).clicked() {
+                            self.start_delete();
+                            ui.close();
+                        }
+                    })
                 });
             }
         });

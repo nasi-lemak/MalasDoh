@@ -51,11 +51,18 @@ pub enum SecretPrompt {
     ProxyPassword { user: String, proxy: String, retry: bool },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SecretAnswer {
     pub secret: String,
     /// Save to the OS keychain once it is known to work.
     pub remember: bool,
+}
+
+/// Without the secret: this may end up in a log.
+impl std::fmt::Debug for SecretAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("SecretAnswer").field("remember", &self.remember).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]

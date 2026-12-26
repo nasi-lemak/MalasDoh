@@ -22,10 +22,9 @@ fn android_main(android: AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("malasdoh"),
     );
-    let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let info = malasdoh_core::paths::without_quotes(&info.to_string());
         log::error!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture());
-        default(info);
     }));
 
     // The app's private storage: removed with the app, unreadable by others.

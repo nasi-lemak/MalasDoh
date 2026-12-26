@@ -163,7 +163,8 @@ remote-editing loop, where they are weakest:
   (or gone there with Ctrl+Shift+E),
   ↑/↓, Home/End and Page Up/Down move (Shift extends), typing a name's first
   letters jumps to it, Enter opens, Delete deletes (after the usual
-  question), F2 renames, Ctrl+C copies the paths, Ctrl+Shift+N makes a
+  question), Ctrl+Enter downloads (or uploads, from your computer's list),
+  F2 renames, Ctrl+C copies the paths, Ctrl+Shift+N makes a
   folder, Backspace or Alt+↑ goes up, Alt+←/→ go back and forward, F5
   refreshes, Ctrl+L and Ctrl+F jump to the path and filter boxes, Shift+F10
   opens the right-click menu and Esc clears. Sort by name, size

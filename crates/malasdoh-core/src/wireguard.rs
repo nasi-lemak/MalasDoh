@@ -44,7 +44,7 @@ const DEFAULT_MTU: usize = 1420;
 // ---------------------------------------------------------------------------
 // Configuration: the usual wg-quick `.conf`
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WgConfig {
     pub private_key: [u8; 32],
     /// This side's addresses in the tunnel.
@@ -55,7 +55,14 @@ pub struct WgConfig {
     pub peers: Vec<WgPeer>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Without the keys: this may end up in a log.
+impl std::fmt::Debug for WgConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("WgConfig").field("addresses", &self.addresses).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct WgPeer {
     pub public_key: [u8; 32],
     pub preshared_key: Option<[u8; 32]>,
@@ -1420,6 +1427,14 @@ PublicKey = TrMvSoP4jYQlY6RIzBgbssQqY3vxI2Pi+y71lOWWXX0=
 Endpoint = 203.0.113.9:51820
 AllowedIPs = 192.168.10.128/25
 ";
+
+    #[test]
+    fn keys_do_not_show_in_logs() {
+        let shown = format!("{:?}", WgConfig::parse(CONF).unwrap());
+        assert!(shown.contains("WgConfig") && !shown.contains("private_key") && !shown.contains("peers"), "{shown}");
+        let answer = crate::ssh::SecretAnswer { secret: "hunter2".into(), remember: true };
+        assert!(!format!("{answer:?}").contains("hunter2"));
+    }
 
     #[test]
     fn parses_wg_quick_configs() {

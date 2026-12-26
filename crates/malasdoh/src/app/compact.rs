@@ -55,7 +55,7 @@ pub(super) fn bar(
             s.compact_view = V::Panes;
         }
         ui.menu_button("…", |ui| {
-            menu(ui, s, shared, settings, snippet_store, last_local_dir, &mut chosen);
+            crate::dlg::tall(ui, |ui| menu(ui, s, shared, settings, snippet_store, last_local_dir, &mut chosen));
         });
     });
     chosen
@@ -134,7 +134,7 @@ fn menu(
     }
     ui.menu_button("☰ Snippets", |ui| {
         let can_type = s.terms.iter().any(|t| t.is_live());
-        if let Some(pick) = snippets::menu(ui, snippet_store, can_type) {
+        if let Some(pick) = crate::dlg::tall(ui, |ui| snippets::menu(ui, snippet_store, can_type)) {
             *chosen = Some(pick);
         }
     });

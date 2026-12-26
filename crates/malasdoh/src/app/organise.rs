@@ -436,8 +436,7 @@ impl App {
         let (secrets, gone) = (self.shared.secrets.clone(), ids.to_vec());
         self.shared.rt.spawn_blocking(move || {
             for id in gone {
-                secrets.delete(&SecretKey::Password(id));
-                secrets.delete(&SecretKey::SudoPassword(id));
+                SecretKey::all_of(id).iter().for_each(|k| secrets.delete(k));
             }
         });
         self.save_profiles();

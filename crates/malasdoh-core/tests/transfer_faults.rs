@@ -210,10 +210,12 @@ async fn a_cancelled_upload_leaves_the_old_file_whole() {
 async fn replacing_many_files_continues_after_a_lost_connection() {
     let Some(mut r) = Rig::new().await else { return };
     let mut files = Vec::new();
+    // The later ones take longer: some are left when it is cut.
+    let new = |i: usize| format!("new {i} ").repeat(if i < 20 { 20_000 } else { 400_000 });
     for i in 0..30 {
         let name = format!("f{i}.bin");
         r.remote(&name, "old");
-        r.local(&name, &format!("new {i} ").repeat(40_000));
+        r.local(&name, &new(i));
         files.push(r.here.path().join(name));
     }
     let mut job = transfer::plan_upload(&files, &r.there, &Default::default()).unwrap();
@@ -229,7 +231,7 @@ async fn replacing_many_files_continues_after_a_lost_connection() {
     assert!(!job.is_finished(), "it was cut");
     for i in 0..30 {
         let now = r.read(&format!("f{i}.bin"));
-        assert!(now == "old" || now.len() == format!("new {i} ").len() * 40_000, "f{i}: {} bytes", now.len());
+        assert!(now == "old" || now == new(i), "f{i}: {} bytes", now.len());
     }
 
     r.conn = r.env.connect().await;

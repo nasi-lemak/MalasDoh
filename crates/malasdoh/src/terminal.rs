@@ -1,12 +1,19 @@
-//! A terminal widget: a vt100 screen drawn with egui, plus keyboard and mouse
-//! handling. It knows nothing about SSH; it produces bytes to send and the
-//! size the remote PTY should be.
+//! A terminal widget: the emulator's screen drawn with egui, plus keyboard
+//! and mouse handling. It knows nothing about SSH; it produces bytes to send
+//! and the size the remote PTY should be.
 
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
+mod draw;
+mod engine;
+mod keys;
+mod osc;
 
-const SCROLLBACK: usize = 10_000;
+use alacritty_terminal::term::TermMode;
+use egui::{Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 
+use self::draw::{Cells, Look};
+use self::engine::{Engine, Pick, Spot};
+use self::keys::{ctrl_byte, key_bytes};
+use self::osc::{AnsiStrip, Osc7};
 use crate::themes::{MouseButton, MouseKind, Theme, encode_mouse, url_at};
 
 /// How the terminal behaves; from the settings, passed each frame.
@@ -17,6 +24,11 @@ pub struct TermOptions {
     pub confirm_paste: bool,
     /// Right click opens a menu, rather than copying or pasting at once.
     pub right_click_menu: bool,
+    /// Ctrl+V pastes, rather than going to the program.
+    pub ctrl_v_pastes: bool,
+    /// Alt (Option on a Mac) makes the program's shortcuts, rather than the
+    /// characters the keyboard has under it.
+    pub alt_is_meta: bool,
     /// A touch screen: a swipe scrolls, a long press selects, and the
     /// on-screen keyboard is asked for while the terminal has focus.
     pub touch: bool,
@@ -28,27 +40,75 @@ pub struct TermOptions {
     pub compact: bool,
 }
 
-/// What the widget wants the session to do after a frame.
 /// The terminal's inner margin, in points.
 const PAD_X: f32 = 6.0;
 const PAD_Y: f32 = 4.0;
 
+/// Undoes what a program that never got to end has switched on: the other
+/// screen, the mouse, bracketed paste, application keys, a hidden cursor,
+/// colours, line drawing, a scroll region.
+const SOFT_RESET: &[u8] =
+    b"\x1b[?1049l\x1b[?1000;1002;1003;1004;1006;2004;1l\x1b>\x1b[?25h\x1b[?7h\x1b[4l\x1b[r\x1b[0m\x1b(B\x0f";
+
+/// What the widget wants the session to do after a frame.
 #[derive(Default)]
 pub struct TerminalOutput {
     pub send: Vec<u8>,
     pub resize: Option<(u16, u16)>,
     /// The user clicked "Log to file" (the session picks the path).
     pub start_log: bool,
+    /// Enter, in a terminal whose shell or connection has ended: once more.
+    pub again: bool,
 }
 
-/// Search through the scrollback. Lines are numbered from the oldest kept.
+/// Search through everything still kept.
 #[derive(Default)]
 struct Search {
     query: String,
-    /// (line, column, length in columns)
-    matches: Vec<(usize, usize, usize)>,
+    /// First and last cell of each.
+    matches: Vec<(Spot, Spot)>,
     current: usize,
     searched: String,
+    /// When it last looked: new output is searched too, now and then.
+    looked: Option<std::time::Instant>,
+    /// Put the keyboard in the box.
+    focus: bool,
+}
+
+/// An on-screen Ctrl or Alt: for the next key, or until tapped again.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+enum Latch {
+    #[default]
+    Off,
+    Once,
+    Locked,
+}
+
+impl Latch {
+    fn tap(&mut self) {
+        *self = match self {
+            Latch::Off => Latch::Once,
+            Latch::Once => Latch::Locked,
+            Latch::Locked => Latch::Off,
+        };
+    }
+
+    fn used(&mut self) {
+        if *self == Latch::Once {
+            *self = Latch::Off;
+        }
+    }
+
+    fn on(self) -> bool {
+        self != Latch::Off
+    }
+}
+
+/// Text waiting for "really paste?".
+struct PendingPaste {
+    text: String,
+    /// It had control characters, which are left out.
+    cleaned: bool,
 }
 
 pub struct Terminal {
@@ -56,18 +116,17 @@ pub struct Terminal {
     /// (the key row comes and goes with the on-screen keyboard), so it keeps
     /// the focus.
     widget_id: egui::Id,
-    parser: vt100::Parser,
+    engine: Engine,
     font_size: f32,
-    /// Selection in screen cells (row, col), anchor and current end.
-    selection: Option<((u16, u16), (u16, u16))>,
     /// Wheel movement not yet turned into whole lines.
     scroll_accum: f32,
     pub exited: Option<String>,
     search: Option<Search>,
     log: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)>,
+    /// Why logging stopped by itself.
+    log_error: Option<String>,
     strip: AnsiStrip,
     osc7: Osc7,
-    osc52: Osc52,
     /// Text a program on the server put on the clipboard (OSC 52).
     copied: Option<String>,
     /// The shell's folder, as last reported with OSC 7.
@@ -75,14 +134,18 @@ pub struct Terminal {
     /// How many reports there have been; the first is where the shell started.
     pub cwd_reports: u64,
     theme: &'static Theme,
-    /// Pasted text with several lines, waiting for "really paste?".
-    pending_paste: Option<String>,
+    pending_paste: Option<PendingPaste>,
     /// The button held down while the program receives the mouse.
     mouse_down: Option<(MouseButton, (u16, u16))>,
     /// Take the keyboard next frame (a new terminal, or one switched to).
     pub take_focus: bool,
-    /// The on-screen Ctrl key was tapped: the next key typed is sent with Ctrl.
-    ctrl_latched: bool,
+    /// The on-screen Ctrl and Alt keys.
+    ctrl: Latch,
+    alt: Latch,
+    /// The on-screen key held down, and when it types again.
+    held: Option<(usize, std::time::Instant)>,
+    /// What an input method is composing.
+    composing: String,
     /// Had the keyboard last frame (on a phone, the rest makes room).
     pub had_focus: bool,
     /// Had the focus when the app went to the background (a phone): takes
@@ -97,22 +160,30 @@ pub struct Terminal {
     touch_selecting: bool,
 }
 
+/// What is pasted, with line ends as `\n` and without control characters: one
+/// could end the program's "this is pasted text" and have the rest typed.
+fn clean_paste(text: &str) -> (String, bool) {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let clean: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let cleaned = clean.len() != text.len();
+    (clean, cleaned)
+}
+
 impl Terminal {
     pub fn new(font_size: f32) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             widget_id: egui::Id::new(("malasdoh-terminal", n)),
-            parser: vt100::Parser::new(24, 80, SCROLLBACK),
+            engine: Engine::new(24, 80),
             font_size,
-            selection: None,
             scroll_accum: 0.0,
             exited: None,
             search: None,
             log: None,
+            log_error: None,
             strip: AnsiStrip::default(),
             osc7: Osc7::default(),
-            osc52: Osc52::default(),
             copied: None,
             cwd: None,
             cwd_reports: 0,
@@ -120,7 +191,10 @@ impl Terminal {
             pending_paste: None,
             mouse_down: None,
             take_focus: false,
-            ctrl_latched: false,
+            ctrl: Latch::Off,
+            alt: Latch::Off,
+            held: None,
+            composing: String::new(),
             had_focus: false,
             refocus: false,
             zoom: 1.0,
@@ -130,47 +204,42 @@ impl Terminal {
     }
 
     /// Process output from the server. Returns bytes to send back: answers to
-    /// cursor-position, status and device-attribute queries, which vt100 does
-    /// not answer itself and some programs wait for.
+    /// questions about the cursor, the terminal and its colours.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        // New output snaps the view back to the bottom, like most terminals,
-        // unless the user is reading search results.
-        if self.parser.screen().scrollback() > 0 && self.search.is_none() {
-            self.parser.screen_mut().set_scrollback(0);
-        }
-        if let Some((_, w)) = &mut self.log {
+        if let Some((path, w)) = &mut self.log {
             use std::io::Write;
             let text = self.strip.strip(bytes);
-            if w.write_all(&text).and_then(|_| w.flush()).is_err() {
+            if let Err(e) = w.write_all(&text).and_then(|_| w.flush()) {
+                self.log_error = Some(format!("Logging stopped: {}: {e}", path.display()));
                 self.log = None;
             }
-        }
-        if let Some(text) = self.osc52.scan(bytes) {
-            self.copied = Some(text);
         }
         let (dir, n) = self.osc7.scan(bytes);
         if let Some(dir) = dir {
             self.cwd = Some(dir);
             self.cwd_reports += n;
         }
-        let mut reply = Vec::new();
-        let mut rest = bytes;
-        // Process up to each query, so the cursor position is the one at the
-        // time the program asked.
-        while let Some((i, len, q)) = find_query(rest) {
-            self.parser.process(&rest[..i + len]);
-            match q {
-                Query::CursorPosition => {
-                    let (r, c) = self.parser.screen().cursor_position();
-                    reply.extend_from_slice(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
-                }
-                Query::Status => reply.extend_from_slice(b"\x1b[0n"),
-                Query::DeviceAttributes => reply.extend_from_slice(b"\x1b[?1;2c"),
-            }
-            rest = &rest[i + len..];
+        let th = self.theme;
+        let fed = self.engine.feed(bytes, |i| {
+            let [r, g, b, _] = draw::indexed(i, th).to_array();
+            alacritty_terminal::vte::ansi::Rgb { r, g, b }
+        });
+        if fed.copied.is_some() {
+            self.copied = fed.copied;
         }
-        self.parser.process(rest);
-        reply
+        fed.reply
+    }
+
+    /// The shell in here has ended, and another starts below what it left.
+    pub fn go_on(&mut self, note: &str) {
+        self.feed(SOFT_RESET);
+        // The last line may hold half a command.
+        self.feed(format!("\r\n\x1b[2m── {note} ──\x1b[0m\r\n").as_bytes());
+        self.engine.go_to_bottom();
+        self.exited = None;
+        self.mouse_down = None;
+        self.cwd = None;
+        self.cwd_reports = 0;
     }
 
     pub fn start_log(&mut self, path: std::path::PathBuf) -> std::io::Result<()> {
@@ -186,6 +255,7 @@ impl Terminal {
         }
         let f = opts.open(&path)?;
         self.log = Some((path, std::io::BufWriter::new(f)));
+        self.log_error = None;
         Ok(())
     }
 
@@ -193,78 +263,39 @@ impl Terminal {
         self.log.as_ref().map(|(p, _)| p.as_path())
     }
 
-    /// All lines: scrollback (oldest first) then the screen. Also returns how
-    /// many of them are scrollback.
-    fn all_lines(&mut self) -> (Vec<String>, usize) {
-        let keep = self.parser.screen().scrollback();
-        let screen = self.parser.screen_mut();
-        screen.set_scrollback(usize::MAX);
-        let total_sb = screen.scrollback();
-        let (rows, cols) = screen.size();
-        let rows = rows as usize;
-        let mut lines = vec![String::new(); total_sb + rows];
-        let mut off = total_sb;
-        loop {
-            screen.set_scrollback(off);
-            for (r, text) in screen.rows(0, cols).enumerate() {
-                lines[total_sb - off + r] = text;
-            }
-            if off == 0 {
-                break;
-            }
-            off = off.saturating_sub(rows);
-        }
-        screen.set_scrollback(keep);
-        (lines, total_sb)
-    }
-
+    /// Look for the query. The newest place is the current one, unless it is
+    /// the same query again: then the one that was.
     fn run_search(&mut self) {
-        let Some(q) = self.search.as_ref().map(|s| s.query.to_lowercase()) else { return };
-        let mut matches = Vec::new();
-        if !q.is_empty() {
-            let (lines, _) = self.all_lines();
-            for (i, l) in lines.iter().enumerate() {
-                let lower = l.to_lowercase();
-                for (byte, _) in lower.match_indices(&q) {
-                    let col = lower[..byte].chars().count();
-                    matches.push((i, col, q.chars().count()));
-                }
-            }
-        }
-        let s = self.search.as_mut().unwrap();
+        let Some(s) = &mut self.search else { return };
+        let again = s.query == s.searched;
+        let was = s.matches.get(s.current).map(|m| m.0).filter(|_| again);
+        s.matches = self.engine.find(&s.query);
         s.searched = s.query.clone();
-        s.current = matches.len().saturating_sub(1);
-        s.matches = matches;
-        self.reveal_current();
+        s.looked = Some(std::time::Instant::now());
+        s.current = match was {
+            Some(at) => s.matches.partition_point(|m| m.0 < at).min(s.matches.len().saturating_sub(1)),
+            None => s.matches.len().saturating_sub(1),
+        };
+        if !again {
+            self.reveal_current();
+        }
     }
 
     /// Scroll so the current match is on screen.
     fn reveal_current(&mut self) {
-        let Some(&(line, _, _)) = self.search.as_ref().and_then(|s| s.matches.get(s.current)) else { return };
-        let screen = self.parser.screen_mut();
-        screen.set_scrollback(usize::MAX);
-        let total_sb = screen.scrollback();
-        let rows = screen.size().0 as usize;
-        // Visible row r shows line total_sb - off + r; put the match mid-screen.
-        let off = (total_sb + rows / 2).saturating_sub(line).min(total_sb);
-        screen.set_scrollback(off);
-    }
-
-    /// Absolute line number of the top visible row.
-    fn top_line(&mut self) -> usize {
-        let screen = self.parser.screen_mut();
-        let off = screen.scrollback();
-        screen.set_scrollback(usize::MAX);
-        let total_sb = screen.scrollback();
-        screen.set_scrollback(off);
-        total_sb - off
+        if let Some(m) = self.search.as_ref().and_then(|s| s.matches.get(s.current)) {
+            self.engine.show(m.0);
+        }
     }
 
     /// Open the search over the scrollback.
     pub fn open_search(&mut self) {
-        if self.search.is_none() {
-            self.search = Some(Search::default());
-        }
+        self.search.get_or_insert_default().focus = true;
+    }
+
+    fn close_search(&mut self) {
+        self.search = None;
+        self.take_focus = true;
     }
 
     /// Start logging to a file (the session picks the file).
@@ -280,60 +311,10 @@ impl Terminal {
         self.font_size = size;
     }
 
-    fn selected_text(&self) -> Option<String> {
-        let ((r1, c1), (r2, c2)) = self.selection?;
-        let (start, end) = if (r1, c1) <= (r2, c2) { ((r1, c1), (r2, c2)) } else { ((r2, c2), (r1, c1)) };
-        if start == end {
-            return None;
-        }
-        let text = self.parser.screen().contents_between(start.0, start.1, end.0, end.1 + 1);
-        Some(text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n"))
-    }
-
-    fn in_selection(&self, row: u16, col: u16) -> bool {
-        let Some(((r1, c1), (r2, c2))) = self.selection else { return false };
-        let (start, end) = if (r1, c1) <= (r2, c2) { ((r1, c1), (r2, c2)) } else { ((r2, c2), (r1, c1)) };
-        start != end && (row, col) >= start && (row, col) <= end
-    }
-
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) {
-        let open_search = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F));
-        if open_search && self.search.is_none() {
-            self.search = Some(Search::default());
-        }
         ui.horizontal(|ui| {
-            if let Some(s) = &mut self.search {
-                ui.label("Find:");
-                let r =
-                    ui.add(egui::TextEdit::singleline(&mut s.query).desired_width(220.0).hint_text("in scrollback"));
-                if open_search {
-                    r.request_focus();
-                }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let (n, cur) = (s.matches.len(), s.current);
-                let stale = s.query != s.searched;
-                if !stale {
-                    ui.label(if n == 0 { "no matches".to_string() } else { format!("{} of {n}", cur + 1) });
-                }
-                let prev = ui.small_button("⬆").on_hover_text("Previous (older)").clicked();
-                let next = ui.small_button("⬇").on_hover_text("Next (newer)").clicked();
-                let close = ui.small_button("✖").clicked() || ui.input(|i| i.key_pressed(Key::Escape) && r.has_focus());
-                if close {
-                    self.search = None;
-                    self.parser.screen_mut().set_scrollback(0);
-                } else if enter && stale {
-                    self.run_search();
-                    r.request_focus();
-                } else if (prev || enter) && n > 0 {
-                    s.current = (cur + n - 1) % n;
-                    self.reveal_current();
-                    if enter {
-                        r.request_focus();
-                    }
-                } else if next && n > 0 {
-                    s.current = (cur + 1) % n;
-                    self.reveal_current();
-                }
+            if self.search.is_some() {
+                self.search_ui(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 match self.log_path() {
@@ -353,41 +334,116 @@ impl Terminal {
                         {
                             out.start_log = true;
                         }
+                        if let Some(e) = &self.log_error {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).truncate(),
+                            );
+                        }
                     }
                 }
                 if self.search.is_none()
                     && ui.small_button("🔍 Find").on_hover_text("Search the scrollback (Ctrl+Shift+F)").clicked()
                 {
-                    self.search = Some(Search::default());
+                    self.open_search();
                 }
             });
         });
     }
 
+    fn search_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = &mut self.search else { return };
+        ui.label("Find:");
+        let r = ui.add(egui::TextEdit::singleline(&mut s.query).desired_width(220.0).hint_text("in scrollback"));
+        if std::mem::take(&mut s.focus) {
+            r.request_focus();
+        }
+        // Escape takes the focus from the box as well, which is how it shows.
+        let here = r.has_focus() || r.lost_focus();
+        let (enter, escape, shift) =
+            ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.modifiers.shift));
+        let (n, cur) = (s.matches.len(), s.current);
+        if !s.searched.is_empty() {
+            let text = if n == 0 { "no matches".to_string() } else { format!("{} of {n}", cur + 1) };
+            ui.label(text);
+        }
+        let prev = ui.small_button("⬆").on_hover_text("Previous (older), Enter").clicked();
+        let next = ui.small_button("⬇").on_hover_text("Next (newer), Shift+Enter").clicked();
+        if ui.small_button("✖").on_hover_text("Close (Esc)").clicked() || (here && escape) {
+            // Not for the program as well.
+            ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            return self.close_search();
+        }
+        // As it is typed, and what has come since.
+        let stale = s.query != s.searched
+            || (self.engine.changed && s.looked.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(300)));
+        let enter = here && enter;
+        if (prev || (enter && !shift)) && n > 0 {
+            s.current = (cur + n - 1) % n;
+            self.reveal_current();
+        } else if (next || enter) && n > 0 {
+            s.current = (cur + 1) % n;
+            self.reveal_current();
+        } else if stale {
+            self.run_search();
+        }
+        if enter {
+            r.request_focus();
+        }
+        if self.engine.changed {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
     /// Keys phone and tablet keyboards do not have, over the terminal.
     fn key_row_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput, compact: bool) {
-        let app_cursor = self.parser.screen().application_cursor();
-        let special = |k: Key| key_bytes(k, Modifiers::NONE, app_cursor).unwrap_or_default();
-        let keys: [(&str, Vec<u8>); 15] = [
-            ("Esc", b"\x1b".to_vec()),
-            ("Tab", b"\t".to_vec()),
-            ("⏴", special(Key::ArrowLeft)),
-            ("⏷", special(Key::ArrowDown)),
-            ("⏶", special(Key::ArrowUp)),
-            ("⏵", special(Key::ArrowRight)),
-            ("|", b"|".to_vec()),
-            ("~", b"~".to_vec()),
-            ("/", b"/".to_vec()),
-            ("-", b"-".to_vec()),
-            (":", b":".to_vec()),
-            ("Home", special(Key::Home)),
-            ("End", special(Key::End)),
-            ("PgUp", special(Key::PageUp)),
-            ("PgDn", special(Key::PageDown)),
+        #[derive(Clone, Copy)]
+        enum K {
+            Key(Key),
+            Char(char),
+        }
+        // Those that repeat while held.
+        const KEYS: [(&str, K, bool); 20] = [
+            ("Esc", K::Key(Key::Escape), false),
+            ("Tab", K::Key(Key::Tab), false),
+            ("⏴", K::Key(Key::ArrowLeft), true),
+            ("⏷", K::Key(Key::ArrowDown), true),
+            ("⏶", K::Key(Key::ArrowUp), true),
+            ("⏵", K::Key(Key::ArrowRight), true),
+            ("|", K::Char('|'), false),
+            ("~", K::Char('~'), false),
+            ("/", K::Char('/'), false),
+            ("-", K::Char('-'), false),
+            (":", K::Char(':'), false),
+            ("Home", K::Key(Key::Home), false),
+            ("End", K::Key(Key::End), false),
+            ("PgUp", K::Key(Key::PageUp), true),
+            ("PgDn", K::Key(Key::PageDown), true),
+            ("Del", K::Key(Key::Delete), true),
+            ("*", K::Char('*'), false),
+            ("&", K::Char('&'), false),
+            ("$", K::Char('$'), false),
+            ("\\", K::Char('\\'), false),
         ];
+        let app_cursor = self.engine.mode().contains(TermMode::APP_CURSOR);
+        let mut mods = Modifiers::NONE;
+        mods.ctrl = self.ctrl.on();
+        mods.alt = self.alt.on();
         let mut tapped = false;
-        let selected = self.selected_text();
+        let selected = self.engine.selected();
         let mut copied = false;
+        let mut held = None;
+        let now = std::time::Instant::now();
+        let mut latch = |ui: &mut egui::Ui, latch: &mut Latch, name: &str| {
+            let text = if *latch == Latch::Locked { format!("{name} 🔒") } else { name.to_string() };
+            let tip = "Goes with the next key; tap twice to keep it on";
+            if ui.selectable_label(latch.on(), text).on_hover_text(tip).clicked() {
+                latch.tap();
+                tapped = true;
+            }
+        };
+        let mut sent = false;
+        let mut pasted = None;
+        let (ctrl, alt, was_held) = (&mut self.ctrl, &mut self.alt, self.held);
         let mut row = |ui: &mut egui::Ui| {
             // Text selected with a long press: copy it.
             if let Some(t) = &selected
@@ -395,21 +451,33 @@ impl Terminal {
             {
                 ui.ctx().copy_text(t.clone());
                 copied = true;
-                tapped = true;
             }
-            for (n, (label, bytes)) in keys.iter().enumerate() {
-                if n == 2
-                    && ui
-                        .selectable_label(self.ctrl_latched, "Ctrl")
-                        .on_hover_text("The next key is sent with Ctrl")
-                        .clicked()
-                {
-                    self.ctrl_latched = !self.ctrl_latched;
-                    tapped = true;
+            for (n, (label, key, repeats)) in KEYS.iter().enumerate() {
+                if n == 2 {
+                    latch(ui, ctrl, "Ctrl");
+                    latch(ui, alt, "Alt");
                 }
-                if ui.button(*label).clicked() {
-                    out.send.extend_from_slice(bytes);
-                    tapped = true;
+                let r = ui.button(*label);
+                let mut type_it = r.clicked();
+                if *repeats && r.is_pointer_button_down_on() && !ui.input(|i| i.pointer.is_decidedly_dragging()) {
+                    // As a real keyboard: a wait, then again and again.
+                    let next = match was_held {
+                        Some((i, at)) if i == n && now >= at => {
+                            type_it = true;
+                            now + std::time::Duration::from_millis(60)
+                        }
+                        Some((i, at)) if i == n => at,
+                        _ => now + std::time::Duration::from_millis(400),
+                    };
+                    held = Some((n, next));
+                    ui.ctx().request_repaint_after(next.saturating_duration_since(now));
+                }
+                if type_it {
+                    match *key {
+                        K::Key(k) => out.send.extend(key_bytes(k, mods, app_cursor).unwrap_or_default()),
+                        K::Char(c) => type_text(&c.to_string(), mods.ctrl, mods.alt, &mut out.send),
+                    }
+                    sent = true;
                 }
             }
             // No Ctrl+V on a phone: paste from the system clipboard.
@@ -417,10 +485,7 @@ impl Terminal {
                 && ui.button("Paste").clicked()
                 && let Some(text) = crate::clipboard::read()
             {
-                // Handled below like a pasted Ctrl+V (asking first for
-                // several lines into a shell).
-                ui.ctx().input_mut(|i| i.events.push(Event::Paste(text)));
-                tapped = true;
+                pasted = Some(text);
             }
         };
         if compact {
@@ -432,10 +497,21 @@ impl Terminal {
         } else {
             ui.horizontal_wrapped(|ui| row(ui));
         }
-        if copied {
-            self.selection = None;
+        self.held = held;
+        if sent {
+            self.ctrl.used();
+            self.alt.used();
         }
-        if tapped {
+        if copied {
+            self.engine.unselect();
+        }
+        let back = tapped || sent || copied || pasted.is_some();
+        if let Some(text) = pasted {
+            // Handled like a pasted Ctrl+V (asking first for several lines
+            // into a shell).
+            ui.ctx().input_mut(|i| i.events.push(Event::Paste(text)));
+        }
+        if back {
             // Keep the keyboard up: the terminal takes the focus back.
             self.take_focus = true;
         }
@@ -443,7 +519,7 @@ impl Terminal {
 
     /// The screen's size: (rows, columns).
     pub fn size(&self) -> (u16, u16) {
-        self.parser.screen().size()
+        self.engine.size()
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, opts: &TermOptions) -> TerminalOutput {
@@ -452,6 +528,9 @@ impl Terminal {
             ui.ctx().copy_text(text);
         }
         self.theme = opts.theme;
+        if let Some(left) = self.engine.held_back() {
+            ui.ctx().request_repaint_after(left);
+        }
         // Pinch (or Ctrl+scroll) over the terminal: bigger or smaller text.
         let area = ui.available_rect_before_wrap();
         let (zoom, over) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos().is_some_and(|p| area.contains(p))));
@@ -460,6 +539,9 @@ impl Terminal {
         }
         if opts.on_screen_keys {
             self.key_row_ui(ui, &mut out, opts.compact);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
+            self.open_search();
         }
         // On a phone, Find and Log are in the session's menu; the search row
         // shows only once opened.
@@ -477,8 +559,8 @@ impl Terminal {
         let pad = Vec2::new(PAD_X, PAD_Y);
         let cols = (((avail.x - 2.0 * pad.x) / cell_w).floor() as u16).clamp(20, 500);
         let rows = (((avail.y - 2.0 * pad.y) / cell_h).floor() as u16).clamp(5, 300);
-        if (rows, cols) != self.parser.screen().size() {
-            self.parser.screen_mut().set_size(rows, cols);
+        if (rows, cols) != self.engine.size() {
+            self.engine.resize(rows, cols);
             out.resize = Some((cols, rows));
         }
 
@@ -486,6 +568,7 @@ impl Terminal {
         let response = ui.interact(outer, self.widget_id, Sense::click_and_drag());
         ui.painter().rect_filled(outer, 0.0, self.theme.bg);
         let rect = Rect::from_min_size(outer.min + pad, outer.size() - 2.0 * pad);
+        let cells = Cells { rect, font, w: cell_w, h: cell_h, rows, cols };
         let id = response.id;
         if response.clicked()
             || response.drag_started()
@@ -498,6 +581,11 @@ impl Terminal {
             ui.ctx().request_repaint();
         }
         let focused = response.has_focus();
+        let mode = self.engine.mode();
+        if focused != self.had_focus && mode.contains(TermMode::FOCUS_IN_OUT) {
+            // Vim looks for changes to its file, tmux tells its programs.
+            out.send.extend_from_slice(if focused { b"\x1b[I" } else { b"\x1b[O" });
+        }
         self.had_focus = focused;
         if focused {
             // Tab, arrows and Escape belong to the remote program, not egui.
@@ -507,58 +595,43 @@ impl Terminal {
                     egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
                 )
             });
-            if opts.touch {
-                // Ask for the on-screen keyboard, as a text field does (with
-                // a hardware keyboard, the system leaves it hidden).
-                let (row, col) = self.parser.screen().cursor_position();
-                let at = rect.min + Vec2::new(f32::from(col) * cell_w, f32::from(row) * cell_h);
-                ui.ctx().output_mut(|o| {
-                    o.ime = Some(egui::output::IMEOutput {
-                        purpose: egui::IMEPurpose::Terminal,
-                        rect: outer,
-                        cursor_rect: Rect::from_min_size(at, Vec2::new(1.0, cell_h)),
-                        should_interrupt_composition: false,
-                    })
-                });
-            }
+            // Input methods (Chinese, Japanese, accents) and, on a touch
+            // screen, the keyboard, as a text field asks for them.
+            let cursor = self.engine.term.grid().cursor.point;
+            let at = cells.place(cursor.line.0.max(0) as u16, cursor.column.0 as u16, 1);
+            ui.ctx().output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Terminal,
+                    rect: outer,
+                    cursor_rect: at,
+                    should_interrupt_composition: false,
+                })
+            });
+        } else {
+            self.composing.clear();
         }
 
-        let to_cell = |p: Pos2| -> (u16, u16) {
-            let col = ((p.x - rect.left()) / cell_w).floor().clamp(0.0, (cols - 1) as f32) as u16;
-            let row = ((p.y - rect.top()) / cell_h).floor().clamp(0.0, (rows - 1) as f32) as u16;
-            (row, col)
-        };
-        // Programs like htop, mc and vim can ask for the mouse; Shift keeps it
-        // for selecting text, as in xterm.
-        let (mode, encoding) = {
-            let s = self.parser.screen();
-            (s.mouse_protocol_mode(), s.mouse_protocol_encoding())
-        };
         let mods = ui.input(|i| i.modifiers);
         // The menu opened with Shift stays once Shift is let go, and the
         // clicks and keys meant for it are not the program's.
         let menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-        let reporting = mode != vt100::MouseProtocolMode::None && !mods.shift && !menu_open;
-        let sgr = encoding == vt100::MouseProtocolEncoding::Sgr;
+        // Programs like htop, mc and vim can ask for the mouse; Shift keeps it
+        // for selecting text, as in xterm.
+        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !mods.shift && !menu_open;
+        let sgr = mode.contains(TermMode::SGR_MOUSE);
 
         // Ctrl+click opens a link.
-        let mut link = None;
-        if mods.command
-            && let Some(p) = response.hover_pos()
-        {
-            let (row, col) = to_cell(p);
-            let line = self.parser.screen().rows(0, cols).nth(row as usize).unwrap_or_default();
-            if let Some((a, b, url)) = url_at(&line, col as usize) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                link = Some((row, a, b, url));
-            }
-        }
+        let link = response.hover_pos().filter(|_| mods.command).and_then(|p| self.link_at(&cells, p));
         let mut handled_click = false;
-        if let Some((_, _, _, url)) = &link
-            && response.clicked()
-        {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-            handled_click = true;
+        if let Some((_, _, _, url)) = &link {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            // The text of a link need not be where it goes.
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id.with("link"), egui::PopupAnchor::Pointer)
+                .show(|ui| ui.label(url));
+            if response.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                handled_click = true;
+            }
         }
 
         // On a touch screen a swipe scrolls (the scrollback, or the program
@@ -572,109 +645,32 @@ impl Terminal {
         if swiping {
             scroll += response.drag_delta().y;
         }
+        let pressed_at = || ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
         if touch && response.secondary_clicked() && !handled_click {
             // A long press selects the word under the finger; dragging on
             // extends the selection.
-            if let Some(p) = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos()) {
-                let (row, col) = to_cell(p);
-                let line: Vec<char> =
-                    self.parser.screen().rows(0, cols).nth(row as usize).unwrap_or_default().chars().collect();
-                let (start, end) = word_at(&line, col as usize);
-                self.selection = Some(((row, start as u16), (row, end as u16)));
+            if let Some(p) = pressed_at() {
+                let (row, col, half) = cells.at(p);
+                self.engine.select(Pick::Word, row, col, half);
                 self.touch_selecting = true;
             }
         } else if touch && self.touch_selecting {
-            if response.dragged()
-                && let (Some(p), Some((anchor, _))) = (response.interact_pointer_pos(), self.selection)
-            {
-                self.selection = Some((anchor, to_cell(p)));
-            }
+            self.drag_selection(ui, &response, &cells);
             if response.drag_stopped() || ui.input(|i| i.pointer.any_released()) {
                 self.touch_selecting = false;
             }
         } else if touch && !reporting {
             if response.clicked() {
-                self.selection = None;
+                self.engine.unselect();
             }
         } else if reporting && focused {
             if !swiping {
-                self.report_mouse(ui, rect, &to_cell, mode, sgr, &mut out);
+                self.report_mouse(ui, &cells, mode, &mut out);
             }
         } else if !handled_click {
-            // From where the button went down, not where the drag was noticed.
-            if response.drag_started()
-                && let Some(p) = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos())
-            {
-                let c = to_cell(p);
-                self.selection = Some((c, c));
-            }
-            if response.dragged()
-                && let (Some(p), Some((anchor, _))) = (response.interact_pointer_pos(), self.selection)
-            {
-                self.selection = Some((anchor, to_cell(p)));
-            }
-            if response.drag_stopped()
-                && opts.copy_on_select
-                && let Some(t) = self.selected_text()
-            {
-                ui.ctx().copy_text(t);
-            }
-            if response.clicked() {
-                self.selection = None;
-            }
-            // Right click copies a selection, or pastes when there is none
-            // (PuTTY style); middle click pastes.
-            if response.secondary_clicked() && !opts.right_click_menu {
-                match self.selected_text() {
-                    Some(t) => {
-                        ui.ctx().copy_text(t);
-                        self.selection = None;
-                    }
-                    None => ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste),
-                }
-            }
-            if response.middle_clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-            }
+            self.select_with_mouse(ui, &response, &cells, opts);
         }
-
-        if scroll != 0.0 && !reporting {
-            self.scroll_accum += scroll;
-            let lines = (self.scroll_accum / cell_h).trunc() as i64;
-            if lines != 0 {
-                self.scroll_accum -= lines as f32 * cell_h;
-                let screen = self.parser.screen_mut();
-                if screen.alternate_screen() {
-                    // Full-screen programs (less, vim) scroll with arrow keys.
-                    let key = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
-                    for _ in 0..lines.unsigned_abs().min(10) {
-                        out.send.extend_from_slice(key);
-                    }
-                } else {
-                    let cur = screen.scrollback() as i64;
-                    screen.set_scrollback((cur + lines).max(0) as usize);
-                }
-            }
-        }
-
-        if scroll != 0.0 && reporting {
-            // One wheel report per notch of a mouse wheel (about three lines
-            // of scrolling), as a real one sends: programs scroll several
-            // lines for each (tmux five, vim three).
-            let notch = 3.0 * cell_h;
-            self.scroll_accum += scroll;
-            let lines = (self.scroll_accum / notch).trunc() as i64;
-            if lines != 0
-                && let Some(p) = response.hover_pos().or(response.interact_pointer_pos())
-            {
-                self.scroll_accum -= lines as f32 * notch;
-                let (r, c) = to_cell(p);
-                let b = if lines > 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
-                for _ in 0..lines.unsigned_abs().min(5) {
-                    out.send.extend(encode_mouse(b, MouseKind::Press, r, c, sgr, false, mods.ctrl));
-                }
-            }
-        }
+        self.scroll_with(scroll, reporting.then_some(sgr), &response, &cells, mods, &mut out);
 
         // The menu, or copying and pasting straight away (Settings).
         // Programs that use the mouse get the click, unless Shift is held.
@@ -696,59 +692,187 @@ impl Terminal {
         let blocked =
             menu_open || ui.ctx().memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ui.ctx());
         if focused && !blocked {
-            self.handle_input(ui, opts.confirm_paste, &mut out);
+            self.handle_input(ui, opts, &mut out);
         }
         self.paste_confirm_ui(ui.ctx(), id, &mut out);
 
-        let top = self.top_line();
-        self.paint(ui, rect, &font, cell_w, cell_h, focused, top);
+        let found = self.search.as_ref();
+        let look = Look {
+            theme: self.theme,
+            focused,
+            found: found.map_or(&[], |s| &s.matches),
+            current: found.map_or(0, |s| s.current),
+            composing: &self.composing,
+        };
+        draw::paint(ui, &self.engine, &cells, &look);
         if focused && !opts.compact {
             // What is typed goes here.
             let line = Stroke::new(1.0, crate::look::sem(ui.ctx()).accent);
             ui.painter().rect_stroke(outer, 0.0, line, egui::StrokeKind::Inside);
         }
         if let Some((row, a, b, _)) = link {
-            let y = rect.top() + (row as f32 + 1.0) * cell_h - 1.0;
-            let x = |c: usize| rect.left() + c as f32 * cell_w;
-            ui.painter().hline(x(a)..=x(b), y, Stroke::new(1.0, self.theme.fg));
+            let r = cells.place(row, a, b - a);
+            ui.painter().hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0, self.theme.fg));
         }
-        if self.parser.screen().scrollback() > 0 {
-            let label = format!("⬆ {} lines", self.parser.screen().scrollback());
-            ui.painter().text(
-                rect.right_top() + Vec2::new(-8.0, 4.0),
-                egui::Align2::RIGHT_TOP,
-                label,
-                FontId::proportional(12.0),
-                self.theme.ansi[3],
-            );
+        let back = self.engine.offset();
+        if back > 0 {
+            let text = egui::RichText::new(format!("⬇ {back} lines back"));
+            let size = Vec2::new(130.0, ui.spacing().interact_size.y);
+            let at = Rect::from_min_size(rect.right_bottom() - size - Vec2::splat(6.0), size);
+            if ui.put(at, egui::Button::new(text)).on_hover_text("Go to the newest output").clicked() {
+                self.engine.go_to_bottom();
+                self.take_focus = true;
+            }
         }
         if let Some(msg) = &self.exited {
-            ui.painter().text(
-                rect.center_bottom() - Vec2::new(0.0, 12.0),
-                egui::Align2::CENTER_BOTTOM,
-                msg,
-                FontId::proportional(14.0),
-                self.theme.ansi[3],
+            let galley = ui.painter().layout_no_wrap(msg.clone(), FontId::proportional(14.0), self.theme.bg);
+            let at = Rect::from_center_size(
+                rect.center_bottom() - Vec2::new(0.0, 14.0),
+                galley.size() + Vec2::new(16.0, 6.0),
             );
+            ui.painter().rect_filled(at, 3.0, self.theme.ansi[3]);
+            ui.painter().galley(at.center() - galley.size() / 2.0, galley, self.theme.bg);
         }
         out
     }
 
-    /// Send mouse presses, releases, drags to the program (wheel is handled
-    /// by the caller).
-    fn report_mouse(
+    /// The link at `p`: its row, its columns there (up to, not with, the
+    /// last), and where it goes.
+    fn link_at(&self, cells: &Cells, p: Pos2) -> Option<(u16, u16, u16, String)> {
+        let (row, col, _) = cells.at(p);
+        let line = self.engine.row(row);
+        // One the program made (ls --hyperlink, gcc), for the web only.
+        if let Some(link) = line[col as usize].hyperlink()
+            && (link.uri().starts_with("https://") || link.uri().starts_with("http://"))
+        {
+            let same = |c: usize| line.get(c).and_then(|c| c.hyperlink()).is_some_and(|l| l.uri() == link.uri());
+            let start = (0..=col as usize).rev().take_while(|c| same(*c)).last()?;
+            let end = (col as usize..line.len()).take_while(|c| same(*c)).last()? + 1;
+            return Some((row, start as u16, end as u16, link.uri().to_string()));
+        }
+        let (text, from) = self.engine.joined(row);
+        let (a, b, url) = url_at(&text, from + col as usize)?;
+        let here = |i: usize| i.saturating_sub(from).min(line.len()) as u16;
+        Some((row, here(a), here(b), url))
+    }
+
+    /// Selecting, copying and pasting with a mouse the program does not use.
+    fn select_with_mouse(&mut self, ui: &egui::Ui, response: &egui::Response, cells: &Cells, opts: &TermOptions) {
+        // From where the button went down, not where the drag was noticed.
+        let origin = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
+        let shift = ui.input(|i| i.modifiers.shift);
+        if let Some(p) = origin {
+            let (row, col, half) = cells.at(p);
+            if response.triple_clicked() {
+                self.engine.select(Pick::Line, row, col, half);
+            } else if response.double_clicked() {
+                self.engine.select(Pick::Word, row, col, half);
+            } else if response.clicked() {
+                if shift && self.engine.term.selection.is_some() {
+                    self.engine.extend(row, col, half);
+                } else {
+                    // The start, should Shift+click follow.
+                    self.engine.select(Pick::Cells, row, col, half);
+                }
+            } else if response.drag_started_by(egui::PointerButton::Primary) {
+                self.engine.select(Pick::Cells, row, col, half);
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            self.drag_selection(ui, response, cells);
+        }
+        let done = response.drag_stopped() || response.double_clicked() || response.triple_clicked();
+        if done
+            && opts.copy_on_select
+            && let Some(t) = self.engine.selected()
+        {
+            ui.ctx().copy_text(t);
+        }
+        // Right click copies a selection, or pastes when there is none
+        // (PuTTY style); middle click pastes.
+        if response.secondary_clicked() && !opts.right_click_menu {
+            match self.engine.selected() {
+                Some(t) => {
+                    ui.ctx().copy_text(t);
+                    self.engine.unselect();
+                }
+                None => ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            }
+        }
+        if response.middle_clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+    }
+
+    /// Extend the selection to the pointer, scrolling when it is past the
+    /// edge.
+    fn drag_selection(&mut self, ui: &egui::Ui, response: &egui::Response, cells: &Cells) {
+        let Some(p) = response.interact_pointer_pos().filter(|_| response.dragged()) else { return };
+        let past = if p.y < cells.rect.top() { cells.rect.top() - p.y } else { (cells.rect.bottom() - p.y).min(0.0) };
+        if past != 0.0 {
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
+            // Faster the further out.
+            self.scroll_accum += past.signum() * dt * cells.h * (10.0 + past.abs());
+            let lines = (self.scroll_accum / cells.h).trunc();
+            self.scroll_accum -= lines * cells.h;
+            self.engine.scroll(lines as i32);
+            ui.ctx().request_repaint();
+        }
+        let (row, col, half) = cells.at(p);
+        self.engine.extend(row, col, half);
+    }
+
+    /// The wheel, or a swipe: `reporting` (and how) when the program has the
+    /// mouse.
+    fn scroll_with(
         &mut self,
-        ui: &egui::Ui,
-        rect: Rect,
-        to_cell: &dyn Fn(Pos2) -> (u16, u16),
-        mode: vt100::MouseProtocolMode,
-        sgr: bool,
+        scroll: f32,
+        reporting: Option<bool>,
+        response: &egui::Response,
+        cells: &Cells,
+        mods: Modifiers,
         out: &mut TerminalOutput,
     ) {
-        use vt100::MouseProtocolMode as M;
+        if scroll == 0.0 {
+            return;
+        }
+        self.scroll_accum += scroll;
+        // One wheel report per notch of a mouse wheel (about three lines of
+        // scrolling), as a real one sends: programs scroll several lines for
+        // each (tmux five, vim three).
+        let step = if reporting.is_some() { 3.0 * cells.h } else { cells.h };
+        let lines = (self.scroll_accum / step).trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        let mode = self.engine.mode();
+        if let Some(sgr) = reporting {
+            let Some(p) = response.hover_pos().or(response.interact_pointer_pos()) else { return };
+            let (r, c, _) = cells.at(p);
+            let b = if lines > 0 { MouseButton::WheelUp } else { MouseButton::WheelDown };
+            for _ in 0..lines.unsigned_abs().min(5) {
+                out.send.extend(encode_mouse(b, MouseKind::Press, r, c, sgr, false, mods.ctrl));
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN) {
+            // Full-screen programs (less, man) scroll with arrow keys.
+            let key = if lines > 0 { Key::ArrowUp } else { Key::ArrowDown };
+            let bytes = key_bytes(key, Modifiers::NONE, mode.contains(TermMode::APP_CURSOR)).unwrap_or_default();
+            for _ in 0..lines.unsigned_abs().min(10) {
+                out.send.extend_from_slice(&bytes);
+            }
+        } else {
+            self.engine.scroll(lines);
+        }
+        self.scroll_accum -= lines as f32 * step;
+    }
+
+    /// Send mouse presses, releases, drags to the program (wheel is handled
+    /// by the caller).
+    fn report_mouse(&mut self, ui: &egui::Ui, cells: &Cells, mode: TermMode, out: &mut TerminalOutput) {
+        let sgr = mode.contains(TermMode::SGR_MOUSE);
         let events = ui.input(|i| i.events.clone());
         // Not clicks on a menu or dialog over the terminal.
-        let ours = |p: Pos2| rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
+        let ours = |p: Pos2| cells.rect.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id());
         for ev in events {
             match ev {
                 Event::PointerButton { pos, button, pressed, modifiers } if !pressed || ours(pos) => {
@@ -758,20 +882,20 @@ impl Terminal {
                         egui::PointerButton::Secondary => MouseButton::Right,
                         _ => continue,
                     };
-                    let (r, c) = to_cell(pos);
+                    let (r, c, _) = cells.at(pos);
                     if pressed {
                         self.mouse_down = Some((b, (r, c)));
                         out.send.extend(encode_mouse(b, MouseKind::Press, r, c, sgr, false, modifiers.ctrl));
-                    } else if self.mouse_down.take().is_some() && mode != M::Press {
+                    } else if self.mouse_down.take().is_some() {
                         out.send.extend(encode_mouse(b, MouseKind::Release, r, c, sgr, false, modifiers.ctrl));
                     }
                 }
-                Event::PointerMoved(pos) if matches!(mode, M::ButtonMotion | M::AnyMotion) => {
+                Event::PointerMoved(pos) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
                     if let Some((b, last)) = self.mouse_down {
-                        let cell = to_cell(pos);
-                        if cell != last {
-                            self.mouse_down = Some((b, cell));
-                            out.send.extend(encode_mouse(b, MouseKind::Drag, cell.0, cell.1, sgr, false, false));
+                        let (r, c, _) = cells.at(pos);
+                        if (r, c) != last {
+                            self.mouse_down = Some((b, (r, c)));
+                            out.send.extend(encode_mouse(b, MouseKind::Drag, r, c, sgr, false, false));
                         }
                     }
                 }
@@ -783,13 +907,13 @@ impl Terminal {
     /// What can be done with the terminal's text. Whether the search box was
     /// opened, which then has the keyboard.
     fn menu_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) -> bool {
-        let selected = self.selected_text();
+        let selected = self.engine.selected();
         let copy = egui::Button::new("Copy").shortcut_text("Ctrl+Shift+C");
         if ui.add_enabled(selected.is_some(), copy).clicked()
             && let Some(t) = selected
         {
             ui.ctx().copy_text(t);
-            self.selection = None;
+            self.engine.unselect();
             ui.close();
         }
         if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+Shift+V")).clicked() {
@@ -803,8 +927,7 @@ impl Terminal {
             ui.close();
         }
         if ui.button("Copy everything").on_hover_text("All the lines still kept, with the scrollback").clicked() {
-            let (lines, _) = self.all_lines();
-            ui.ctx().copy_text(lines.join("\n").trim_end().to_string());
+            ui.ctx().copy_text(self.engine.all_text().trim_end().to_string());
             ui.close();
         }
         if self.log.is_none() && ui.button("Log to a file").clicked() {
@@ -815,17 +938,23 @@ impl Terminal {
     }
 
     fn paste_confirm_ui(&mut self, ctx: &egui::Context, id: egui::Id, out: &mut TerminalOutput) {
-        let Some(text) = &self.pending_paste else { return };
-        let lines: Vec<&str> = text.lines().collect();
+        let Some(p) = &self.pending_paste else { return };
+        let lines: Vec<&str> = p.text.trim_end().lines().collect();
         let mut result = None;
         egui::Modal::new(id.with("paste")).show(ctx, |ui| {
             crate::dlg::fit_modal(ui);
             ui.set_max_width(crate::dlg::at_most(ui, 560.0));
             ui.heading(format!("Paste {} lines?", lines.len()));
             ui.label("In a shell each line runs as a command as soon as it arrives.");
+            if p.cleaned {
+                ui.colored_label(ui.visuals().warn_fg_color, "It had invisible control characters; they are left out.");
+            }
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for l in lines.iter().take(200) {
                     ui.monospace(*l);
+                }
+                if lines.len() > 200 {
+                    ui.weak(format!("and {} more", lines.len() - 200));
                 }
             });
             ui.horizontal(|ui| {
@@ -838,520 +967,149 @@ impl Terminal {
                 }
             });
         });
-        match result {
-            Some(true) => {
-                let t = self.pending_paste.take().unwrap_or_default();
-                out.send.extend_from_slice(t.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+        if let Some(yes) = result {
+            let p = self.pending_paste.take();
+            self.take_focus = true;
+            if let Some(p) = p.filter(|_| yes) {
+                out.send.extend_from_slice(p.text.replace('\n', "\r").as_bytes());
+                self.engine.go_to_bottom();
             }
-            Some(false) => self.pending_paste = None,
-            None => {}
         }
     }
 
-    fn handle_input(&mut self, ui: &egui::Ui, confirm_paste: bool, out: &mut TerminalOutput) {
-        let events = ui.input(|i| i.events.clone());
-        let screen = self.parser.screen();
-        let app_cursor = screen.application_cursor();
-        let bracketed = screen.bracketed_paste();
-        // The on-screen Ctrl applied to a key press: the same key's text,
-        // which follows it, is not typed as well.
-        let mut ctrl_used = false;
+    fn paste(&mut self, text: &str, confirm: bool, out: &mut TerminalOutput) {
+        let (text, cleaned) = clean_paste(text);
+        // Terminals send CR for newlines in pasted text.
+        let typed = text.replace('\n', "\r");
+        // Several lines into a plain shell: ask first. Programs that asked
+        // for bracketed paste (editors, modern shells) get it as text and do
+        // not run it.
+        if self.engine.mode().contains(TermMode::BRACKETED_PASTE) {
+            out.send.extend_from_slice(b"\x1b[200~");
+            out.send.extend_from_slice(typed.as_bytes());
+            out.send.extend_from_slice(b"\x1b[201~");
+        } else if confirm && text.trim_end().contains('\n') {
+            self.pending_paste = Some(PendingPaste { text, cleaned });
+        } else if confirm {
+            // One line copied with its end would run at once, unseen.
+            out.send.extend_from_slice(typed.trim_end_matches('\r').as_bytes());
+        } else {
+            out.send.extend_from_slice(typed.as_bytes());
+        }
+    }
+
+    fn handle_input(&mut self, ui: &egui::Ui, opts: &TermOptions, out: &mut TerminalOutput) {
+        let (events, held) = ui.input(|i| (i.events.clone(), i.modifiers));
+        let mode = self.engine.mode();
+        let app_cursor = mode.contains(TermMode::APP_CURSOR);
+        let already = out.send.len();
+        // The key press a text event belongs to comes before it; when that
+        // was all of it, the text is not typed as well.
+        let mut done = false;
+        // Alt, but not AltGr, which some systems report as Ctrl and Alt.
+        let meta = |m: Modifiers| opts.alt_is_meta && m.alt && !m.ctrl;
         for ev in events {
             match ev {
-                Event::Text(_) if std::mem::take(&mut ctrl_used) => {}
-                Event::Text(t) if std::mem::take(&mut self.ctrl_latched) => {
-                    let mut chars = t.chars();
-                    if let Some(c) = chars.next() {
-                        out.send.push(ctrl_byte(c).unwrap_or(c as u8));
-                    }
-                    out.send.extend_from_slice(chars.as_str().as_bytes());
-                }
-                Event::Key { key, pressed: true, modifiers, .. } if self.ctrl_latched => {
-                    if let Some(bytes) = key_bytes(key, modifiers | Modifiers::CTRL, app_cursor) {
-                        out.send.extend_from_slice(&bytes);
-                        self.ctrl_latched = false;
-                        ctrl_used = true;
+                _ if self.exited.is_some() => {
+                    out.again |= matches!(ev, Event::Key { key: Key::Enter, pressed: true, repeat: false, .. });
+                    if matches!(ev, Event::Copy)
+                        && let Some(t) = self.engine.selected()
+                    {
+                        ui.ctx().copy_text(t);
                     }
                 }
-                Event::Text(t) | Event::Ime(egui::ImeEvent::Commit(t)) => out.send.extend_from_slice(t.as_bytes()),
-                // Several lines into a plain shell: ask first. Programs that
-                // asked for bracketed paste (editors, modern shells) get it
-                // as text and do not run it.
-                Event::Paste(t) if confirm_paste && !bracketed && t.trim_end().contains('\n') => {
-                    self.pending_paste = Some(t);
+                Event::Ime(egui::ImeEvent::Preedit { text, .. }) => self.composing = text,
+                Event::Text(_) if std::mem::take(&mut done) => {}
+                Event::Text(t) | Event::Ime(egui::ImeEvent::Commit(t)) => {
+                    self.composing.clear();
+                    let alt = self.alt.on() || meta(held);
+                    type_text(&t, self.ctrl.on(), alt, &mut out.send);
+                    self.ctrl.used();
+                    self.alt.used();
                 }
                 Event::Paste(t) => {
-                    if bracketed {
-                        out.send.extend_from_slice(b"\x1b[200~");
-                    }
-                    // Terminals send CR for newlines in pasted text.
-                    out.send.extend_from_slice(t.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
-                    if bracketed {
-                        out.send.extend_from_slice(b"\x1b[201~");
+                    if !opts.ctrl_v_pastes && held.command && !held.shift && !cfg!(target_os = "macos") {
+                        out.send.push(0x16);
+                    } else {
+                        self.paste(&t, opts.confirm_paste, out);
                     }
                 }
                 // egui turns Ctrl+C / Ctrl+X into clipboard events; in a terminal
                 // Ctrl+C copies only when something is selected, otherwise it is
                 // an interrupt. Ctrl+X is nano's exit key.
-                Event::Copy => match self.selected_text() {
+                Event::Copy => match self.engine.selected() {
                     Some(t) => {
                         ui.ctx().copy_text(t);
-                        self.selection = None;
+                        self.engine.unselect();
                     }
                     None => out.send.push(0x03),
                 },
                 Event::Cut => out.send.push(0x18),
                 Event::Key { key, pressed: true, modifiers, .. } => {
+                    done = false;
+                    if !self.composing.is_empty() {
+                        continue;
+                    }
                     if modifiers.ctrl && modifiers.shift && key == Key::C {
-                        if let Some(t) = self.selected_text() {
+                        if let Some(t) = self.engine.selected() {
                             ui.ctx().copy_text(t);
                         }
                         continue;
                     }
-                    if let Some(bytes) = key_bytes(key, modifiers, app_cursor) {
+                    if modifiers.shift_only() && !mode.contains(TermMode::ALT_SCREEN) {
+                        let page = i32::from(self.engine.size().0) - 1;
+                        let lines = match key {
+                            Key::PageUp => page,
+                            Key::PageDown => -page,
+                            Key::Home => i32::MAX / 2,
+                            Key::End => i32::MIN / 2,
+                            _ => 0,
+                        };
+                        if lines != 0 {
+                            self.engine.scroll(lines);
+                            continue;
+                        }
+                    }
+                    let mut m = modifiers;
+                    m.ctrl |= self.ctrl.on();
+                    m.alt |= self.alt.on();
+                    let latched = m != modifiers;
+                    if let Some(bytes) = key_bytes(key, m, app_cursor) {
                         out.send.extend_from_slice(&bytes);
+                        self.ctrl.used();
+                        self.alt.used();
+                        // With the on-screen Ctrl, its text still comes.
+                        done = latched && keys::character(key).is_some();
                     }
                 }
                 _ => {}
             }
         }
-        if !out.send.is_empty() {
-            self.selection = None;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn paint(&self, ui: &egui::Ui, rect: Rect, font: &FontId, cell_w: f32, cell_h: f32, focused: bool, top: usize) {
-        let hits: Vec<(usize, usize, usize, bool)> = match &self.search {
-            Some(s) => s.matches.iter().enumerate().map(|(i, &(l, c, n))| (l, c, n, i == s.current)).collect(),
-            None => Vec::new(),
-        };
-        let painter = ui.painter_at(rect);
-        let th = self.theme;
-        painter.rect_filled(rect, 0.0, th.bg);
-        let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
-        for row in 0..rows {
-            let y = rect.top() + row as f32 * cell_h;
-            let mut job = LayoutJob::default();
-            let mut col = 0;
-            while col < cols {
-                let Some(cell) = screen.cell(row, col) else { break };
-                if cell.is_wide_continuation() {
-                    col += 1;
-                    continue;
-                }
-                let (mut fg, mut bg) =
-                    (color(cell.fgcolor(), th, th.fg, cell.bold()), color(cell.bgcolor(), th, th.bg, false));
-                if cell.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if cell.dim() {
-                    fg = fg.gamma_multiply(0.6);
-                }
-                if self.in_selection(row, col) {
-                    bg = th.selection;
-                }
-                let line = top + row as usize;
-                if let Some(&(.., current)) =
-                    hits.iter().find(|&&(l, c, n, _)| l == line && (col as usize) >= c && (col as usize) < c + n)
-                {
-                    // The terminal theme's yellow: strong for the current
-                    // match, faint for the others, text readable on each.
-                    let yellow = th.ansi[3];
-                    if current {
-                        bg = yellow;
-                        fg = th.bg;
-                    } else {
-                        bg = crate::look::mix(th.bg, yellow, 0.4);
-                        fg = th.fg;
-                    }
-                }
-                let text = if cell.has_contents() { cell.contents() } else { " " };
-                let format = TextFormat {
-                    font_id: font.clone(),
-                    color: fg,
-                    background: if bg == th.bg { Color32::TRANSPARENT } else { bg },
-                    italics: cell.italic(),
-                    underline: if cell.underline() { Stroke::new(1.0, fg) } else { Stroke::NONE },
-                    ..Default::default()
-                };
-                job.append(text, 0.0, format);
-                col += if cell.is_wide() { 2 } else { 1 };
-            }
-            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-            painter.galley(Pos2::new(rect.left(), y), galley, th.fg);
-        }
-        if !screen.hide_cursor() && screen.scrollback() == 0 {
-            let (r, c) = screen.cursor_position();
-            let cursor = Rect::from_min_size(
-                Pos2::new(rect.left() + c as f32 * cell_w, rect.top() + r as f32 * cell_h),
-                Vec2::new(cell_w, cell_h),
-            );
-            if focused {
-                painter.rect_filled(cursor, 0.0, th.cursor.gamma_multiply(0.7));
-            } else {
-                painter.rect_stroke(cursor, 0.0, Stroke::new(1.0, th.cursor), egui::StrokeKind::Inside);
-            }
+        if out.send.len() > already {
+            self.engine.unselect();
+            self.engine.go_to_bottom();
         }
     }
 }
 
-fn color(c: vt100::Color, theme: &Theme, default: Color32, bold: bool) -> Color32 {
-    match c {
-        vt100::Color::Default => default,
-        // Bold brightens the first 8 colours, as xterm does.
-        vt100::Color::Idx(i) if i < 8 && bold => theme.ansi[i as usize + 8],
-        vt100::Color::Idx(i) if i < 16 => theme.ansi[i as usize],
-        vt100::Color::Idx(i) if i < 232 => {
-            let i = i - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            Color32::from_rgb(level(i / 36), level((i / 6) % 6), level(i % 6))
-        }
-        vt100::Color::Idx(i) => {
-            let v = 8 + (i - 232) * 10;
-            Color32::from_rgb(v, v, v)
-        }
-        vt100::Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+/// `text` as typed, with Ctrl or Alt held on the screen or the keyboard.
+fn type_text(text: &str, ctrl: bool, alt: bool, out: &mut Vec<u8>) {
+    let mut chars = text.chars();
+    if alt {
+        out.push(0x1b);
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Query {
-    CursorPosition,
-    Status,
-    DeviceAttributes,
-}
-
-/// The first terminal query in `b`: (offset, length, kind).
-fn find_query(b: &[u8]) -> Option<(usize, usize, Query)> {
-    let mut i = 0;
-    while i + 2 < b.len() {
-        if b[i] == 0x1b && b[i + 1] == b'[' {
-            let rest = &b[i + 2..];
-            if rest.starts_with(b"6n") {
-                return Some((i, 4, Query::CursorPosition));
-            }
-            if rest.starts_with(b"5n") {
-                return Some((i, 4, Query::Status));
-            }
-            if rest.starts_with(b"c") {
-                return Some((i, 3, Query::DeviceAttributes));
-            }
-            if rest.starts_with(b"0c") {
-                return Some((i, 4, Query::DeviceAttributes));
-            }
-        }
-        i += 1;
+    if ctrl && let Some(b) = chars.clone().next().and_then(ctrl_byte) {
+        chars.next();
+        out.push(b);
     }
-    None
-}
-
-/// Turns terminal output into plain text for logs: drops escape sequences
-/// and carriage returns. Keeps state so a sequence split across reads is
-/// still removed.
-#[derive(Default)]
-struct AnsiStrip {
-    state: StripState,
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-enum StripState {
-    #[default]
-    Text,
-    Esc,
-    Csi,
-    /// OSC/DCS string, until BEL or ESC \.
-    Str,
-    StrEsc,
-}
-
-impl AnsiStrip {
-    fn strip(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(input.len());
-        for &c in input {
-            self.state = match (self.state, c) {
-                (StripState::Text, 0x1b) => StripState::Esc,
-                (StripState::Text, b'\r') => StripState::Text,
-                (StripState::Text, c) if c == b'\n' || c == b'\t' || c >= 0x20 || c >= 0x80 => {
-                    out.push(c);
-                    StripState::Text
-                }
-                (StripState::Text, _) => StripState::Text,
-                (StripState::Esc, b'[') => StripState::Csi,
-                (StripState::Esc, b']' | b'P' | b'_' | b'^') => StripState::Str,
-                (StripState::Esc, _) => StripState::Text,
-                (StripState::Csi, 0x40..=0x7e) => StripState::Text,
-                (StripState::Csi, _) => StripState::Csi,
-                (StripState::Str, 0x07) => StripState::Text,
-                (StripState::Str, 0x1b) => StripState::StrEsc,
-                (StripState::Str, _) => StripState::Str,
-                (StripState::StrEsc, b'\\') => StripState::Text,
-                (StripState::StrEsc, _) => StripState::Str,
-            };
-        }
-        out
-    }
-}
-
-/// Bytes xterm sends for a key press that does not produce text.
-/// The word (a run of non-blank characters) around column `col`: its first
-/// and last columns. On a blank, just that column.
-fn word_at(line: &[char], col: usize) -> (usize, usize) {
-    let blank = |i: usize| line.get(i).is_none_or(|c| c.is_whitespace());
-    if blank(col) {
-        return (col, col);
-    }
-    let mut start = col;
-    while start > 0 && !blank(start - 1) {
-        start -= 1;
-    }
-    let mut end = col;
-    while !blank(end + 1) {
-        end += 1;
-    }
-    (start, end)
-}
-
-/// The byte Ctrl and `c` make in a terminal (Ctrl+C is 3), for the
-/// on-screen Ctrl key.
-fn ctrl_byte(c: char) -> Option<u8> {
-    match c {
-        'a'..='z' | 'A'..='Z' => Some(c.to_ascii_uppercase() as u8 & 0x1f),
-        '@' | ' ' | '2' => Some(0),
-        '[' | '3' => Some(0x1b),
-        '\\' | '4' => Some(0x1c),
-        ']' | '5' => Some(0x1d),
-        '^' | '6' => Some(0x1e),
-        '_' | '-' | '7' => Some(0x1f),
-        '?' | '8' => Some(0x7f),
-        _ => None,
-    }
-}
-
-pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
-    let csi_mod = |code: &str, final_: char| -> Vec<u8> {
-        // Modifier parameter: 1 + shift + 2*alt + 4*ctrl.
-        let p = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
-        if p == 1 {
-            format!("\x1b[{code}{final_}")
-        } else {
-            format!("\x1b[{};{p}{final_}", if code.is_empty() { "1" } else { code })
-        }
-        .into_bytes()
-    };
-    let arrow = |c: char| -> Vec<u8> {
-        if m.any() && !m.command_only() {
-            csi_mod("", c)
-        } else if app_cursor {
-            format!("\x1bO{c}").into_bytes()
-        } else {
-            format!("\x1b[{c}").into_bytes()
-        }
-    };
-    let tilde = |n: u8| -> Vec<u8> {
-        let p = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
-        if p == 1 { format!("\x1b[{n}~") } else { format!("\x1b[{n};{p}~") }.into_bytes()
-    };
-    let bytes = match key {
-        Key::Enter => b"\r".to_vec(),
-        Key::Backspace if m.ctrl => vec![0x08],
-        Key::Backspace => vec![0x7f],
-        Key::Tab if m.shift => b"\x1b[Z".to_vec(),
-        Key::Tab => b"\t".to_vec(),
-        Key::Escape => b"\x1b".to_vec(),
-        Key::ArrowUp => arrow('A'),
-        Key::ArrowDown => arrow('B'),
-        Key::ArrowRight => arrow('C'),
-        Key::ArrowLeft => arrow('D'),
-        Key::Home => arrow('H'),
-        Key::End => arrow('F'),
-        Key::Insert => tilde(2),
-        Key::Delete => tilde(3),
-        Key::PageUp => tilde(5),
-        Key::PageDown => tilde(6),
-        Key::F1 => b"\x1bOP".to_vec(),
-        Key::F2 => b"\x1bOQ".to_vec(),
-        Key::F3 => b"\x1bOR".to_vec(),
-        Key::F4 => b"\x1bOS".to_vec(),
-        Key::F5 => tilde(15),
-        Key::F6 => tilde(17),
-        Key::F7 => tilde(18),
-        Key::F8 => tilde(19),
-        Key::F9 => tilde(20),
-        Key::F10 => tilde(21),
-        Key::F11 => tilde(23),
-        Key::F12 => tilde(24),
-        _ if m.ctrl && !m.shift => {
-            let name = key.name();
-            let c = name.chars().next()?;
-            if name.len() == 1 && c.is_ascii_alphabetic() {
-                let code = (c.to_ascii_lowercase() as u8) & 0x1f;
-                if m.alt { vec![0x1b, code] } else { vec![code] }
-            } else {
-                match key {
-                    Key::Space => vec![0],
-                    Key::OpenBracket => vec![0x1b],
-                    Key::Backslash => vec![0x1c],
-                    Key::CloseBracket => vec![0x1d],
-                    Key::Slash => vec![0x1f],
-                    _ => return None,
-                }
-            }
-        }
-        _ => return None,
-    };
-    Some(bytes)
-}
-
-/// Finds one kind of OSC sequence (`start`, then up to BEL or ESC \\) in
-/// output that comes in chunks: one split between chunks is kept for the
-/// next. Gives each one's contents.
-struct OscScan {
-    start: &'static [u8],
-    /// Longer sequences are dropped.
-    max: usize,
-    /// An unfinished sequence from the previous chunk.
-    pending: Vec<u8>,
-}
-
-impl OscScan {
-    const fn new(start: &'static [u8], max: usize) -> Self {
-        Self { start, max, pending: Vec::new() }
-    }
-
-    fn scan(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut buf = std::mem::take(&mut self.pending);
-        buf.extend_from_slice(bytes);
-        let mut found = Vec::new();
-        let mut pos = 0;
-        while let Some(i) = find(&buf[pos..], self.start) {
-            let start = pos + i + self.start.len();
-            let end = buf[start..].iter().position(|&b| b == 0x07 || b == 0x1b);
-            match end {
-                Some(e) if buf[start + e] == 0x07 || buf.get(start + e + 1) == Some(&b'\\') => {
-                    found.push(buf[start..start + e].to_vec());
-                    pos = start + e + 1;
-                }
-                // ESC at the very end: the backslash may be in the next chunk.
-                Some(e) if start + e + 1 == buf.len() => {
-                    self.keep(&buf[pos + i..]);
-                    return found;
-                }
-                Some(e) => pos = start + e,
-                None => {
-                    self.keep(&buf[pos + i..]);
-                    return found;
-                }
-            }
-        }
-        // A chunk can end part-way through the introducer itself.
-        for n in (1..self.start.len()).rev() {
-            if buf.ends_with(&self.start[..n]) {
-                self.keep(&buf[buf.len() - n..]);
-                break;
-            }
-        }
-        found
-    }
-
-    fn keep(&mut self, b: &[u8]) {
-        if b.len() <= self.max {
-            self.pending = b.to_vec();
-        }
-    }
-}
-
-/// Finds `ESC ] 7 ; file://host/path`, the way shells report their folder.
-struct Osc7(OscScan);
-
-impl Default for Osc7 {
-    fn default() -> Self {
-        Self(OscScan::new(b"\x1b]7;", 4096))
-    }
-}
-
-impl Osc7 {
-    /// The last folder reported in `bytes`, if any, and how many reports
-    /// there were.
-    fn scan(&mut self, bytes: &[u8]) -> (Option<String>, u64) {
-        let dirs: Vec<String> = self.0.scan(bytes).iter().filter_map(|u| osc7_path(u)).collect();
-        (dirs.last().cloned(), dirs.len() as u64)
-    }
-}
-
-/// Finds `ESC ] 52 ; c ; base64`: a program on the server (tmux, after
-/// selecting with the mouse; vim, with a plugin) putting text on the
-/// clipboard. Only setting it: asking what is on the clipboard (`?`) is
-/// never answered.
-struct Osc52(OscScan);
-
-impl Default for Osc52 {
-    fn default() -> Self {
-        // About a megabyte of text.
-        Self(OscScan::new(b"\x1b]52;", 1 << 20))
-    }
-}
-
-impl Osc52 {
-    /// The last text put on the clipboard in `bytes`.
-    fn scan(&mut self, bytes: &[u8]) -> Option<String> {
-        use base64::Engine as _;
-        self.0.scan(bytes).iter().rev().find_map(|seq| {
-            let at = seq.iter().position(|&b| b == b';')?;
-            let data = &seq[at + 1..];
-            if data == b"?" {
-                return None;
-            }
-            let text = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-            Some(String::from_utf8_lossy(&text).into_owned())
-        })
-    }
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
-/// `file://host/some%20dir` → `/some dir`.
-fn osc7_path(url: &[u8]) -> Option<String> {
-    let url = std::str::from_utf8(url).ok()?;
-    let rest = url.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
-    let mut out = Vec::with_capacity(path.len());
-    let b = path.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && let Some(v) = b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())
-        {
-            out.push(v);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
+    out.extend_from_slice(chars.as_str().as_bytes());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn osc52_puts_text_on_the_clipboard() {
-        let mut o = Osc52::default();
-        // "hello" from tmux, ended by BEL, then by ESC \.
-        assert_eq!(o.scan(b"x\x1b]52;c;aGVsbG8=\x07y").as_deref(), Some("hello"));
-        assert_eq!(o.scan(b"\x1b]52;;aGk=\x1b\\").as_deref(), Some("hi"));
-        // Split across chunks.
-        assert_eq!(o.scan(b"\x1b]52;c;aGVs"), None);
-        assert_eq!(o.scan(b"bG8=\x07").as_deref(), Some("hello"));
-        // Asking what is on the clipboard is never answered; junk is ignored.
-        assert_eq!(o.scan(b"\x1b]52;c;?\x07"), None);
-        assert_eq!(o.scan(b"\x1b]52;c;not base64!\x07"), None);
-    }
+    const NONE: Modifiers = Modifiers::NONE;
 
     #[test]
     fn terminal_copies_what_the_server_sends() {
@@ -1361,110 +1119,16 @@ mod tests {
     }
 
     #[test]
-    fn osc7_folder_reports() {
-        let mut o = Osc7::default();
-        let mut last = |b: &[u8]| o.scan(b).0;
-        assert_eq!(last(b"ls\r\n\x1b]7;file://web-1/var/www\x07$ "), Some("/var/www".into()));
-        assert_eq!(last(b"\x1b]7;file://h/a%20b\x1b\\"), Some("/a b".into()), "ST terminator, percent-encoding");
-        // Split across chunks, including inside the introducer and the ST.
-        assert_eq!(last(b"out\x1b]"), None);
-        assert_eq!(last(b"7;file://h/et"), None);
-        assert_eq!(last(b"c\x1b"), None);
-        assert_eq!(last(b"\\more"), Some("/etc".into()));
-        assert_eq!(last(b"\x1b]7;http://x/y\x07"), None);
-        // The last of several wins and all are counted; other OSCs are ignored.
-        assert_eq!(o.scan(b"\x1b]0;title\x07\x1b]7;file://h/a\x07\x1b]7;file://h/b\x07"), (Some("/b".into()), 2));
-    }
-
-    const NONE: Modifiers = Modifiers::NONE;
-    const CTRL: Modifiers = Modifiers::CTRL;
-
-    #[test]
-    fn long_press_selects_a_word() {
-        let line: Vec<char> = "ls -la /var/log  done".chars().collect();
-        assert_eq!(super::word_at(&line, 9), (7, 14));
-        assert_eq!(super::word_at(&line, 0), (0, 1));
-        assert_eq!(super::word_at(&line, 15), (15, 15));
-        assert_eq!(super::word_at(&line, 30), (30, 30));
-    }
-
-    #[test]
-    fn on_screen_ctrl() {
-        assert_eq!(super::ctrl_byte('c'), Some(3));
-        assert_eq!(super::ctrl_byte('D'), Some(4));
-        assert_eq!(super::ctrl_byte('['), Some(0x1b));
-        assert_eq!(super::ctrl_byte('é'), None);
-    }
-
-    #[test]
-    fn control_keys() {
-        assert_eq!(key_bytes(Key::C, CTRL, false), Some(vec![3]));
-        assert_eq!(key_bytes(Key::D, CTRL, false), Some(vec![4]));
-        assert_eq!(key_bytes(Key::OpenBracket, CTRL, false), Some(vec![0x1b]));
-        // Plain letters come through as text events, not keys.
-        assert_eq!(key_bytes(Key::C, NONE, false), None);
-    }
-
-    #[test]
-    fn cursor_keys_follow_application_mode() {
-        assert_eq!(key_bytes(Key::ArrowUp, NONE, false), Some(b"\x1b[A".to_vec()));
-        assert_eq!(key_bytes(Key::ArrowUp, NONE, true), Some(b"\x1bOA".to_vec()));
-        assert_eq!(key_bytes(Key::ArrowRight, CTRL, false), Some(b"\x1b[1;5C".to_vec()));
-    }
-
-    #[test]
-    fn editing_keys() {
-        assert_eq!(key_bytes(Key::Enter, NONE, false), Some(b"\r".to_vec()));
-        assert_eq!(key_bytes(Key::Backspace, NONE, false), Some(vec![0x7f]));
-        assert_eq!(key_bytes(Key::Delete, NONE, false), Some(b"\x1b[3~".to_vec()));
-        assert_eq!(key_bytes(Key::F5, NONE, false), Some(b"\x1b[15~".to_vec()));
-        assert_eq!(key_bytes(Key::Tab, Modifiers::SHIFT, false), Some(b"\x1b[Z".to_vec()));
-    }
-
-    #[test]
-    fn colours() {
-        let t = &crate::themes::THEMES[0];
-        assert_eq!(color(vt100::Color::Idx(1), t, t.fg, false), t.ansi[1]);
-        assert_eq!(color(vt100::Color::Idx(1), t, t.fg, true), t.ansi[9]);
-        assert_eq!(color(vt100::Color::Idx(16), t, t.fg, false), Color32::from_rgb(0, 0, 0));
-        assert_eq!(color(vt100::Color::Idx(231), t, t.fg, false), Color32::from_rgb(255, 255, 255));
-        assert_eq!(color(vt100::Color::Rgb(1, 2, 3), t, t.fg, false), Color32::from_rgb(1, 2, 3));
-    }
-
-    #[test]
-    fn answers_cursor_position_queries() {
+    fn a_new_shell_goes_on_below_the_old_one() {
         let mut t = Terminal::new(14.0);
-        assert_eq!(t.feed(b"abc\x1b[6n"), b"\x1b[1;4R");
-        assert_eq!(t.feed(b"\r\nx\x1b[6ny\x1b[c"), b"\x1b[2;2R\x1b[?1;2c");
-        assert!(t.feed(b"plain").is_empty());
-    }
-
-    #[test]
-    fn strips_escapes_for_logs() {
-        let mut s = AnsiStrip::default();
-        assert_eq!(s.strip(b"\x1b[1;32mgreen\x1b[0m ok\r\n"), b"green ok\n");
-        assert_eq!(s.strip(b"\x1b]0;title\x07after"), b"after");
-        // A sequence split across two reads.
-        assert_eq!(s.strip(b"a\x1b[3"), b"a");
-        assert_eq!(s.strip(b"1mb"), b"b");
-    }
-
-    #[test]
-    fn search_finds_lines_in_scrollback() {
-        let mut t = Terminal::new(14.0);
-        for i in 0..100 {
-            t.feed(format!("line {i}\r\n").as_bytes());
-        }
-        t.search = Some(Search { query: "line 7".into(), ..Default::default() });
-        t.run_search();
-        let s = t.search.as_ref().unwrap();
-        // "line 7" and "line 70".."line 79".
-        assert_eq!(s.matches.len(), 11);
-        assert_eq!(s.matches[0], (7, 0, 6));
-        // The newest match is selected and scrolled into view.
-        let line = s.matches[s.current].0;
-        let top = t.top_line();
-        assert!(line >= top && line < top + 24, "line {line} not in view from {top}");
+        t.feed(b"make: *** [all] Error 2\r\n\x1b[?1049h\x1b[?1002h\x1b[?2004h\x1b[?25lvim");
+        t.exited = Some("Session ended".into());
+        t.go_on("reconnected 12:00");
+        assert!(!t.engine.mode().intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE | TermMode::BRACKETED_PASTE));
+        assert!(t.engine.mode().contains(TermMode::SHOW_CURSOR) && t.exited.is_none());
+        let text = t.engine.all_text();
+        assert!(text.starts_with("make: *** [all] Error 2"), "{text}");
+        assert!(text.contains("── reconnected 12:00 ──"), "{text}");
     }
 
     /// What a frame of the terminal did.
@@ -1474,6 +1138,7 @@ mod tests {
         /// It asked for the clipboard, to paste it.
         asked_to_paste: bool,
         menu: bool,
+        again: bool,
     }
 
     /// A terminal that has run a frame and has the keyboard.
@@ -1509,14 +1174,19 @@ mod tests {
                 theme: &crate::themes::THEMES[0],
                 copy_on_select: false,
                 confirm_paste: true,
+                ctrl_v_pastes: true,
+                alt_is_meta: true,
                 right_click_menu: self.menu,
                 touch: false,
                 on_screen_keys: false,
                 compact: false,
             };
+            let mut again = false;
             let mut sent = Vec::new();
             let mut full = self.ctx.run_ui(input, |ui| {
-                sent.extend(self.term.ui(ui, &opts).send);
+                let out = self.term.ui(ui, &opts);
+                sent.extend(out.send);
+                again |= out.again;
                 if self.window {
                     egui::Window::new("Over it").fixed_pos(AT - Vec2::splat(60.0)).show(ui.ctx(), |ui| {
                         ui.set_min_size(Vec2::splat(200.0));
@@ -1536,6 +1206,7 @@ mod tests {
                 asked_to_paste: (full.viewport_output.values())
                     .any(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste)),
                 menu: egui::Popup::is_any_open(&self.ctx),
+                again,
             }
         }
 
@@ -1580,10 +1251,10 @@ mod tests {
     #[test]
     fn right_click_opens_the_menu() {
         let mut r = Rig::new(true, b"hello world");
-        r.term.selection = Some(((0, 0), (0, 4)));
+        select_hello(&mut r);
         let f = r.right_click(NONE);
         assert!(f.menu && !f.asked_to_paste && f.copied.is_empty() && f.sent.is_empty());
-        assert_eq!(r.term.selected_text().as_deref(), Some("hello"), "still there, for Copy");
+        assert_eq!(r.term.engine.selected().as_deref(), Some("hello"), "still there, for Copy");
         // Escape closes it, and is not typed as well.
         let esc = crate::testui::key(Key::Escape, NONE);
         let f = r.frame(vec![esc], NONE);
@@ -1594,7 +1265,7 @@ mod tests {
     #[test]
     fn the_menu_gives_the_keyboard_back() {
         let mut r = Rig::new(true, b"hello world");
-        r.term.selection = Some(((0, 0), (0, 4)));
+        select_hello(&mut r);
         r.right_click(NONE);
         let f = r.choose(0.0);
         assert_eq!(f.copied, ["hello"]);
@@ -1618,7 +1289,7 @@ mod tests {
         let mut r = Rig::new(false, b"hello world");
         let f = r.right_click(NONE);
         assert!(f.asked_to_paste && !f.menu && f.copied.is_empty());
-        r.term.selection = Some(((0, 0), (0, 4)));
+        select_hello(&mut r);
         let f = r.right_click(NONE);
         assert_eq!(f.copied, ["hello"]);
         assert!(!f.asked_to_paste && !f.menu);
@@ -1637,7 +1308,7 @@ mod tests {
             // What the window system answers with.
             let f = r.frame(vec![Event::Paste("rm a\nrm b\n".into())], NONE);
             assert!(f.sent.is_empty(), "menu: {menu}");
-            assert_eq!(r.term.pending_paste.as_deref(), Some("rm a\nrm b\n"), "menu: {menu}");
+            assert_eq!(r.term.pending_paste.as_ref().map(|p| p.text.as_str()), Some("rm a\nrm b\n"), "menu: {menu}");
             // Not answered by Enter, and nothing typed meanwhile gets through.
             let enter = crate::testui::key(Key::Enter, NONE);
             r.frame(vec![], NONE);
@@ -1707,11 +1378,133 @@ mod tests {
         assert!(!r.click(egui::PointerButton::Primary, AT, NONE).sent.is_empty());
     }
 
+    /// "hello" in the first line.
+    fn select_hello(r: &mut Rig) {
+        r.term.engine.select(Pick::Word, 0, 1, false);
+        assert_eq!(r.term.engine.selected().as_deref(), Some("hello"));
+    }
+
+    /// A key as the window system reports it, with its text if it has one.
+    fn press(key: Key, modifiers: Modifiers, text: Option<&str>) -> Vec<Event> {
+        let mut v = vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }];
+        v.extend(text.map(|t| Event::Text(t.into())));
+        v
+    }
+
+    /// Escape with the search box open closes it (it used to hang the app).
     #[test]
-    fn selection_text() {
-        let mut t = Terminal::new(14.0);
-        t.feed(b"hello world\r\nsecond line");
-        t.selection = Some(((0, 6), (1, 5)));
-        assert_eq!(t.selected_text().as_deref(), Some("world\nsecond"));
+    fn escape_closes_the_search_and_gives_the_keyboard_back() {
+        let mut r = Rig::new(true, b"one two one");
+        r.term.open_search();
+        r.frame(vec![], NONE);
+        assert!(r.frame(vec![Event::Text("one".into())], NONE).sent.is_empty());
+        r.frame(vec![], NONE);
+        assert_eq!(r.term.search.as_ref().unwrap().matches.len(), 2);
+        // More comes, and is found too.
+        r.term.feed(b"\r\none");
+        std::thread::sleep(std::time::Duration::from_millis(310));
+        r.frame(vec![], NONE);
+        assert_eq!(r.term.search.as_ref().unwrap().matches.len(), 3);
+        let sent = r.frame(press(Key::Escape, NONE, None), NONE).sent;
+        assert!(r.term.search.is_none() && sent.is_empty());
+        r.frame(vec![], NONE);
+        assert_eq!(r.frame(vec![Event::Text("x".into())], NONE).sent, b"x");
+    }
+
+    /// Text that tries to end the paste, and run what follows, cannot.
+    #[test]
+    fn pasted_control_characters_are_left_out() {
+        let evil = "echo safe\x1b[201~\necho INJECTED\n\u{9b}201~\x03";
+        let mut r = Rig::new(true, b"\x1b[?2004h$ ");
+        let f = r.frame(vec![Event::Paste(evil.into())], NONE);
+        assert_eq!(f.sent, b"\x1b[200~echo safe[201~\recho INJECTED\r201~\x1b[201~");
+        let mut r = Rig::new(true, b"$ ");
+        assert!(r.frame(vec![Event::Paste(evil.into())], NONE).sent.is_empty());
+        assert!(r.term.pending_paste.as_ref().unwrap().cleaned);
+        // A line copied with its end waits for Enter; so does an old Mac's.
+        let mut r = Rig::new(true, b"$ ");
+        assert_eq!(r.frame(vec![Event::Paste("rm -r x\n".into())], NONE).sent, b"rm -r x");
+        assert!(r.frame(vec![Event::Paste("a\rb".into())], NONE).sent.is_empty());
+    }
+
+    #[test]
+    fn enter_in_an_ended_terminal_starts_again() {
+        let mut r = Rig::new(true, b"$ ");
+        r.term.exited = Some("Connection lost".into());
+        assert!(!r.frame(press(Key::A, NONE, Some("a")), NONE).again);
+        let f = r.frame(press(Key::Enter, NONE, None), NONE);
+        assert!(f.again && f.sent.is_empty());
+    }
+
+    #[test]
+    fn alt_is_meta() {
+        let mut r = Rig::new(true, b"$ ");
+        assert_eq!(r.frame(press(Key::B, Modifiers::ALT, Some("b")), Modifiers::ALT).sent, b"\x1bb");
+        assert_eq!(r.frame(press(Key::Backspace, Modifiers::ALT, None), Modifiers::ALT).sent, b"\x1b\x7f");
+        // AltGr, as Windows has it.
+        let altgr = Modifiers::ALT | Modifiers::CTRL;
+        assert_eq!(r.frame(vec![Event::Text("@".into())], altgr).sent, b"@");
+    }
+
+    #[test]
+    fn on_screen_modifiers() {
+        let mut r = Rig::new(true, b"$ ");
+        r.term.ctrl.tap();
+        // Typed by an input method, as phones do.
+        let commit = |t: &str| vec![Event::Ime(egui::ImeEvent::Commit(t.into()))];
+        assert_eq!(r.frame(commit("c"), NONE).sent, [3]);
+        assert_eq!(r.frame(commit("c"), NONE).sent, b"c", "once");
+        // By a key and its text: one byte.
+        r.term.ctrl.tap();
+        assert_eq!(r.frame(press(Key::D, NONE, Some("d")), NONE).sent, [4]);
+        // Tapped twice, it stays.
+        r.term.ctrl.tap();
+        r.term.ctrl.tap();
+        assert_eq!(r.frame(commit("n"), NONE).sent, [14]);
+        assert_eq!(r.frame(commit("n"), NONE).sent, [14]);
+        r.term.ctrl.tap();
+        r.term.alt.tap();
+        assert_eq!(r.frame(commit("."), NONE).sent, b"\x1b.");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_programs_and_the_scrollback() {
+        let wheel = |r: &mut Rig| {
+            let ev = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: Vec2::new(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: NONE,
+            };
+            let mut sent = r.frame(vec![ev], NONE).sent;
+            for _ in 0..20 {
+                sent.extend(r.frame(vec![], NONE).sent);
+            }
+            sent
+        };
+        // less: the other screen, and application cursor keys.
+        let sent = wheel(&mut Rig::new(true, b"\x1b[?1049h\x1b[?1h"));
+        assert!(sent.starts_with(b"\x1bOA"), "{:?}", String::from_utf8_lossy(&sent));
+        let mut r = Rig::new(true, "line\r\n".repeat(200).as_bytes());
+        assert!(wheel(&mut r).is_empty());
+        let back = r.term.engine.offset();
+        assert!(back > 0);
+        // It stays there while more arrives, and typing goes to the end.
+        r.term.feed(b"more\r\n");
+        r.frame(vec![], NONE);
+        assert_eq!(r.term.engine.offset(), back + 1);
+        r.frame(vec![Event::Text("x".into())], NONE);
+        assert_eq!(r.term.engine.offset(), 0);
+    }
+
+    #[test]
+    fn double_click_selects_a_word() {
+        let mut r = Rig::new(true, "a word here\r\n".repeat(40).as_bytes());
+        let at = AT - Vec2::new(250.0, 0.0);
+        r.click(egui::PointerButton::Primary, at, NONE);
+        r.click(egui::PointerButton::Primary, at, NONE);
+        assert_eq!(r.term.engine.selected().as_deref(), Some("word"));
+        r.click(egui::PointerButton::Primary, at, NONE);
+        assert_eq!(r.term.engine.selected().as_deref().map(str::trim_end), Some("a word here"));
     }
 }

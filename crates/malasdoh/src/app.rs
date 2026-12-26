@@ -134,6 +134,8 @@ pub struct App {
     last_written: String,
     last_persist: Instant,
     last_draft_save: Instant,
+    /// [`Self::tick`] was called for this frame.
+    ticked: bool,
     /// A connection was opened in this run; before that, the saved session
     /// is left alone so quitting at the start screen does not lose it.
     touched: bool,
@@ -383,8 +385,8 @@ impl App {
         let settings = Settings::load(&paths, &mut unreadable);
         let (themes, theme_errors) = crate::look::load_all(&paths.themes_dir());
         crate::look::apply(egui_ctx, &themes, &look_choice(&settings));
-        egui_ctx.set_fonts(bundled_fonts());
-        let font_error = apply_fonts(egui_ctx, &settings.mono_font_file).err();
+        egui_ctx.set_fonts(crate::fonts::bundled());
+        let font_error = crate::fonts::apply(egui_ctx, &settings.mono_font_file).err();
         let toast = font_error.map(|e| (format!("Could not use the terminal font: {e}"), true, Instant::now()));
         let profiles = ProfileStore::load(&paths.profiles_file(), &mut unreadable);
         let snippets_path = paths.config_dir.join("snippets.toml");
@@ -477,6 +479,7 @@ impl App {
             last_written: String::new(),
             last_persist: Instant::now(),
             last_draft_save: Instant::now(),
+            ticked: false,
             touched: false,
         };
         let mut last = LastSession::load(&app.shared.paths.config_dir.join("session.toml"));
@@ -612,8 +615,16 @@ impl App {
         }
     }
 
-    fn drain_events(&mut self) {
-        while let Ok(ev) = self.rx.try_recv() {
+    /// Take in what came from the servers, for a few milliseconds at most:
+    /// the window keeps up with keys and clicks however much a program prints.
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        let start = Instant::now();
+        loop {
+            if start.elapsed() > Duration::from_millis(8) {
+                ctx.request_repaint();
+                break;
+            }
+            let Ok(ev) = self.rx.try_recv() else { break };
             let ev = match ev {
                 AppEvent { kind: EventKind::Compare(m), .. } => {
                     self.compares.handle(m);
@@ -1102,12 +1113,10 @@ impl App {
         let shared = self.shared.clone();
         let settings = self.settings.clone();
         let s = &mut self.sessions[idx];
-        s.check_alive();
         // Files picked for an upload (on phones, the picker answers later).
         if crate::dialogs::ready(crate::session::UPLOAD_ID) {
             s.browser_action(crate::browser::Action::UploadPick, &shared, &settings);
         }
-        s.poll_external(&shared, &settings);
 
         if self.state_ui(ui, idx) {
             return;
@@ -1911,6 +1920,12 @@ impl App {
                                 "copies the selection, or pastes, at once (PuTTY style)",
                             );
                         });
+                        #[cfg(not(target_os = "macos"))]
+                        ui.checkbox(&mut s.ctrl_v_pastes, "Ctrl+V pastes")
+                            .on_hover_text("Off: it goes to the program (Vim, Emacs). Ctrl+Shift+V always pastes.");
+                        let alt = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+                        ui.checkbox(&mut s.alt_is_meta, format!("{alt} with a key is a shortcut of the program"))
+                            .on_hover_text("Such as Alt+B and Alt+F in a shell. Off: it types the character the keyboard has there.");
                         ui.label(
                             RichText::new(
                                 "Middle click pastes; Ctrl+click opens a link. Programs that use the mouse get \
@@ -1950,7 +1965,7 @@ impl App {
         if self.settings != before {
             crate::look::apply(ctx, &self.themes, &look_choice(&self.settings));
             if self.settings.mono_font_file != before.mono_font_file
-                && let Err(e) = apply_fonts(ctx, &self.settings.mono_font_file)
+                && let Err(e) = crate::fonts::apply(ctx, &self.settings.mono_font_file)
             {
                 self.notify(format!("Could not use that font: {e}"), true);
             }
@@ -2127,42 +2142,15 @@ fn question_key(q: &Question) -> String {
     }
 }
 
-/// The bundled fonts. Ordinary text falls back to the monospace one, which
-/// alone has arrows and status dots: they would show as empty boxes.
-pub(crate) fn bundled_fonts() -> egui::FontDefinitions {
-    let mut fonts = egui::FontDefinitions::default();
-    let mono = fonts.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
-    let text = fonts.families.entry(egui::FontFamily::Proportional).or_default();
-    for f in mono {
-        if !text.contains(&f) {
-            text.push(f);
-        }
-    }
-    fonts
-}
-
-/// Use `file` as the monospace font (terminal, editor), or the built-in one.
-fn apply_fonts(ctx: &egui::Context, file: &str) -> Result<(), String> {
-    let mut fonts = bundled_fonts();
-    if !file.trim().is_empty() {
-        let path = malasdoh_core::paths::expand_tilde(file.trim());
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // egui would only fail later, on first use; check it parses now.
-        if bytes.len() < 12 || !matches!(&bytes[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf") {
-            return Err(format!("{} is not a TrueType or OpenType font", path.display()));
-        }
-        fonts.font_data.insert("user-mono".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        // First choice; the built-in fonts stay as fallbacks for missing glyphs.
-        fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "user-mono".into());
-    }
-    ctx.set_fonts(fonts);
-    Ok(())
-}
-
 #[cfg(feature = "desktop")]
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown();
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+        self.ticked = true;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2343,13 +2331,9 @@ impl App {
 
     /// One frame of the whole window, drawn into `ui` (the window's root).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
-        self.drain_events();
         let ctx = ui.ctx().clone();
-
-        // Closing the window with unsaved edits or something running asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.pending() != (Vec::new(), Vec::new()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_quit = true;
+        if !std::mem::take(&mut self.ticked) {
+            self.tick(&ctx);
         }
 
         let typed = |e: &egui::Event| matches!(e, egui::Event::Text(_) | egui::Event::Key { pressed: true, .. });
@@ -2469,14 +2453,40 @@ impl App {
                 s.focus_active();
             }
         }
+    }
 
+    /// What goes on whether or not the window can be seen: the servers'
+    /// answers, connections that drop, files saved in external editors,
+    /// drafts of unsaved edits.
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.drain_events(ctx);
+
+        // Closing the window with unsaved edits or something running asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && self.pending() != (Vec::new(), Vec::new()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.confirm_quit = true;
+        }
+
+        let shared = self.shared.clone();
+        for s in &mut self.sessions {
+            s.check_alive();
+            if let Some(say) = s.poll_external(self.active == Some(s.id), &shared, &self.settings) {
+                self.toast = Some((format!("{}: {say}", s.profile.display_name()), false, Instant::now()));
+            }
+        }
+        let again: Vec<_> =
+            self.sessions.iter_mut().filter_map(|s| std::mem::take(&mut s.reconnect).then_some(s.id)).collect();
+        for id in again {
+            self.reconnect(id);
+        }
         if self.last_persist.elapsed() > Duration::from_secs(5) {
             self.persist_session();
         }
         if self.last_draft_save.elapsed() > Duration::from_secs(3) {
             self.last_draft_save = Instant::now();
             for s in &mut self.sessions {
-                s.autosave_drafts(&self.shared);
+                s.autosave_drafts(&shared);
             }
         }
 

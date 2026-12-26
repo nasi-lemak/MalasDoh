@@ -46,7 +46,7 @@ anyhow.workspace = true
 tokio.workspace = true
 eframe = { workspace = true, optional = true }
 egui.workspace = true
-vt100.workspace = true
+alacritty_terminal.workspace = true
 base64.workspace = true
 rfd = { workspace = true, optional = true }
 tracing.workspace = true

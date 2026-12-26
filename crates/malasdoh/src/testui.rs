@@ -40,7 +40,7 @@ fn every_sign_has_a_glyph() {
     let mut files = Vec::new();
     sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
     let ctx = egui::Context::default();
-    ctx.set_fonts(crate::app::bundled_fonts());
+    ctx.set_fonts(crate::fonts::bundled());
     frame(&ctx, Vec::new(), |_| {});
     // Not `has_glyph`: it is wrong about the face that has the replacement sign.
     let has = |family| -> std::collections::BTreeSet<char> {

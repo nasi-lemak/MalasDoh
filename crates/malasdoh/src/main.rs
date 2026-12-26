@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use malasdoh::app;
+use malasdoh::instance::{self, Start};
 
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
@@ -15,6 +16,14 @@ fn main() -> eframe::Result<()> {
         Ok(p) => p,
         Err(e) => {
             fatal(&format!("MalasDoh cannot start: {e:#}"));
+            std::process::exit(1);
+        }
+    };
+    let mut instance = match instance::start(&paths.data_dir) {
+        Start::First(i) => i,
+        Start::Second { shown: true } => return Ok(()),
+        Start::Second { shown: false } => {
+            fatal("MalasDoh is already running, and did not answer. Close it first.");
             std::process::exit(1);
         }
     };
@@ -37,6 +46,14 @@ fn main() -> eframe::Result<()> {
         "MalasDoh",
         options,
         Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            instance.listen(move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            });
+            // For as long as the program runs.
+            std::mem::forget(instance);
             let mut app = app::App::new(cc, paths);
             // Touch-screen sizes, for a touch-screen laptop or tablet.
             if std::env::var_os("MALASDOH_TOUCH").is_some_and(|v| v != "0") {

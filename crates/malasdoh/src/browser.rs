@@ -720,6 +720,7 @@ impl Browser {
         }
         let name_color =
             if e.is_dir_like() || selected { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+        crate::fonts::need_all(ui.ctx(), &e.name);
         let name_rect = egui::Rect::from_x_y_ranges(x.name, rect.y_range());
         ui.painter_at(name_rect).text(
             egui::pos2(inner.left(), inner.center().y),

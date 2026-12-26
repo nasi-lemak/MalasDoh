@@ -12,9 +12,12 @@ mod diffview;
 mod dlg;
 mod editor;
 mod find_ui;
+mod fonts;
 mod forwards;
 mod highlight;
 mod identity;
+#[cfg(feature = "desktop")]
+pub mod instance;
 mod journal_ui;
 mod keys_ui;
 mod listsel;

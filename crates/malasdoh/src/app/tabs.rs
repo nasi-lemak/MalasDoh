@@ -171,7 +171,7 @@ impl App {
 
     /// Connect a tab again, as the connection is set up now: it may have been
     /// edited since.
-    fn reconnect(&mut self, id: SessionId) {
+    pub(super) fn reconnect(&mut self, id: SessionId) {
         let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return };
         if let Ok(chain) = self.profiles.chain(s.profile.id) {
             s.set_chain(chain);

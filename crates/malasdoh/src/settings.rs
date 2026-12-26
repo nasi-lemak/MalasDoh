@@ -40,6 +40,10 @@ pub struct Settings {
     pub copy_on_select: bool,
     /// Ask before pasting several lines into a shell.
     pub confirm_paste: bool,
+    /// Ctrl+V pastes in a terminal. Off: it goes to the program.
+    pub ctrl_v_pastes: bool,
+    /// Alt (Option) makes a program's shortcuts, rather than characters.
+    pub alt_is_meta: bool,
     /// Right click in a terminal opens a menu. Off: it copies the selection,
     /// or pastes, at once (PuTTY style), which is all it did before 0.2: a
     /// file that does not say is from then, and keeps that.
@@ -85,6 +89,9 @@ impl Default for Settings {
             mono_font_file: String::new(),
             copy_on_select: false,
             confirm_paste: true,
+            ctrl_v_pastes: true,
+            // Option types characters on a Mac: @ and [ on some keyboards.
+            alt_is_meta: !cfg!(target_os = "macos"),
             right_click_menu: true,
             validation_rules: builtin_rules(),
             builtin_rules_seen: builtin_rules().into_iter().map(|r| r.name).collect(),

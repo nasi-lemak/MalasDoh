@@ -272,6 +272,10 @@ pub struct Editor {
     pub wrap: bool,
     /// Edits made in an external editor arrive here; true once uploaded.
     pub external: Option<std::path::PathBuf>,
+    /// Length of the text last looked through for writing that needs a font.
+    fonts_for: usize,
+    /// What was last taken from the external editor.
+    pub external_text: Option<String>,
     /// The config check that applies to this file, and whether to run it.
     pub check: Option<ValidationRule>,
     pub check_enabled: bool,
@@ -333,6 +337,8 @@ impl Editor {
             moved: false,
             wrap: true,
             external: None,
+            external_text: None,
+            fonts_for: 0,
             find: Find::default(),
             goto: None,
             indent,
@@ -599,6 +605,10 @@ impl Editor {
         };
         let area = egui::ScrollArea::both().auto_shrink([false, false]).id_salt(("editor", self.id));
         let go_to = self.scroll_to_line.take();
+        if self.fonts_for != self.text.len() {
+            self.fonts_for = self.text.len();
+            crate::fonts::need_all(ui.ctx(), &self.text);
+        }
         let marks = self.line_marks();
         // As tall as the pane, so the text area reaches its bottom.
         let fill_h = (ui.available_height() - 4.0).max(row_h * 10.0);

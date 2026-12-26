@@ -1017,7 +1017,9 @@ pub enum ShellEvent {
 /// An interactive shell with a PTY.
 pub struct Shell {
     writer: ChannelWriteHalf<client::Msg>,
-    pub events: mpsc::UnboundedReceiver<ShellEvent>,
+    /// Bounded: a program that prints faster than anyone reads is made to
+    /// wait, by way of SSH's own flow control.
+    pub events: mpsc::Receiver<ShellEvent>,
 }
 
 impl Shell {
@@ -1132,13 +1134,13 @@ impl Connection {
         ch.request_pty(true, "xterm-256color", cols, rows, 0, 0, &[]).await?;
         ch.request_shell(true).await?;
         let (mut read, writer) = ch.split();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(32);
         tokio::spawn(async move {
             let mut status = None;
             while let Some(msg) = read.wait().await {
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        if tx.send(ShellEvent::Output(data.to_vec())).is_err() {
+                        if tx.send(ShellEvent::Output(data.to_vec())).await.is_err() {
                             return;
                         }
                         notify();
@@ -1148,7 +1150,7 @@ impl Connection {
                     _ => {}
                 }
             }
-            let _ = tx.send(ShellEvent::Exited(status));
+            let _ = tx.send(ShellEvent::Exited(status)).await;
             notify();
         });
         Ok(Shell { writer, events: rx })

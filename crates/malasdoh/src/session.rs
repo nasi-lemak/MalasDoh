@@ -143,6 +143,9 @@ pub enum SessionMsg {
     ShellOutput {
         term: u64,
         data: Vec<u8>,
+        /// Room for more in the terminal's share of what may wait for the
+        /// screen: given back when this is dropped.
+        room: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     ShellExited {
         term: u64,
@@ -325,6 +328,8 @@ pub struct TermPane {
     /// terminal: it keeps running on the server when the connection drops,
     /// and the tab goes back to it on reconnect.
     pub lasting: Option<String>,
+    /// The shell itself ended (`exit`), not the connection.
+    ended: bool,
     /// Typed into since it opened.
     pub used: bool,
     /// "Terminal 2": stays the same when others close.
@@ -367,7 +372,10 @@ struct ExternalEdit {
     local: PathBuf,
     session: EditSession,
     access: Access,
-    mtime: Option<SystemTime>,
+    /// Size and time of the version last taken, and of the one last seen: an
+    /// editor may still be writing it.
+    taken: Option<(u64, SystemTime)>,
+    seen: Option<(u64, SystemTime)>,
     /// The connection goes to another server since.
     moved: bool,
 }
@@ -384,6 +392,10 @@ pub enum CompactView {
     /// This device's files.
     Local,
 }
+
+/// How much of a terminal's output may wait to be shown, in bytes; the program
+/// waits after that. Little enough for Ctrl+C to be seen to work.
+const OUTPUT_WAITING: usize = 512 * 1024;
 
 /// The upload's file dialog, whose answer may come later (phones).
 pub const UPLOAD_ID: &str = "upload";
@@ -414,6 +426,8 @@ pub struct Session {
     queued_lasting: Vec<Option<String>>,
     /// Connecting again after a drop (not a disconnect on purpose).
     after_drop: bool,
+    /// Asked for in a terminal: the app connects again.
+    pub reconnect: bool,
     /// Offer lasting terminals: ordinary ones just ended with a drop.
     pub offer_lasting: bool,
     /// The lasting-terminal choices changed; the app saves them to the
@@ -518,6 +532,7 @@ impl Session {
             multiplexer_asked: false,
             queued_lasting: Vec::new(),
             after_drop: false,
+            reconnect: false,
             offer_lasting: false,
             lasting_choice_changed: false,
             editors: Vec::new(),
@@ -631,7 +646,12 @@ impl Session {
 
     /// Open files with changes that are not on the server.
     pub fn unsaved(&self) -> Vec<String> {
-        self.editors.iter().filter(|e| e.is_modified()).map(|e| e.session.path.clone()).collect()
+        let here = self.editors.iter().filter(|e| e.is_modified()).map(|e| &e.session.path);
+        // Saved in an external editor this moment, and not taken yet.
+        let there = self.externals.iter().filter(|x| stamp_of(&x.local).is_some_and(|s| Some(s) != x.taken));
+        let mut all: Vec<String> = here.chain(there.map(|x| &x.session.path)).cloned().collect();
+        all.dedup();
+        all
     }
 
     pub fn has_unsaved(&self) -> bool {
@@ -783,6 +803,7 @@ impl Session {
         self.forget_sudo();
         for t in &mut self.terms {
             t.tx = None;
+            t.term.exited.get_or_insert_with(|| "Disconnected. Enter connects again.".into());
         }
         self.forwards.on_disconnected();
         self.state = ConnState::Disconnected;
@@ -864,8 +885,20 @@ impl Session {
         let mut term = Terminal::new(settings.terminal_font_size);
         term.take_focus = true;
         let number = (1..).find(|n| self.terms.iter().all(|t| t.number != *n)).unwrap_or(1);
-        self.terms.push(TermPane { id, term, tx: Some(tx), lasting, used: false, number, name: None });
+        self.terms.push(TermPane { id, term, tx: Some(tx), lasting, ended: false, used: false, number, name: None });
         self.active = Some(Pane::Term(id));
+    }
+
+    /// Another shell in terminal `id`, below what the last one left.
+    fn shell_again(&mut self, id: u64, shared: &Shared) {
+        let tx = self.start_shell(id, None, true, None, shared);
+        let Some(t) = self.terms.iter_mut().find(|t| t.id == id) else { return };
+        let (rows, cols) = t.term.size();
+        if let Some(tx) = &tx {
+            let _ = tx.send(ShellCmd::Resize(cols, rows));
+        }
+        t.tx = tx;
+        t.term.go_on("a new shell");
     }
 
     /// Open a shell for terminal `id`, or go back into its lasting session.
@@ -910,10 +943,39 @@ impl Session {
                     return;
                 }
             };
+            // What was read and waits for room, and since when.
+            let room = Arc::new(tokio::sync::Semaphore::new(OUTPUT_WAITING));
+            let mut waiting: Option<(Vec<u8>, tokio::time::Instant)> = None;
+            // Nothing is drawn (a phone app in the background): do not hold
+            // up the connection for that.
+            let mut unwatched = false;
             loop {
+                let size = waiting.as_ref().map_or(0, |(d, _)| d.len().min(OUTPUT_WAITING)) as u32;
+                let until = waiting.as_ref().map(|(_, since)| {
+                    if unwatched { *since } else { *since + std::time::Duration::from_secs(2) }
+                });
+                let output = |data, room| events.session(session, SessionMsg::ShellOutput { term: id, data, room });
                 tokio::select! {
-                    ev = shell.events.recv() => match ev {
-                        Some(ShellEvent::Output(data)) => events.session(session, SessionMsg::ShellOutput { term: id, data }),
+                    biased;
+                    cmd = rx.recv() => match cmd {
+                        Some(ShellCmd::Input(b)) => { let _ = shell.send(&b).await; }
+                        Some(ShellCmd::Resize(c, r)) => { let _ = shell.resize(c as u32, r as u32).await; }
+                        None => { let _ = shell.writer().close().await; return; }
+                    },
+                    permit = room.clone().acquire_many_owned(size), if waiting.is_some() => {
+                        unwatched = false;
+                        if let Some((data, _)) = waiting.take() {
+                            output(data, permit.ok());
+                        }
+                    }
+                    _ = tokio::time::sleep_until(until.unwrap_or_else(tokio::time::Instant::now)), if until.is_some() => {
+                        unwatched = true;
+                        if let Some((data, _)) = waiting.take() {
+                            output(data, None);
+                        }
+                    }
+                    ev = shell.events.recv(), if waiting.is_none() => match ev {
+                        Some(ShellEvent::Output(data)) => waiting = Some((data, tokio::time::Instant::now())),
                         Some(ShellEvent::Exited(status)) => {
                             events.session(session, SessionMsg::ShellExited { term: id, status });
                             return;
@@ -922,11 +984,6 @@ impl Session {
                             events.session(session, SessionMsg::ShellExited { term: id, status: None });
                             return;
                         }
-                    },
-                    cmd = rx.recv() => match cmd {
-                        Some(ShellCmd::Input(b)) => { let _ = shell.send(&b).await; }
-                        Some(ShellCmd::Resize(c, r)) => { let _ = shell.resize(c as u32, r as u32).await; }
-                        None => { let _ = shell.writer().close().await; return; }
                     },
                 }
             }
@@ -1104,16 +1161,18 @@ impl Session {
                     Err(e) => self.browser.error = Some(format!("SFTP is not available: {e}")),
                 }
                 // Lasting terminals go back into their session on the server;
-                // other terminals from before a reconnect are gone. Open one if
-                // there are none.
-                let back: Vec<(u64, String)> = self
-                    .terms
-                    .iter()
-                    .filter(|t| t.tx.is_none())
-                    .filter_map(|t| t.lasting.clone().map(|n| (t.id, n)))
-                    .collect();
-                for (id, name) in back {
-                    let tx = self.start_shell(id, Some(&name), false, None, shared);
+                // in the others a new shell starts below what is there. Those
+                // that had ended by themselves are gone.
+                let ended: Vec<u64> = self.terms.iter().filter(|t| t.tx.is_none() && t.ended).map(|t| t.id).collect();
+                self.terms.retain(|t| !ended.contains(&t.id));
+                let back: Vec<(u64, Option<String>)> =
+                    self.terms.iter().filter(|t| t.tx.is_none()).map(|t| (t.id, t.lasting.clone())).collect();
+                let anew = back.iter().any(|(_, lasting)| lasting.is_none());
+                let clock = time::OffsetDateTime::now_utc()
+                    .format(&time::macros::format_description!("[hour]:[minute] UTC"))
+                    .unwrap_or_default();
+                for (id, lasting) in back {
+                    let tx = self.start_shell(id, lasting.as_deref(), lasting.is_none(), None, shared);
                     if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
                         // The new shell starts at 80x24; the tab keeps its
                         // size, so tell it (tmux then redraws to fit).
@@ -1122,15 +1181,16 @@ impl Session {
                             let _ = tx.send(ShellCmd::Resize(cols, rows));
                         }
                         t.tx = tx;
-                        t.term.exited = None;
+                        match lasting {
+                            Some(_) => t.term.exited = None,
+                            None => t.term.go_on(&format!("connected again at {clock}, in a new shell")),
+                        }
                     }
                 }
-                let old: Vec<u64> = self.terms.iter().filter(|t| t.tx.is_none()).map(|t| t.id).collect();
-                self.terms.retain(|t| !old.contains(&t.id));
                 // Ordinary terminals just ended with a dropped connection:
                 // offer lasting ones, once per connection.
                 if std::mem::take(&mut self.after_drop)
-                    && !old.is_empty()
+                    && anew
                     && !self.profile.lasting_terminals
                     && !self.profile.lasting_offered
                     && self.multiplexer != Some(Multiplexer::Missing)
@@ -1150,7 +1210,7 @@ impl Session {
                         }
                     }
                 }
-                if self.active.is_none() || matches!(self.active, Some(Pane::Term(id)) if old.contains(&id)) {
+                if self.active.is_none() || matches!(self.active, Some(Pane::Term(id)) if ended.contains(&id)) {
                     self.active = self.terms.first().map(|t| Pane::Term(t.id));
                 }
                 // Saves the lost connection cut short: see what the server has.
@@ -1196,7 +1256,7 @@ impl Session {
                 }
                 self.state = ConnState::Failed { error, forgettable_key };
             }
-            SessionMsg::ShellOutput { term, data } => {
+            SessionMsg::ShellOutput { term, data, room: _room } => {
                 let mut follow = None;
                 if let Some(t) = self.terms.iter_mut().find(|t| t.id == term) {
                     let before = t.term.cwd.clone();
@@ -1243,13 +1303,12 @@ impl Session {
                     // nothing to go back to.
                     if status.is_some() {
                         t.lasting = None;
+                        t.ended = true;
                     }
                     t.term.exited = Some(match (status, &t.lasting) {
-                        (Some(s), _) => format!("Shell exited with status {s}"),
-                        (None, Some(_)) => "Connection lost. This terminal is still running on the server; \
-                                            Reconnect to go back to it."
-                            .into(),
-                        (None, None) => "Shell closed".into(),
+                        (Some(0), _) => "The shell has ended. Enter starts another.".into(),
+                        (Some(s), _) => format!("The shell has ended (status {s}). Enter starts another."),
+                        (None, _) => lost(t.lasting.is_some()).into(),
                     });
                 }
                 if self.conn.as_ref().is_some_and(|c| c.is_closed()) {
@@ -1519,7 +1578,7 @@ impl Session {
                 self.refresh(shared);
             }
             SessionMsg::ExternalReady { session, local, access } => {
-                let mtime = std::fs::metadata(&local).and_then(|m| m.modified()).ok();
+                let taken = stamp_of(&local);
                 if let Err(e) = launch_editor(&settings.external_editor, &local) {
                     self.notify(format!("Could not start the external editor: {e}"), true);
                 } else {
@@ -1529,7 +1588,7 @@ impl Session {
                     );
                 }
                 self.externals.retain(|x| x.session.path != session.path);
-                self.externals.push(ExternalEdit { local, session, access, mtime, moved: false });
+                self.externals.push(ExternalEdit { local, session, access, taken, seen: taken, moved: false });
             }
             SessionMsg::SudoReady { password, warning, then } => match password {
                 Ok(password) => {
@@ -2414,33 +2473,39 @@ impl Session {
     }
 
     /// Notice saves made in an external editor (checked about once a second).
-    pub fn poll_external(&mut self, shared: &Shared, settings: &Settings) {
-        if self.last_external_check.elapsed().as_millis() < 800 || self.externals.is_empty() {
-            return;
+    /// Files open in an external editor that were saved there. `shown`: this
+    /// server's tab is in front. Returns what to say when it is not.
+    pub fn poll_external(&mut self, shown: bool, shared: &Shared, settings: &Settings) -> Option<String> {
+        if self.last_external_check.elapsed().as_millis() < 500 || self.externals.is_empty() {
+            return None;
         }
         self.last_external_check = Instant::now();
         let mut changed = Vec::new();
         for x in &mut self.externals {
-            let mtime = std::fs::metadata(&x.local).and_then(|m| m.modified()).ok();
-            if mtime.is_some() && mtime != x.mtime {
-                x.mtime = mtime;
+            let now = stamp_of(&x.local);
+            let settled = std::mem::replace(&mut x.seen, now) == now;
+            if now.is_some() && settled && now != x.taken {
+                x.taken = now;
                 changed.push((x.local.clone(), x.session.clone(), x.access.clone(), x.moved));
             }
         }
+        let mut say = None;
         for (local, session, access, moved) in changed {
-            let Ok(bytes) = std::fs::read(&local) else { continue };
-            let text = match text::decode(&bytes) {
-                Ok((t, _)) => t,
+            let path = session.path.clone();
+            let text = match std::fs::read(&local).map_err(anyhow::Error::from).and_then(|b| Ok(session.decode(&b)?.0))
+            {
+                Ok(t) => t,
                 Err(e) => {
-                    self.notify(format!("{}: {e}", local.display()), true);
+                    self.notify(format!("{path}, as saved in the external editor, was not taken: {e:#}"), true);
                     continue;
                 }
             };
             let id = match self.editors.iter().position(|e| e.external.as_ref() == Some(&local)) {
                 Some(i) => self.editors[i].id,
+                None if !session.is_modified(&text) => continue,
                 None => {
                     let id = self.next();
-                    let check = find_rule(&settings.validation_rules, &session.path).cloned();
+                    let check = find_rule(&settings.validation_rules, &path).cloned();
                     let mut ed = Editor::new(id, session, access, check);
                     ed.external = Some(local.clone());
                     ed.moved = moved;
@@ -2449,14 +2514,31 @@ impl Session {
                 }
             };
             let ed = self.editors.iter_mut().find(|e| e.id == id).unwrap();
-            ed.text = text;
-            ed.message = Some(("Changed in the external editor.".into(), false));
-            self.active = Some(Pane::Editor(id));
+            if ed.text == text {
+                continue;
+            }
+            // Typed here since the last version from there: that is kept (the
+            // editor offers it back), and nothing is saved without a look.
+            let typed_here = ed.is_modified() && ed.external_text.as_ref() != Some(&ed.text);
+            let busy = matches!(ed.state, EditorState::Busy(_));
+            ed.external_text = Some(text.clone());
+            ed.replace_text(text);
+            ed.message = Some(if typed_here {
+                ("Replaced by what was saved in the external editor.".into(), true)
+            } else {
+                ("Changed in the external editor.".into(), false)
+            });
+            if shown {
+                self.active = Some(Pane::Editor(id));
+            } else {
+                say = Some(format!("{path} was changed in the external editor: its tab has the changes."));
+            }
             // With review on this shows the diff first, as for any save.
-            if ed.request_save(settings.review_before_save).is_some() {
+            if !busy && !typed_here && ed.request_save(settings.review_before_save).is_some() {
                 self.save_editor(id, Over::Nothing, true, shared, settings);
             }
         }
+        say
     }
 
     /// Read every file the patch touches and try it in memory.
@@ -3194,6 +3276,8 @@ impl Session {
                 let opts = crate::terminal::TermOptions {
                     theme: crate::look::terminal_theme(ui.ctx()),
                     copy_on_select: settings.copy_on_select,
+                    ctrl_v_pastes: settings.ctrl_v_pastes,
+                    alt_is_meta: settings.alt_is_meta,
                     confirm_paste: settings.confirm_paste,
                     right_click_menu: settings.right_click_menu,
                     touch: crate::look::is_touch(ui.ctx()),
@@ -3204,6 +3288,15 @@ impl Session {
                     compact: crate::dlg::narrow(ui.ctx()),
                 };
                 let out = t.term.ui(ui, &opts);
+                if out.again {
+                    t.ended = false;
+                    if self.state == ConnState::Connected {
+                        self.shell_again(id, shared);
+                    } else if self.state == ConnState::Disconnected {
+                        self.reconnect = true;
+                    }
+                    return;
+                }
                 if out.start_log {
                     let host = edit::host_backup_dir(
                         &shared.paths.data_dir.join("logs"),
@@ -3520,6 +3613,7 @@ impl Session {
             self.state = ConnState::Disconnected;
             for t in &mut self.terms {
                 t.tx = None;
+                t.term.exited.get_or_insert_with(|| lost(t.lasting.is_some()).into());
             }
             self.forwards.on_disconnected();
         }
@@ -3545,6 +3639,21 @@ fn next_shown(tabs: &[Pane], closing: Pane) -> Option<Pane> {
 }
 
 /// Start the user's editor on a local file without waiting for it.
+/// What a terminal says when its connection went.
+fn lost(lasting: bool) -> &'static str {
+    if lasting {
+        "Connection lost. This terminal still runs on the server: Enter connects again."
+    } else {
+        "Connection lost. Enter connects again."
+    }
+}
+
+/// A file's size and time of change.
+fn stamp_of(p: &std::path::Path) -> Option<(u64, SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
 fn launch_editor(command: &str, file: &std::path::Path) -> std::io::Result<()> {
     let command = command.trim();
     if !command.is_empty() {

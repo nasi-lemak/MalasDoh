@@ -289,6 +289,9 @@ pub struct Editor {
     pub trouble_seen: bool,
     /// The review is of going back to the version before the last save.
     undoing: bool,
+    /// The user merges by hand: what is compared with is a version someone
+    /// else saved meanwhile, not the one that was opened.
+    pub merging: bool,
     /// Edits thrown away by a reload or a restored backup, to bring back,
     /// with the version they were made on: saving them later still notices
     /// what changed on the server since.
@@ -382,6 +385,7 @@ impl Editor {
             trouble: None,
             trouble_seen: false,
             undoing: false,
+            merging: false,
             discarded: None,
             moved: false,
             wrap: true,
@@ -472,6 +476,7 @@ impl Editor {
     pub fn replace(&mut self, session: EditSession, text: String) {
         let old = std::mem::replace(&mut self.text, text);
         let was = std::mem::replace(&mut self.session, session);
+        self.merging = false;
         if was.is_modified(&old) && old != self.text {
             self.discarded = Some((was, old));
         }
@@ -1439,7 +1444,9 @@ impl Editor {
     fn modal_ui(&mut self, ctx: &egui::Context, at: &Place) -> Option<EditorAction> {
         let mut action = None;
         let mut close = false;
+        let mut by_hand = false;
         let mut note = None;
+        let low = crate::dlg::low(ctx);
         let name = malasdoh_core::sftp::file_name(&self.session.path).to_string();
         let height = (ctx.content_rect().height() - 330.0).clamp(160.0, 640.0);
         // Who and what, at the top of each dialog.
@@ -1447,8 +1454,10 @@ impl Editor {
             ui.set_max_width(at_most(ui, width));
             ui.heading(title);
             at.who.line(ui);
-            crate::browser::path_label(ui, &self.session.path);
-            ui.add_space(4.0);
+            if !low {
+                crate::browser::path_label(ui, &self.session.path);
+                ui.add_space(4.0);
+            }
         };
         let wide = (ctx.content_rect().width() - 120.0).clamp(300.0, 1200.0);
         match &self.state {
@@ -1467,6 +1476,12 @@ impl Editor {
                     let foot = egui::Id::new("review-foot");
                     crate::dlg::above(ui, foot, |ui| {
                         head(ui, title, wide);
+                        if self.merging {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "Someone else saved this file while you edited. Lines that go away here may be theirs.",
+                            );
+                        }
                         crate::diffview::show(ui, d, egui::Id::new(("review-diff", self.id)), height, names);
                         ui.add_space(4.0);
                         ui.label(RichText::new(self.steps(&at.who.name)).weak());
@@ -1515,42 +1530,73 @@ impl Editor {
                     let foot = egui::Id::new("conflict-foot");
                     crate::dlg::above(ui, foot, |ui| {
                         head(ui, format!("{name} changed on the server"), wide);
-                        ui.label(if *own {
+                        let what = if *own {
                             "The server still has the version from your save that failed. Overwrite it if yours is now \
                          right, or put the original back from the warning above the file."
                         } else {
                             "It was saved by someone else, or by a program, after you opened it. Nothing has been \
                          written, and your edits are still in the editor."
-                        });
+                        };
+                        if !low {
+                            ui.label(what);
+                        }
                         let names = [&format!("On {} now", at.who.name) as &str, "Your version"];
                         crate::diffview::show(ui, d, egui::Id::new(("conflict-diff", self.id)), height - 90.0, names);
                     });
                     ui.add_space(6.0);
                     crate::dlg::foot(ui, foot, |ui| {
+                        let both = |ui: &mut egui::Ui| {
+                            let r = ui.add(look::primary(ui, "Combine both, then review")).on_hover_text("Enter");
+                            r.clicked() || enter(ui, false)
+                        };
+                        let by = |ui: &mut egui::Ui| {
+                            ui.add(look::primary(ui, if *own { "Keep editing" } else { "Merge by hand" })).clicked()
+                        };
+                        let keep = |ui: &mut egui::Ui| {
+                            (merged.is_some() || !*own) && ui.button("Keep editing").on_hover_text("Esc").clicked()
+                        };
+                        let over = |ui: &mut egui::Ui| {
+                            let b = look::danger(ui, "Overwrite the server's version");
+                            let over = Over::Seen(theirs.clone());
+                            let tip = "Their change is lost from the server. It is backed up on this computer first.";
+                            (ui.add_enabled(at.connected, b).on_hover_text(tip).clicked())
+                                .then_some(EditorAction::Save { over, check: true })
+                        };
+                        let load = |ui: &mut egui::Ui| {
+                            let b = look::danger(ui, "Drop my edits, load theirs");
+                            ui.add_enabled(at.connected, b).clicked().then_some(EditorAction::Reload)
+                        };
+                        if low {
+                            ui.horizontal_wrapped(|ui| {
+                                if merged.is_some() {
+                                    take_merge = both(ui);
+                                } else if by(ui) {
+                                    (close, by_hand) = (true, !*own);
+                                }
+                                close |= keep(ui);
+                                action = over(ui).or(load(ui));
+                            });
+                            return;
+                        }
                         ui.horizontal_wrapped(|ui| {
                             if merged.is_some() {
-                                let combine = ui.add(look::primary(ui, "Combine both, then review"));
-                                if combine.on_hover_text("Enter").clicked() || enter(ui, false) {
-                                    take_merge = true;
-                                }
+                                take_merge = both(ui);
                                 ui.label(
-                                "Recommended. The two sets of changes are in different places, so both can be kept. \
-                                 Nothing is saved yet.",
-                            );
+                                    "Recommended. The two sets of changes are in different places, so both can be \
+                                     kept. Nothing is saved yet.",
+                                );
                             } else {
-                                if ui.add(look::primary(ui, "Keep editing")).clicked() {
-                                    close = true;
+                                if by(ui) {
+                                    (close, by_hand) = (true, !*own);
                                 }
                                 ui.label(
-                                    "Recommended. Both changed the same lines, so they cannot be combined for you: \
-                                 bring what you need from the server's version into yours.",
+                                    "Recommended. Both changed the same lines. The editor marks how yours differs \
+                                     from the server's version now; bring in what you need from it, then save.",
                                 );
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            if merged.is_some() && ui.button("Keep editing").on_hover_text("Esc").clicked() {
-                                close = true;
-                            }
+                            close |= keep(ui);
                             if ui.button("Copy my version").clicked() {
                                 ui.ctx().copy_text(self.text.clone());
                             }
@@ -1562,18 +1608,11 @@ impl Editor {
                         ui.separator();
                         ui.label(RichText::new("Or keep only one of them").strong());
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(at.connected, look::danger(ui, "Overwrite the server's version"))
-                                .clicked()
-                            {
-                                action = Some(EditorAction::Save { over: Over::Seen(theirs.clone()), check: true });
-                            }
+                            action = over(ui);
                             ui.label("Their change is lost from the server. It is backed up on this computer first.");
                         });
                         ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(at.connected, look::danger(ui, "Drop my edits, load theirs")).clicked() {
-                                action = Some(EditorAction::Reload);
-                            }
+                            action = action.take().or(load(ui));
                             ui.label(
                                 "The server is not touched. Your edits can be brought back until you close the file.",
                             );
@@ -1587,6 +1626,7 @@ impl Editor {
                     let merged = merged.clone().unwrap();
                     match self.session.rebase(theirs) {
                         Ok(()) => {
+                            self.merging = true;
                             self.text = merged;
                             self.state = State::Review(diff::diff(&self.session.base_text, &self.text, 3));
                             self.message =
@@ -1598,6 +1638,14 @@ impl Editor {
                         }
                     }
                     return action;
+                }
+                if by_hand {
+                    // From now on it is their version that yours is compared
+                    // with, and that has to be there still when saving.
+                    match self.session.rebase(theirs) {
+                        Ok(()) => self.merging = true,
+                        Err(e) => note = Some(format!("The server's version cannot be shown as text: {e:#}")),
+                    }
                 }
             }
             State::NeedsSudo(err) => {
@@ -1707,6 +1755,10 @@ impl Editor {
         }
         if close {
             self.state = State::Ready;
+            // Not undone after all: the file is what was saved.
+            if std::mem::take(&mut self.undoing) {
+                self.text = self.session.base_text.clone();
+            }
         }
         action
     }
@@ -1866,6 +1918,43 @@ mod tests {
         }
         crate::testui::frame(&ctx, vec![egui::Event::Text("x".into())], |ui| drop(e.ui(ui, &at)));
         assert_eq!(e.text, "xa\n");
+    }
+
+    #[test]
+    fn a_conflict_can_be_merged_by_hand() {
+        let ctx = egui::Context::default();
+        let mut e = editor("port 1\n", "port 2\n");
+        let theirs = b"port 3\n".to_vec();
+        let d = diff::diff("port 3\n", "port 2\n", 3);
+        let conflict = || State::Conflict { diff: d.clone(), theirs: theirs.clone(), merged: None, own: false };
+        e.state = conflict();
+        let who = who("");
+        let at = Place { who: &who, connected: true, font_size: 13.0, review: true };
+        // Escape changes nothing: the next save finds the conflict again.
+        press(&mut e, &who, Key::Escape, Modifiers::NONE);
+        assert!(matches!(e.state, State::Ready) && e.session.base_text == "port 1\n" && !e.merging);
+        e.state = conflict();
+        for _ in 0..2 {
+            crate::testui::frame(&ctx, vec![], |ui| drop(e.ui(ui, &at)));
+        }
+        crate::testui::click(&ctx, "Merge by hand", |ui| drop(e.ui(ui, &at)));
+        assert!(matches!(e.state, State::Ready) && e.merging);
+        // Mine is still there, now compared with theirs.
+        assert_eq!((e.text.as_str(), e.session.base_text.as_str()), ("port 2\n", "port 3\n"));
+    }
+
+    #[test]
+    fn not_undoing_a_save_leaves_the_file_as_saved() {
+        let mut e = editor("new\n", "old\n");
+        e.undoing = true;
+        e.state = State::Review(diff::diff("new\n", "old\n", 3));
+        press(&mut e, &who(""), Key::Escape, Modifiers::NONE);
+        assert!(matches!(e.state, State::Ready) && !e.is_modified());
+        // A review of one's own edits keeps them.
+        let mut e = editor("new\n", "mine\n");
+        e.state = State::Review(diff::diff("new\n", "mine\n", 3));
+        press(&mut e, &who(""), Key::Escape, Modifiers::NONE);
+        assert_eq!(e.text, "mine\n");
     }
 
     #[test]

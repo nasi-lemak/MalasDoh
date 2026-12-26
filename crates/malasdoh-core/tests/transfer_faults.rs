@@ -234,8 +234,12 @@ async fn replacing_many_files_continues_after_a_lost_connection() {
         let now = r.read(&format!("f{i}.bin"));
         now == "old" || now == new(i)
     };
-    for _ in 0..100 {
-        if (0..30).all(whole) {
+    let busy = || {
+        let mut names = std::fs::read_dir(&r.there).unwrap().map(|e| e.unwrap().file_name());
+        names.any(|n| n.to_string_lossy().ends_with(".lock"))
+    };
+    for _ in 0..200 {
+        if !busy() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -249,7 +253,8 @@ async fn replacing_many_files_continues_after_a_lost_connection() {
     r.checker = Checker::new(r.conn.clone(), None);
     r.upload(&mut job, &Progress::default()).await;
     assert!(job.is_finished(), "{:?}", job.failures());
-    assert_eq!(std::fs::read_dir(&r.there).unwrap().count(), 30, "no temporary files left");
+    let left: Vec<_> = std::fs::read_dir(&r.there).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left.len(), 30, "temporary files left: {left:?}");
 }
 
 /// Somebody puts a file there after the user was told it would be new.

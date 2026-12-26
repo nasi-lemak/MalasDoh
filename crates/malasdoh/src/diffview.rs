@@ -201,7 +201,7 @@ pub fn show(ui: &mut egui::Ui, d: &Diff, id: Id, max_height: f32, names: [&str; 
         return;
     }
     let ctx = ui.ctx().clone();
-    let wide = ui.available_width() >= TWO_COLUMNS;
+    let wide = ui.available_width() >= TWO_COLUMNS && !crate::dlg::low(ui.ctx());
     let mut two = ctx.data(|m| m.get_temp::<bool>(two_id())).unwrap_or(false);
     let mut view: View = ctx.data(|m| m.get_temp(id)).unwrap_or_default();
     if view.stamp != d.stamp {

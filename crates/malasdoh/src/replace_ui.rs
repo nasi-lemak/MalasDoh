@@ -2,7 +2,6 @@
 //! with what differs, the changes of a text file side by side, and a tick
 //! for each.
 
-use crate::dlg::FitScreen as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +28,9 @@ pub struct Review {
     /// Which row's changes are shown, by its index in `replaced`.
     showing: Option<usize>,
     texts: HashMap<usize, TextSlot>,
+    /// Since when it is shown: keys pressed for what came before it are not
+    /// an answer.
+    since: Option<f64>,
 }
 
 pub enum ReviewAction {
@@ -44,7 +46,7 @@ impl Review {
         replaced.sort_by_key(|r| (r.same.map_or(1, |s| if s { 2 } else { 0 }), r.rel.clone()));
         // Same contents: nothing to copy. Everything else is replaced unless unticked.
         let tick = replaced.iter().map(|r| r.same != Some(true)).collect();
-        Self { id, job, place, replaced, tick, backup, showing: None, texts: HashMap::new() }
+        Self { id, job, place, replaced, tick, backup, showing: None, texts: HashMap::new(), since: None }
     }
 
     /// The ticked files, and the rest with why they are left out.
@@ -65,19 +67,17 @@ impl Review {
 
     pub fn ui(&mut self, ctx: &egui::Context, who: &crate::identity::Who, id: egui::Id) -> Option<ReviewAction> {
         let mut action = None;
-        let mut open = true;
+        let since = *self.since.get_or_insert(ctx.input(|i| i.time));
+        let settled = ctx.input(|i| i.time - since > 0.5);
         let same = self.replaced.iter().filter(|r| r.same == Some(true)).count();
         let differ = self.replaced.iter().filter(|r| r.same == Some(false)).count();
         let unknown = self.replaced.len() - same - differ;
         let new_files = self.job.files.len() - self.replaced.len();
-        egui::Window::new("Replace files?")
-            .id(id)
-            .open(&mut open)
-            .default_width(760.0)
-            .default_height(560.0)
-            .collapsible(false)
-            .fit_to_screen(ctx)
-            .show(ctx, |ui| {
+        crate::dlg::modal(ctx, id, |ui| {
+            ui.set_width(crate::dlg::at_most(ui, 760.0));
+            ui.heading("Replace files?");
+            let foot = id.with("foot");
+            crate::dlg::above(ui, foot, |ui| {
                 who.line(ui);
                 let n = self.replaced.len();
                 let are = if n == 1 { "is" } else { "are" };
@@ -230,6 +230,8 @@ impl Review {
                     (Way::Down, _) => "The copies on this computer are replaced, without a backup.".into(),
                 };
                 ui.label(RichText::new(note).weak().small());
+            });
+            crate::dlg::foot(ui, foot, |ui| {
                 let n = self.tick.iter().zip(&self.replaced).filter(|(t, r)| **t && r.same != Some(true)).count();
                 ui.horizontal(|ui| {
                     let label = match (n, new_files) {
@@ -238,23 +240,31 @@ impl Review {
                         (n, 0) => format!("Replace {}", crate::dlg::count(n, "file")),
                         (n, m) => format!("Replace {n} and copy {m} new"),
                     };
-                    // Red where what is replaced is gone; Enter only where nothing is.
+                    // Red where what is replaced is gone; plain Enter only where nothing is.
                     let large = |(t, r): (&bool, &Replaced)| *t && r.same != Some(true) && r.old_size > BACKUP_MAX;
                     let kept =
                         self.job.way == Way::Up && self.backup && !self.tick.iter().zip(&self.replaced).any(large);
                     let gone = n > 0 && !kept;
                     let b = if gone { crate::look::danger(ui, label) } else { crate::look::primary(ui, label) };
-                    if ui.add(b).clicked() || (n == 0 && crate::dlg::window_enter(ui, false)) {
+                    let go = ui.add(b).on_hover_text("Ctrl+Enter");
+                    // A key held down since the copy was started is no answer.
+                    let held = ui.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, repeat: true, .. }))
+                    });
+                    if go.clicked() || (crate::dlg::enter(ui, n > 0) && settled && !held) {
                         action = Some(ReviewAction::Go);
                     }
-                    if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::window_escape(ui) {
+                    if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
                         action = Some(ReviewAction::Cancel);
+                    }
+                    if n > 0 && !crate::look::is_touch(ui.ctx()) {
+                        ui.label(RichText::new("Ctrl+Enter replaces").weak());
                     }
                 });
             });
-        if !open {
-            action = Some(ReviewAction::Cancel);
-        }
+        });
         action
     }
 }

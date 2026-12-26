@@ -17,7 +17,7 @@ impl Session {
         settings: &Settings,
     ) {
         if let Some(ed) = self.editors.iter().find(|e| e.session.path == path && e.access.is_sudo() == sudo) {
-            self.active = Some(Pane::Editor(ed.id));
+            self.show_pane(Pane::Editor(ed.id));
             return;
         }
         // With edits left from last time, the file opens with them: a new
@@ -566,7 +566,7 @@ impl Session {
     /// Close a file, asking first if it has unsaved changes.
     pub fn close_file(&mut self, id: u64) {
         if self.editors.iter().any(|e| e.id == id && e.is_modified()) {
-            self.active = Some(Pane::Editor(id));
+            self.show_pane(Pane::Editor(id));
             self.close_ask = Some(id);
         } else {
             self.close_editor(id);

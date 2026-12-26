@@ -23,6 +23,33 @@ pub fn press(k: Key, modifiers: Modifiers, mut show: impl FnMut(&mut Ui)) {
     frame(&ctx, vec![key(k, modifiers)], &mut show);
 }
 
+/// Clicks on what says `label` in what is `show`n.
+pub fn click(ctx: &egui::Context, label: &str, mut show: impl FnMut(&mut Ui)) {
+    fn find(s: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
+            _ => None,
+        }
+    }
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, &mut show);
+    out.textures_delta.clear();
+    let pos = out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("no {label:?} is shown"));
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for e in [Event::PointerMoved(pos), button(true), button(false)] {
+        frame(ctx, vec![e], &mut show);
+    }
+}
+
 /// Every sign in the app's texts has a glyph in the bundled fonts, so none
 /// shows as an empty box, whatever fonts the system has.
 #[test]

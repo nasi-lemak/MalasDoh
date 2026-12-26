@@ -79,6 +79,8 @@ impl App {
         if files && self.active.is_some() && !self.compact {
             self.run(ctx, Cmd::GoToFiles);
         }
+        // What is in front closes first, not the terminal behind it.
+        let close = close && !crate::dlg::close_front(ctx);
         let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) else { return };
         if next_pane || prev_pane {
             s.cycle_pane(if next_pane { 1 } else { -1 });
@@ -100,7 +102,7 @@ impl App {
         let here = self.active.and_then(|id| self.sessions.iter().position(|s| s.id == id)).unwrap_or(0) as isize;
         let s = &mut self.sessions[(here + step).rem_euclid(n) as usize];
         self.active = Some(s.id);
-        s.focus_active();
+        s.focus_current();
     }
 }
 

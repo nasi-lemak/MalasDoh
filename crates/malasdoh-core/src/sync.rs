@@ -77,11 +77,16 @@ pub enum Action {
     DeleteLocal { dir: bool },
 }
 
+/// The copy about to be replaced was changed after the one that replaces it.
+pub const NEWER_THERE: &str = "the server's is newer";
+pub const NEWER_HERE: &str = "this computer's is newer";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanItem {
     /// `/`-separated path relative to both roots.
     pub rel: String,
     pub action: Action,
+    /// One of [`NEWER_THERE`] and [`NEWER_HERE`] if it goes back in time.
     pub reason: &'static str,
     /// The user can untick items before running the plan.
     pub enabled: bool,
@@ -343,7 +348,13 @@ pub async fn plan(
                         item(
                             rel,
                             Action::Upload { size: l.size },
-                            if local_newer { "newer on this computer" } else { "different on this computer" },
+                            if local_newer {
+                                "newer on this computer"
+                            } else if r.mtime > l.mtime {
+                                NEWER_THERE
+                            } else {
+                                "different on this computer"
+                            },
                         ),
                         r.size,
                     )),
@@ -351,7 +362,13 @@ pub async fn plan(
                         item(
                             rel,
                             Action::Download { size: r.size },
-                            if local_newer { "different on the server" } else { "newer on the server" },
+                            if local_newer {
+                                NEWER_HERE
+                            } else if r.mtime > l.mtime {
+                                "newer on the server"
+                            } else {
+                                "different on the server"
+                            },
                         ),
                         l.size,
                     )),

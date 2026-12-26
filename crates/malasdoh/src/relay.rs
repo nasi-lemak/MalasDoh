@@ -13,6 +13,9 @@ use tokio::sync::Semaphore;
 
 use crate::dlg::count;
 
+/// What an error says when a file on the destination is not whole.
+pub const INCOMPLETE: &str = "left INCOMPLETE";
+
 pub struct Relay {
     pub src: (RemoteFs, Arc<Checker>),
     pub dst: (RemoteFs, Arc<Checker>),
@@ -71,7 +74,7 @@ impl Relay {
             if !half.is_empty() {
                 let names: Vec<&str> = half.iter().map(String::as_str).collect();
                 return Err(e.context(format!(
-                    "{} on the server left INCOMPLETE (the old version is in Backups… if it was backed up)",
+                    "{} on the server {INCOMPLETE} (the old version is in Backups… if it was backed up)",
                     crate::identity::several(&names, 3)
                 )));
             }
@@ -97,12 +100,23 @@ impl Relay {
 
     /// What was replaced, and has a backup, goes into the change journal.
     fn note_replaced(&self, up: &Job, saved: Vec<(usize, PathBuf)>) {
+        let half = up.incomplete_on_server();
         for (i, backup) in saved {
             let f = &up.files[i];
-            if f.status != transfer::Status::Done {
+            let mut entry = (self.entry)(&f.remote);
+            if f.status == transfer::Status::Done {
+                entry = replace::journal_entry(entry, &backup, &f.local);
+            } else if half.contains(&f.remote) {
+                entry = Entry {
+                    time: malasdoh_core::journal::now(),
+                    outcome: malasdoh_core::journal::Outcome::Uploaded,
+                    local_backup: Some(backup),
+                    patch: "(it broke off: the file on the server may be part old, part new)".into(),
+                    ..entry
+                };
+            } else {
                 continue;
             }
-            let entry = replace::journal_entry((self.entry)(&f.remote), &backup, &f.local);
             if let Err(e) = self.journal.append(&entry) {
                 tracing::warn!("could not write the change journal: {e:#}");
             }

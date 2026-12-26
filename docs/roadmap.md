@@ -6,7 +6,7 @@
 - Agent / key (incl. `.ppk`) / password / keyboard-interactive auth, OS keychain
 - Strict host-key checking with `~/.ssh/known_hosts` interop; host certificates
   from trusted CAs; user certificates from key files and the agent
-- Terminal: vt100, 256/true colour, full-screen apps, scrollback search, logs,
+- Terminal (`alacritty_terminal`): 256/true colour, lines that wrap anew, full-screen apps, scrollback search, logs,
   answers to cursor/device queries, several terminals per host
 - SFTP browser with recursive transfers, drag and drop, chmod/rename/delete
 - Shell-command fallback for servers without SFTP
@@ -55,10 +55,17 @@
 ## Next
 
 1. Code signing for the Windows and macOS builds (needs certificates).
-2. Run through docs/windows-testing.md on real Windows and fix what turns up.
+2. The checks on real computers and phones listed in docs/maturity.md, Windows
+   (docs/windows-testing.md) first.
 3. Teleport: per-session MFA (`require_session_mfa`), SSO and security-key logins.
 4. rsync as an optional speed-up when the server has it (large files that changed a little).
 5. From the WinSCP list: keep a server folder up to date from a local one, synchronized browsing, delete to a trash folder, folder sizes.
+
+6. Live file lists (the server says what changed) and local times, both as
+   settings.
+7. Networks with high latency and loss: measure and tune transfers.
+
+What the maturity programme found and measured: docs/maturity.md.
 
 ## Known limitations
 

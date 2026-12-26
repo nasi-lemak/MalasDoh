@@ -159,7 +159,20 @@ impl Engine {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.term.resize(Size { rows: rows.into(), cols: cols.into() });
+        let (rows, cols) = (usize::from(rows), usize::from(cols));
+        let before = self.history();
+        self.term.resize(Size { rows, cols });
+        // Lines that wrap anew push others out at the top, also while there
+        // is room below the last one. Taking that room away and giving it
+        // back brings them in again.
+        let grid = self.term.grid();
+        let below = (grid.cursor.point.line.0 + 1..rows as i32).rev();
+        let free = below.take_while(|l| grid[Line(*l)].is_clear()).count();
+        let back = self.history().saturating_sub(before).min(free);
+        if back > 0 && !self.mode().contains(TermMode::ALT_SCREEN) {
+            self.term.resize(Size { rows: rows - back, cols });
+            self.term.resize(Size { rows, cols });
+        }
         self.changed = true;
     }
 
@@ -327,6 +340,23 @@ mod tests {
             assert!((0..rows).any(|r| row(&e, r) == "IMPORTANT"), "{rows}x{cols}: the newest line is on screen");
         }
         assert_eq!(e.all_text().trim_end(), before.trim_end());
+    }
+
+    /// Where there is room below, nothing goes out at the top.
+    #[test]
+    fn wrapping_anew_uses_the_room_there_is() {
+        let long = "0123456789".repeat(4);
+        let mut e = engine(20, 80, &format!("first\r\n{long}\r\n{long}\r\n$ "));
+        e.resize(20, 30);
+        assert_eq!((row(&e, 0), row(&e, 5), e.history()), ("first".into(), "$".into(), 0));
+        // What a program has drawn below the cursor stays as well.
+        feed(&mut e, "\x1b[18;1Hbelow\x1b[6;3H");
+        e.resize(20, 15);
+        assert!(e.all_text().contains("first") && e.all_text().contains("below"));
+        // With no room, the newest lines are what is seen.
+        let mut e = engine(4, 80, &format!("first\r\n{long}\r\n{long}\r\n$ "));
+        e.resize(4, 30);
+        assert_eq!((row(&e, 3), e.history()), ("$".into(), 2));
     }
 
     /// Reading back stays where it is while more arrives, also once old lines

@@ -1207,6 +1207,7 @@ impl Session {
                             self.close_after_save == Some(editor) && !ed.is_modified() && saved.warning.is_none();
                         let msg = format!("{}: {}.", sftp::file_name(&ed.session.path), saved.steps.join(", "));
                         ed.saved = Some(saved);
+                        ed.merging = false;
                         let refresh = sftp::parent(&ed.session.path) == self.browser.path;
                         // Keep a watched external file in step with what was saved.
                         if let Some(x) = self.externals.iter_mut().find(|x| Some(&x.local) == ed.external.as_ref()) {
@@ -1574,6 +1575,34 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn in_a_split_view_each_side_stays_where_it_is() {
+        let mut s = Session::new(1, vec![Profile::default()]);
+        for id in 1..=3 {
+            let file = EditSession::new(&format!("/x/{id}"), b"a\n").unwrap();
+            s.editors.push(Editor::new(id, file, Access::Sftp, None));
+        }
+        let e = Pane::Editor;
+        let sides = |s: &Session| (s.active, s.split, s.current());
+        (s.active, s.split) = (Some(e(1)), Some(e(2)));
+        // One that is shown only gets the keyboard.
+        s.show_pane(e(2));
+        assert_eq!(sides(&s), (Some(e(1)), Some(e(2)), Some(e(2))));
+        s.show_pane(e(1));
+        assert_eq!(sides(&s), (Some(e(1)), Some(e(2)), Some(e(1))));
+        // Another comes where the keyboard is.
+        s.show_pane(e(3));
+        assert_eq!(sides(&s), (Some(e(3)), Some(e(2)), Some(e(3))));
+        s.show_pane(e(2));
+        s.show_pane(e(1));
+        assert_eq!(sides(&s), (Some(e(3)), Some(e(1)), Some(e(1))));
+        // The next one after the first is the second, on the same side.
+        s.cycle_pane(1);
+        assert_eq!(sides(&s), (Some(e(3)), Some(e(2)), Some(e(2))));
+        s.cycle_pane(1);
+        assert_eq!(sides(&s), (Some(e(3)), Some(e(2)), Some(e(3))));
+    }
 
     #[test]
     fn only_our_tmux_names_reach_a_command_line() {

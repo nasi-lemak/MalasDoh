@@ -46,7 +46,9 @@ pub fn chmod_all(files: &[String], dirs: &[String], modes: [Option<u32>; 2]) -> 
     // that, after all that is in it.
     let entered = dir.is_some_and(|m| m & 0o500 == 0o500);
     let of_dirs = dir.map(|m| match entered {
-        true => format!("find -H {} -type d -exec chmod {m:o} {{}} \\;", list(dirs)),
+        // One by one, whose failures find does not tell of itself: it names
+        // those folders.
+        true => format!("o=$(find -H {} -type d ! -exec chmod {m:o} {{}} \\; -print) && [ -z \"$o\" ]", list(dirs)),
         false => format!("find -H {} -depth -type d -exec chmod {m:o} {{}} +", list(dirs)),
     });
     if let Some(m) = file.filter(|_| !files.is_empty()) {
@@ -57,7 +59,7 @@ pub fn chmod_all(files: &[String], dirs: &[String], modes: [Option<u32>; 2]) -> 
         each.extend([first, then].into_iter().flatten());
     }
     // All of it, whatever fails; and that is said.
-    format!("s=0; {}; exit $s", each.iter().map(|c| format!("{c} || s=1")).collect::<Vec<_>>().join("; "))
+    format!("s=0; {}; exit $s", each.iter().map(|c| format!("{{ {c}; }} || s=1")).collect::<Vec<_>>().join("; "))
 }
 
 /// A new symlink at `link` pointing to `target`. Never replaces anything.
@@ -307,8 +309,20 @@ mod tests {
         assert_eq!(mode("it's"), 0o600);
         run([Some(0o644), Some(0o755)]);
         assert_eq!((mode("it's/deep"), mode("it's/deep/b")), (0o755, 0o644));
+        // One that is refused is no success, whatever the rest did. (A chmod
+        // that refuses this folder stands in for somebody else's.)
+        std::fs::create_dir(p("bin")).unwrap();
+        std::fs::write(p("bin/chmod"), "#!/bin/sh\ncase \"$*\" in *deep*) exit 1;; esac\n").unwrap();
+        std::fs::set_permissions(p("bin/chmod"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", p("bin"), std::env::var("PATH").unwrap());
+        for modes in [[None, Some(0o755)], [None, Some(0o600)]] {
+            let cmd = chmod_all(&[], &[p("it's")], modes);
+            let status = std::process::Command::new("sh").arg("-c").arg(&cmd).env("PATH", &path).status().unwrap();
+            assert!(!status.success(), "{cmd}");
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn moving_and_copying_on_the_server() {
         let dir = tempfile::tempdir().unwrap();

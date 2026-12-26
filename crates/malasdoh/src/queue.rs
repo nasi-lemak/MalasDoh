@@ -163,8 +163,11 @@ impl Queue {
         if let Some(t) = self.get_mut(id) {
             // Failing is not being cancelled, and must not look like it.
             let cancelled = result.is_err() && t.progress.cancel.load(Ordering::Relaxed);
-            t.state = if cancelled { State::Cancelled } else { State::Finished };
-            t.result = Some(if cancelled { Ok("Cancelled: not copied in full".into()) } else { result });
+            // One that left something half written needs attention, cancelled
+            // or not.
+            let fine = cancelled && !result.as_ref().is_err_and(|e| e.contains(crate::relay::INCOMPLETE));
+            t.state = if fine { State::Cancelled } else { State::Finished };
+            t.result = Some(if fine { Ok("Cancelled: not copied in full".into()) } else { result });
         }
     }
 
@@ -326,15 +329,16 @@ impl Queue {
             let head = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
             let (_, header, body) = head
                 .show_header(ui, |ui| {
-                    ui.add(egui::Label::new(title).truncate());
-                    if ended > 0 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let tip = "Remove finished and cancelled rows";
-                            if ui.small_button("Clear finished").on_hover_text(tip).clicked() {
-                                out.push(Control::Clear);
-                            }
+                    // The button first, so the title takes what is left.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tip = "Remove finished and cancelled rows";
+                        if ended > 0 && ui.small_button("Clear finished").on_hover_text(tip).clicked() {
+                            out.push(Control::Clear);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(title).truncate());
                         });
-                    }
+                    });
                 })
                 .body_unindented(|ui| {
                     // As tall as the rows, though the panel was lower so far.

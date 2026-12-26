@@ -1399,7 +1399,8 @@ impl Modes {
             all.dedup();
             let first = list.first().and_then(|e| e.mode).map(|m| format!("{:03o}", m & 0o7777));
             let now = if all.len() > 1 { format!("Now {}", crate::dlg::some_of(&all, 4)) } else { String::new() };
-            (now, (!list.is_empty(), first.unwrap_or_else(|| usual.into())))
+            // Where they differ, making them the same has to be asked for.
+            (now, (all.len() == 1, first.unwrap_or_else(|| usual.into())))
         };
         let (now_f, set_f) = modes(&files, "644");
         let (now_d, set_d) = modes(&dirs, "755");
@@ -1452,7 +1453,7 @@ fn chmod_dialog(ctx: &egui::Context, who: &Who, m: &mut Modes) -> Option<bool> {
             let was = m.recursive;
             ui.checkbox(&mut m.recursive, "Also everything inside");
             // Files in there are left as they are unless asked for.
-            if m.recursive != was && m.files.is_empty() {
+            if m.recursive && !was {
                 m.set[0].0 = false;
             }
         }
@@ -1463,16 +1464,18 @@ fn chmod_dialog(ctx: &egui::Context, who: &Who, m: &mut Modes) -> Option<bool> {
                     continue;
                 }
                 let dir = i == 1;
-                if both {
+                if both || !m.now[i].is_empty() {
                     ui.add_space(4.0);
-                    ui.checkbox(&mut m.set[i].0, if dir { "Folders" } else { "Files" });
+                    let what = if dir { "Folders" } else { "Files" };
+                    let tip = if m.now[i].is_empty() { String::new() } else { format!("{what}: give all the same") };
+                    ui.checkbox(&mut m.set[i].0, if tip.is_empty() { what } else { &tip });
+                    if !m.now[i].is_empty() {
+                        ui.label(&m.now[i]);
+                    }
                 }
                 let (on, mode) = &mut m.set[i];
                 if *on {
                     mode_ui(ui, dir, mode);
-                    if !m.now[i].is_empty() {
-                        ui.label(RichText::new(&m.now[i]).weak().small());
-                    }
                 }
             }
         });
@@ -1487,7 +1490,7 @@ fn chmod_dialog(ctx: &egui::Context, who: &Who, m: &mut Modes) -> Option<bool> {
                 false => crate::look::primary(ui, "Set permissions"),
             };
             let set = ui.add_enabled(ok.is_some(), button);
-            if set.clicked() || (ok.is_some() && !m.recursive && crate::dlg::enter(ui, false)) {
+            if set.clicked() || (ok.is_some() && !m.recursive && crate::dlg::enter(ui, who.is_production())) {
                 result = Some(true);
             }
             if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
@@ -1723,6 +1726,20 @@ mod tests {
             matches!(&b.dialog, Dialog::Relocate { paths, to } if *paths == ["/x/a.conf"] && to == "/x/d")
         });
         assert!(asked);
+    }
+
+    #[test]
+    fn different_permissions_are_not_made_the_same_unasked() {
+        let mut files = [entry("key", false, 1, 1), entry("run.sh", false, 1, 1), entry("d", true, 0, 1)];
+        for (e, m) in files.iter_mut().zip([0o600, 0o755, 0o750]) {
+            e.mode = Some(m);
+        }
+        let mut m = Modes::of(files.iter());
+        assert_eq!(m.ready(), Some([None, Some(0o750)]), "only the folder has one to start from");
+        assert_eq!(m.now, ["Now 600, 755", ""]);
+        assert_eq!(Modes::of(files[..2].iter()).ready(), None, "nothing to set before something is chosen");
+        m.set[0].0 = true;
+        assert_eq!(m.ready(), Some([Some(0o600), Some(0o750)]));
     }
 
     #[test]

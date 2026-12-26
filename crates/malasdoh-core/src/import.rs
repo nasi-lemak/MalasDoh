@@ -185,6 +185,10 @@ fn putty_forwards(text: &str) -> Vec<ForwardSpec> {
         if !bind_host.is_empty() {
             f.bind_host = bind_host;
         }
+        // PuTTY itself writes `D1080=`, some of its relatives `L1080=D`.
+        if f.kind == ForwardKind::Local && to == "D" {
+            f.kind = ForwardKind::Dynamic;
+        }
         if f.kind != ForwardKind::Dynamic {
             (f.target_host, f.target_port) = port_of(to).filter(|(h, _)| !h.is_empty())?;
         }
@@ -377,9 +381,10 @@ mod tests {
 
     #[test]
     fn putty_tunnels_come_along() {
-        let t = "Protocol=ssh\nHostName=h\nPortForwardings=L8080=db.example:5432,4R127.0.0.1:9000=localhost:90,D1080=,Lx=y\n";
+        let t = "Protocol=ssh\nHostName=h\nPortForwardings=L8080=db.example:5432,4R127.0.0.1:9000=localhost:90,D1080=,L1081=D,Lx=y\n";
         let f = parse_putty_file("x", t).unwrap().profile.forwards;
-        assert_eq!(f.len(), 3);
+        assert_eq!(f.len(), 4);
+        assert_eq!((f[3].kind, f[3].bind_port), (ForwardKind::Dynamic, 1081));
         assert_eq!(
             (f[0].kind, f[0].bind_port, &*f[0].target_host, f[0].target_port),
             (ForwardKind::Local, 8080, "db.example", 5432)

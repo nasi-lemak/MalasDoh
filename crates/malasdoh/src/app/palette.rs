@@ -222,7 +222,7 @@ fn also(c: Cmd) -> &'static str {
         Cmd::Snippets => "macros scripts",
         Cmd::Keys => "generate keygen id_ed25519 public private",
         Cmd::Journal => "undo restore backup log audit",
-        Cmd::Settings => "preferences options theme font colours colors",
+        Cmd::Settings => "preferences options theme light dark font colours colors",
         Cmd::Root => "sudo administrator",
         Cmd::Maximise => "zoom full screen",
         Cmd::Sync => "mirror synchronise rsync",
@@ -352,6 +352,8 @@ impl App {
             Cmd::Files => {
                 self.layout.show_files = self.layout.maximised || !self.layout.show_files;
                 self.layout.maximised = false;
+                // A click on the button took the keyboard away.
+                session.into_iter().for_each(|s| s.focus_current());
             }
             Cmd::LocalFiles => {
                 let Some(s) = session else { return };
@@ -365,7 +367,7 @@ impl App {
             Cmd::Split => session.into_iter().for_each(|s| s.toggle_split(&shared, &settings)),
             Cmd::Maximise => {
                 self.layout.maximised = !self.layout.maximised;
-                session.into_iter().for_each(|s| s.focus_active());
+                session.into_iter().for_each(|s| s.focus_current());
             }
             Cmd::Larger => self.set_scale(self.settings.scale + 0.1),
             Cmd::Smaller => self.set_scale(self.settings.scale - 0.1),
@@ -517,7 +519,9 @@ impl App {
                 };
                 ui.label(RichText::new(hint).weak());
             }
-            egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(380.0).auto_shrink([false, true]).show(
+            // Whole rows on a low screen too.
+            let most = (ctx.content_rect().height() - 130.0).clamp(80.0, 380.0);
+            egui::ScrollArea::vertical().max_height(most).min_scrolled_height(most).auto_shrink([false, true]).show(
                 ui,
                 |ui| {
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -545,7 +549,7 @@ impl App {
         if self.palette.is_none() && chosen.is_none_or(|c| c != Cmd::FindConnection && !c.opens_window()) {
             // Back to the terminal or file, which had the keyboard before.
             if let Some(s) = self.active.and_then(|id| self.sessions.iter_mut().find(|s| s.id == id)) {
-                s.focus_active();
+                s.focus_current();
             }
         }
     }

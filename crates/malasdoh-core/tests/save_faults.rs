@@ -318,8 +318,8 @@ async fn metadata_and_links_survive() {
     std::fs::hard_link(&path, &hard).unwrap();
     std::os::unix::fs::symlink("m.conf", &soft).unwrap();
     set_mode(&path, 0o2640);
-    let owned =
-        sh(&format!("sudo -n chown 12:34 {path} 2>/dev/null && sudo -n chmod 2640 {path}")) && env.sshd.user == "root";
+    // Only where it can still be opened after: by root.
+    let owned = env.sshd.user == "root" && sh(&format!("chown 12:34 {path} && chmod 2640 {path}"));
     let acl = sh(&format!("setfacl -m u:7:rw {path} 2>/dev/null"));
     let xattr = sh(&format!("setfattr -n user.note -v kept {path} 2>/dev/null"));
     let look = || {

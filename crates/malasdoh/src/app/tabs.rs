@@ -164,7 +164,7 @@ impl App {
     fn show_tab(&mut self, id: SessionId) {
         self.active = Some(id);
         if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-            s.focus_active();
+            s.focus_current();
         }
         // On a phone the list covers the connection.
         if self.compact {

@@ -42,6 +42,21 @@ pub fn press_back(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(back_id(), true));
 }
 
+/// Closes the dialog or window in front, if there is one, as Escape does.
+pub fn close_front(ctx: &egui::Context) -> bool {
+    let window = ctx.memory(|m| {
+        m.top_modal_layer().is_some() || m.areas().visible_layer_ids().iter().any(|l| l.order == egui::Order::Middle)
+    });
+    if window {
+        // The terminal behind it does not keep the keyboard for itself.
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        press_back(ctx);
+    }
+    window
+}
+
 /// Takes a Back press nothing has used yet.
 pub fn take_back(ctx: &egui::Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(back_id())).unwrap_or(false)
@@ -212,6 +227,11 @@ pub fn foot<R>(ui: &mut egui::Ui, id: egui::Id, body: impl FnOnce(&mut egui::Ui)
         ui.ctx().request_repaint();
     }
     got.inner
+}
+
+/// A phone on its side: what is not needed to decide goes.
+pub fn low(ctx: &egui::Context) -> bool {
+    ctx.content_rect().height() < 480.0
 }
 
 /// A phone on its side with its keyboard up: a few lines are all there is.

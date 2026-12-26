@@ -541,7 +541,13 @@ fn plan_ui(ui: &mut egui::Ui, plan: &mut Plan, showing: Option<&str>, session: S
                 cell(ui, 185.0, egui::Label::new(t).truncate());
                 let w = (ui.available_width() - 290.0).max(120.0);
                 cell(ui, w, egui::Label::new(RichText::new(&it.rel).monospace()).truncate()).on_hover_text(&it.rel);
-                cell(ui, 170.0, egui::Label::new(RichText::new(it.reason).weak()).truncate()).on_hover_text(it.reason);
+                let back = matches!(it.reason, sync::NEWER_THERE | sync::NEWER_HERE);
+                let why = RichText::new(it.reason);
+                let why = if back { why.color(ui.visuals().warn_fg_color) } else { why.weak() };
+                cell(ui, 170.0, egui::Label::new(why).truncate()).on_hover_text(match back {
+                    true => "It was changed after the one that would replace it: maybe someone else's work",
+                    false => it.reason,
+                });
                 let copy = matches!(it.action, Action::Upload { .. } | Action::Download { .. });
                 if copy && it.replaces.is_some_and(|old| old <= DIFF_MAX) && it.action_size() <= DIFF_MAX {
                     let shown = showing == Some(it.rel.as_str());

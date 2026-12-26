@@ -1412,7 +1412,7 @@ impl App {
                 // terminal: what is typed next is not meant for that.
                 && !list.is_some_and(|(id, l)| id == s.id && s.focus_list(&ctx, l))
             {
-                s.focus_active();
+                s.focus_current();
             }
         }
     }

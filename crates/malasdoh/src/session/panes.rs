@@ -204,6 +204,13 @@ impl Session {
         }
     }
 
+    /// Give the keyboard back to the pane used last.
+    pub fn focus_current(&mut self) {
+        if let Some(p) = self.current() {
+            self.focus_pane(p);
+        }
+    }
+
     /// Give the keyboard to `pane`, one of those shown.
     pub fn focus_pane(&mut self, pane: Pane) {
         self.split_last = self.split == Some(pane);
@@ -228,13 +235,9 @@ impl Session {
         if panes.is_empty() {
             return;
         }
-        let here = self.active.and_then(|a| panes.iter().position(|p| *p == a)).unwrap_or(0) as isize;
+        let here = self.current().and_then(|a| panes.iter().position(|p| *p == a)).unwrap_or(0) as isize;
         let to = panes[(here + step).rem_euclid(panes.len() as isize) as usize];
-        if self.split == Some(to) {
-            self.split = self.active;
-        }
-        self.active = Some(to);
-        self.focus_active();
+        self.show_pane(to);
     }
 
     /// Close the pane in use, as [`Self::close_pane`].
@@ -304,14 +307,16 @@ impl Session {
         }
     }
 
-    /// Show `pane` in front. One already shown on the split side trades places.
+    /// Show `pane` and give it the keyboard. In a split view, one that is
+    /// shown stays where it is; another takes the place of the one in use.
     pub fn show_pane(&mut self, pane: Pane) {
-        if self.split == Some(pane) {
-            self.split = self.active;
-        }
-        self.active = Some(pane);
         self.compact_view = CompactView::Panes;
-        self.focus_active();
+        if self.split.is_none() || self.split != Some(pane) && self.active != Some(pane) && !self.split_last {
+            self.active = Some(pane);
+        } else if self.active != Some(pane) {
+            self.split = Some(pane);
+        }
+        self.focus_pane(pane);
     }
 
     /// Move the tab at `from` to `to`, among those of `kind`.
@@ -332,17 +337,27 @@ impl Session {
     /// Show a second pane beside the active one, or stop. With only one pane,
     /// a new terminal is opened for the other side.
     pub fn toggle_split(&mut self, shared: &Shared, settings: &Settings) {
-        if self.split.take().is_some() {
-            return;
+        if let Some(right) = self.split.take() {
+            // What was used last stays.
+            if self.split_last {
+                self.active = Some(right);
+            }
+            return self.focus_active();
         }
         let active = self.active;
         let other = self.panes().into_iter().map(|(p, _)| p).find(|p| Some(*p) != active);
         match other {
-            Some(p) => self.split = Some(p),
+            Some(p) => {
+                self.split = Some(p);
+                self.focus_pane(p);
+            }
             None if self.state == ConnState::Connected => {
                 self.open_terminal(shared, settings);
                 self.split = self.active;
                 self.active = active;
+                if let Some(p) = self.split {
+                    self.focus_pane(p);
+                }
             }
             None => {}
         }

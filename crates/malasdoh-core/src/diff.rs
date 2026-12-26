@@ -24,6 +24,9 @@ pub struct Hunk {
     pub lines: Vec<DiffLine>,
 }
 
+/// Behind a last line that has no line end, where the other version's has.
+pub const NO_LINE_END: &str = "  [no line end]";
+
 #[derive(Debug, Clone, Default)]
 pub struct Diff {
     pub hunks: Vec<Hunk>,
@@ -69,6 +72,9 @@ pub fn diff(old: &str, new: &str, context: usize) -> Diff {
                 let mut text = change.value().to_string();
                 if text.ends_with('\n') {
                     text.pop();
+                } else if kind != LineKind::Context && old.ends_with('\n') != new.ends_with('\n') {
+                    // Else the two lines look the same.
+                    text.push_str(NO_LINE_END);
                 }
                 hunk.lines.push(DiffLine {
                     kind,
@@ -250,6 +256,18 @@ pub fn unified_labeled(old: &str, new: &str, old_name: &str, new_name: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_line_end_can_be_seen() {
+        let last = |old, new| {
+            let lines = diff(old, new, 3).hunks.pop().unwrap().lines;
+            lines.into_iter().map(|l| l.text).collect::<Vec<_>>()
+        };
+        assert_eq!(last("a\nb\n", "a\nb"), ["a", "b", &format!("b{NO_LINE_END}")]);
+        assert_eq!(last("b", "b\n"), [&format!("b{NO_LINE_END}"), "b"]);
+        // The same on both sides: nothing to say.
+        assert_eq!(last("b", "c"), ["b", "c"]);
+    }
 
     #[test]
     fn counts_and_numbers() {

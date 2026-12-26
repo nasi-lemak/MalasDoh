@@ -891,7 +891,7 @@ mod tests {
         put("notes.txt");
         let s = stored_backups(tmp.path(), parse_stamp("20220101-000000Z").unwrap());
         assert_eq!((s.files, s.bytes), (4, 20));
-        let mut old: Vec<_> = s.old.iter().map(|(p, _)| file_name(p.to_str().unwrap())).collect();
+        let mut old: Vec<_> = s.old.iter().filter_map(|(p, _)| p.file_name()?.to_str()).collect();
         old.sort();
         assert_eq!(old, ["a.conf.20200101-000000Z", "a.conf.20210101-000000Z"]);
         assert_eq!(stored_backups(tmp.path(), 0).old, []);

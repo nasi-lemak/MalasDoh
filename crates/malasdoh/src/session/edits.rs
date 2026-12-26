@@ -548,7 +548,7 @@ impl Session {
             });
         } else {
             ed.message = Some((
-                format!("With your unsaved edits from {when}. Load again (⟳) gives the server's version."),
+                format!("With your unsaved edits from {when}. File ⏷ Reload from the server… drops them."),
                 false,
             ));
         }

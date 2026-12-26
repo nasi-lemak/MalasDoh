@@ -548,13 +548,7 @@ impl Editor {
                         ui.label(RichText::new(" as root ").color(s.on_danger).background_color(s.danger))
                             .on_hover_text("Read and saved with sudo");
                     }
-                    let font = egui::TextStyle::Monospace.resolve(ui.style());
-                    let wide = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
-                    let most = (ui.available_width() / wide) as usize;
-                    let path = &self.session.path;
-                    let end = crate::browser::path_end(path, |t| t.chars().count() <= most);
-                    ui.add(egui::Label::new(RichText::new(end.as_ref().unwrap_or(path)).monospace()).truncate())
-                        .on_hover_text(format!("{} on {}", self.session.path, at.who.name));
+                    crate::browser::path_label(ui, &self.session.path);
                 });
             });
         });
@@ -1433,7 +1427,7 @@ impl Editor {
             ui.set_max_width(at_most(ui, width));
             ui.heading(title);
             at.who.line(ui);
-            ui.add(egui::Label::new(RichText::new(&self.session.path).monospace()).truncate());
+            crate::browser::path_label(ui, &self.session.path);
             ui.add_space(4.0);
         };
         let wide = (ctx.content_rect().width() - 120.0).clamp(300.0, 1200.0);
@@ -1469,7 +1463,7 @@ impl Editor {
                         }
                         if !at.connected {
                             ui.colored_label(ui.visuals().warn_fg_color, "Not connected: reconnect to save.");
-                        } else if careful {
+                        } else if careful && !crate::look::is_touch(ui.ctx()) {
                             ui.label(RichText::new("Ctrl+Enter saves (production)").weak());
                         }
                     });

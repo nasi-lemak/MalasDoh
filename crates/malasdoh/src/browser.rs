@@ -1456,6 +1456,16 @@ pub(crate) fn name_dialog(
     result
 }
 
+/// A file's path in one line; a long one shows its end, which says which file
+/// it is.
+pub fn path_label(ui: &mut egui::Ui, path: &str) -> egui::Response {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let wide = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
+    let most = (ui.available_width() / wide) as usize;
+    let end = path_end(path, |t| t.chars().count() <= most);
+    ui.add(egui::Label::new(RichText::new(end.as_deref().unwrap_or(path)).monospace()).truncate()).on_hover_text(path)
+}
+
 /// A box with a folder's path. A long one shows its end, which says where you
 /// are, until the box is clicked: then all of it, selected.
 pub fn path_field(ui: &mut egui::Ui, id: egui::Id, path: &mut String, hint: &str) -> egui::Response {

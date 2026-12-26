@@ -446,7 +446,7 @@ pub async fn run(
         let limit = limit.clone();
         futs.push(async move {
             let r = async {
-                let _permit = limit.acquire_owned().await?;
+                let permit = limit.acquire_owned().await?;
                 progress.check_cancel()?;
                 match way {
                     Way::Down => download(fs, &mut task, progress).await,
@@ -455,7 +455,7 @@ pub async fn run(
                             .get(&parent(&task.remote))
                             .and_then(|names| names.as_ref())
                             .map(|names| names.contains(file_name(&task.remote)));
-                        upload(fs, &mut task, known, checker, progress).await
+                        upload(fs, &mut task, known, checker, progress, permit).await
                     }
                 }
             }
@@ -626,6 +626,7 @@ async fn upload(
     known: Option<bool>,
     checker: Option<&Checker>,
     progress: &Progress,
+    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     progress.set_current(&task.remote);
     let m = std::fs::metadata(&task.local).with_context(|| format!("reading {}", task.local.display()))?;
@@ -699,6 +700,8 @@ async fn upload(
         })?,
         (How::Over, Some(c)) => {
             progress.set_current(&format!("Replacing {}…", task.remote));
+            // All of it is there: another file can be sent meanwhile.
+            drop(permit);
             c.copy_over(&part, &task.remote).await?;
         }
         _ => {
@@ -754,17 +757,62 @@ async fn set_remote_mtime(fs: &RemoteFs, path: &str, mtime: Option<u64>) {
 // ---------------------------------------------------------------------------
 // Checksums
 
+/// Copies finished uploads into the existing files they are for, and removes
+/// them; goes on by itself if the connection goes. Says of each a status and
+/// errors, followed by `end`, which no file name can hold as it is made up
+/// each time.
+fn place_command(pairs: &[(String, String)], end: &str) -> String {
+    // The old file is emptied only once the new one was read (40), fits (41)
+    // and the old one can be written (42).
+    const SCRIPT: &str = concat!(
+        r#"LC_ALL=C; export LC_ALL; trap "" HUP PIPE; s() { wc -c < "$1"; }; "#,
+        r#"one() { n=$(s "$1") && o=$(s "$2") || return 40; n=$(($n)); o=$(($o)); "#,
+        r#"if [ "$n" -gt "$o" ]; then a=$(df -Pk -- "$2" 2>/dev/null | awk "NR==2{print \$4}"); "#,
+        r#"if [ -n "$a" ] && [ "$(((n-o)/1024))" -gt "$a" ]; then return 41; fi; fi; "#,
+        r#": >> "$2" || return 42; "#,
+        r#"cat -- "$1" > "$2" && z=$(s "$2") && [ "$(($z))" = "$n" ] || return 43; "#,
+        r#"touch -r "$1" -- "$2" 2>/dev/null; rm -f -- "$1"; return 0; }; "#,
+        r#"end=$1; shift; while [ $# -gt 1 ]; do e=$(one "$1" "$2" 2>&1); printf "%s %s%s" "$?" "$e" "$end"; shift 2; done; "#,
+        r#"exit 0"#,
+    );
+    let mut cmd = format!("sh -c {} sh {end}", shell_quote(SCRIPT));
+    for (part, target) in pairs {
+        cmd.push_str(&format!(" {} {}", shell_quote(part), shell_quote(target)));
+    }
+    cmd
+}
+
+/// What [`place_command`] said of each, in order; nothing for one whose
+/// answer is missing or cut off.
+fn place_answers<'a>(text: &'a str, end: &'a str) -> impl Iterator<Item = Option<(u32, String)>> + 'a {
+    let whole = text.rfind(end).map_or("", |at| &text[..at]);
+    whole.split(end).map(|a| {
+        let (status, why) = a.split_once(' ')?;
+        Some((status.trim().parse().ok()?, why.trim().to_string()))
+    })
+}
+
 /// Computes SHA-256 of files on the server with its own tools.
 pub struct Checker {
     conn: Arc<Connection>,
     /// As root through sudo (with this password, if it needs one).
     sudo: Option<Option<String>>,
     tool: OnceCell<Option<&'static str>>,
+    /// Finished uploads to be put in their places, and who hears of it.
+    waiting: std::sync::Mutex<std::collections::VecDeque<Waiting>>,
+    /// How many commands do that at a time.
+    runners: Semaphore,
 }
+
+/// The upload, its place, and where its status and errors go.
+type Waiting = (String, String, tokio::sync::oneshot::Sender<Option<(u32, String)>>);
+
+/// How many files one command puts in place.
+const AT_ONCE: usize = 32;
 
 impl Checker {
     pub fn new(conn: Arc<Connection>, sudo: Option<Option<String>>) -> Self {
-        Self { conn, sudo, tool: OnceCell::new() }
+        Self { conn, sudo, tool: OnceCell::new(), waiting: Default::default(), runners: Semaphore::new(3) }
     }
 
     async fn tool(&self) -> Option<&'static str> {
@@ -787,27 +835,60 @@ impl Checker {
     /// Copy the finished upload `part` into the existing file `target` and
     /// remove it. The server does it, and carries on if the connection goes.
     async fn copy_over(&self, part: &str, target: &str) -> Result<()> {
-        const SCRIPT: &str = concat!(
-            r#"LC_ALL=C; export LC_ALL; trap "" HUP PIPE; s() { wc -c < "$1" | tr -d " "; }; "#,
-            r#"n=$(s "$1") && o=$(s "$2") || exit 40; "#,
-            r#"a=$(df -Pk -- "$2" 2>/dev/null | awk "NR==2{print \$4}"); "#,
-            r#"if [ -n "$a" ] && [ "$(((n-o)/1024))" -gt "$a" ]; then exit 41; fi; "#,
-            r#": >> "$2" || exit 42; "#,
-            r#"cat -- "$1" > "$2" && [ "$(s "$2")" = "$n" ] || exit 43; "#,
-            r#"touch -r "$1" -- "$2" 2>/dev/null; rm -f -- "$1"; exit 0"#,
-        );
-        let args = format!("{} {}", shell_quote(part), shell_quote(target));
-        let r = self.exec(&format!("sh -c {} sh {args}", shell_quote(SCRIPT))).await?;
-        let why = r.stderr_text();
-        match r.status {
-            Some(0) => Ok(()),
-            Some(41) => bail!("not enough space on the server; {target} was not touched"),
-            Some(40 | 42) => bail!("{target} cannot be written, and was not touched: {why}"),
-            Some(43) => bail!(
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        self.waiting.lock().unwrap().push_back((part.to_string(), target.to_string(), tx));
+        // Whoever gets to run one takes along what waits by then, so many
+        // small files do not need a command each.
+        let answer = loop {
+            tokio::select! {
+                biased;
+                r = &mut rx => break r.ok().flatten(),
+                p = self.runners.acquire() => {
+                    let _p = p?;
+                    self.copy_waiting().await;
+                }
+            }
+        };
+        let Some((status, why)) = answer else {
+            bail!("no answer from the server while it was replacing {target}; Retry finishes it");
+        };
+        match status {
+            0 => Ok(()),
+            41 => bail!("not enough space on the server; {target} was not touched"),
+            40 | 42 => bail!("{target} cannot be written, and was not touched: {why}"),
+            43 => bail!(
                 "{target} is incomplete: the server could not write all of it ({why}). The whole new version is \
                  there as {part}; Retry puts it in place"
             ),
-            _ => bail!("no answer from the server while it was replacing {target}; Retry finishes it {why}"),
+            n => bail!("replacing {target} stopped ({n} {why}); Retry finishes it"),
+        }
+    }
+
+    /// Put up to [`AT_ONCE`] finished uploads in their places with one
+    /// command. It goes on by itself if the connection goes. Each one's
+    /// status and errors come back; those without an answer get none.
+    async fn copy_waiting(&self) {
+        let mut batch = Vec::new();
+        let mut pairs = Vec::new();
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            let mut length = 0;
+            while batch.len() < AT_ONCE && length < 16_000 {
+                let Some((part, target, tx)) = waiting.pop_front() else { break };
+                length += part.len() + target.len();
+                pairs.push((part, target));
+                batch.push(tx);
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let end = uuid::Uuid::new_v4().simple().to_string();
+        let out = self.exec(&place_command(&pairs, &end)).await;
+        let text = out.map(|r| String::from_utf8_lossy(&r.stdout).into_owned()).unwrap_or_default();
+        let mut answers = place_answers(&text, &end);
+        for tx in batch {
+            let _ = tx.send(answers.next().flatten());
         }
     }
 
@@ -916,6 +997,40 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn uploads_are_put_in_place_each_for_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).display().to_string();
+        let read = |n: &str| std::fs::read_to_string(p(n)).ok();
+        let odd = "it's 100% \u{1e}0 $(x)\n.conf";
+        for (name, text) in
+            [("a.part", "new a"), ("a", "old a, longer"), ("b", "old b"), ("c.part", "new c"), (odd, "old")]
+        {
+            std::fs::write(p(name), text).unwrap();
+        }
+        std::fs::create_dir(p("dir")).unwrap();
+        let pairs = [
+            (p("a.part"), p("a")),
+            // The upload is gone: what is there must stay.
+            (p("missing.part"), p("b")),
+            (p("c.part"), p("dir")),
+            (p("c.part"), p(odd)),
+        ];
+        let out = std::process::Command::new("sh").arg("-c").arg(place_command(&pairs, "END")).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let answers: Vec<_> = place_answers(&text, "END").collect();
+        let status: Vec<_> = answers.iter().map(|a| a.as_ref().unwrap().0).collect();
+        assert_eq!(status, [0, 40, 40, 0], "{text}");
+        assert_eq!((read("a").as_deref(), read("a.part")), (Some("new a"), None));
+        assert_eq!(read("b").as_deref(), Some("old b"));
+        assert_eq!(read(odd).as_deref(), Some("new c"));
+        // Cut off: only whole answers count.
+        let cut = &text[..text.len() - 1];
+        assert_eq!(place_answers(cut, "END").count(), 3);
+        assert_eq!(place_answers("0 EN", "END").next(), Some(None));
+    }
 
     #[test]
     fn names_that_differ_in_case_only() {

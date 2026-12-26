@@ -36,6 +36,9 @@ pub(super) enum Cmd {
     Larger,
     Smaller,
     NewTerminal,
+    LastingTerminal,
+    Compare,
+    Backups,
     CloseTab,
     Forwards,
     Reconnect,
@@ -113,6 +116,9 @@ impl Cmd {
             Cmd::Larger => ("Larger interface", "Ctrl++", "Everything; Ctrl+0 for the usual size"),
             Cmd::Smaller => ("Smaller interface", "Ctrl+-", "Everything; Ctrl+0 for the usual size"),
             Cmd::NewTerminal => ("New terminal", "Ctrl+Shift+T", ""),
+            Cmd::LastingTerminal => ("New lasting terminal", "", "Goes on when the connection drops (tmux or screen)"),
+            Cmd::Compare => ("Compare this file with…", "", "A backup, a file on this computer or on another server"),
+            Cmd::Backups => ("Backups of this file…", "", "Earlier versions, to look at or restore"),
             Cmd::CloseTab => ("Close this terminal or file", "Ctrl+Shift+W", ""),
             Cmd::Forwards => ("Port forwards…", "", "-L, -R and SOCKS"),
             Cmd::Reconnect => ("Reconnect", "", ""),
@@ -142,8 +148,11 @@ impl Cmd {
 /// Every command with a fixed name, in the order of an empty search.
 const ALL: &[Cmd] = &[
     Cmd::NewTerminal,
+    Cmd::LastingTerminal,
     Cmd::Maximise,
     Cmd::Split,
+    Cmd::Compare,
+    Cmd::Backups,
     Cmd::GoToFiles,
     Cmd::Files,
     Cmd::LocalFiles,
@@ -202,6 +211,9 @@ fn also(c: Cmd) -> &'static str {
     match c {
         Cmd::NewConnection => "add host server session",
         Cmd::NewTerminal => "shell console tab",
+        Cmd::LastingTerminal => "persistent tmux screen detach attach",
+        Cmd::Compare => "diff difference",
+        Cmd::Backups => "undo restore previous versions rollback",
         Cmd::Forwards => "tunnel socks proxy",
         Cmd::EditConnection => "settings properties host",
         Cmd::Disconnect | Cmd::CloseConnection => "log out exit",
@@ -284,6 +296,8 @@ impl App {
         let up = s.is_some_and(|s| s.state == ConnState::Connected);
         match cmd {
             Cmd::NewTerminal | Cmd::FindFiles | Cmd::Sync | Cmd::Patch | Cmd::Root | Cmd::Disconnect => up,
+            Cmd::LastingTerminal => up,
+            Cmd::Compare | Cmd::Backups => up && s.is_some_and(|s| matches!(s.active, Some(Pane::Editor(_)))),
             Cmd::Split | Cmd::CloseTab => s.is_some_and(|s| s.active.is_some()),
             Cmd::Maximise | Cmd::GoToFiles | Cmd::Files | Cmd::LocalFiles => s.is_some() && !self.compact,
             Cmd::Forwards | Cmd::CloseConnection | Cmd::EditConnection => s.is_some(),
@@ -365,6 +379,16 @@ impl App {
                 }
             }
             Cmd::NewTerminal => session.into_iter().for_each(|s| s.open_terminal(&shared, &settings)),
+            Cmd::LastingTerminal => session.into_iter().for_each(|s| s.open_lasting_terminal(None, &shared, &settings)),
+            Cmd::Compare | Cmd::Backups => {
+                use crate::editor::EditorAction as E;
+                if let Some(s) = session
+                    && let Some(Pane::Editor(id)) = s.active
+                {
+                    let act = if cmd == Cmd::Compare { E::Compare } else { E::Backups };
+                    s.editor_action(id, act, &shared, &settings);
+                }
+            }
             Cmd::CloseTab => session.into_iter().for_each(|s| s.close_active()),
             Cmd::Forwards => session.into_iter().for_each(|s| s.forwards.open = !s.forwards.open),
             Cmd::FindFiles => session.into_iter().for_each(|s| s.browser_action(A::OpenFind, &shared, &settings)),

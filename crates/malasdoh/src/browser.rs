@@ -599,75 +599,77 @@ impl Browser {
         {
             actions.push(Action::UploadPick);
         }
-        ui.add_enabled_ui(ready, |ui| {
-            ui.menu_button("New ⏷", |ui| {
-                if ui.add(egui::Button::new("Folder…").shortcut_text("Ctrl+Shift+N")).clicked() {
-                    self.dialog = Dialog::NewFolder { dir: dir.clone(), name: String::new() };
-                }
-                if ui.button("File…").clicked() {
-                    self.dialog = Dialog::NewFile { dir: dir.clone(), name: String::new() };
-                }
-                if ui.button("Symbolic link…").clicked() {
-                    self.dialog = Dialog::Symlink { dir: dir.clone(), name: String::new(), target: String::new() };
-                }
-            });
-            ui.menu_button("Terminal ⏷", |ui| {
-                if ui.button("Open a terminal here").clicked() {
-                    actions.push(Action::TerminalHere(dir.clone()));
-                    ui.close();
-                }
-                if ui
-                    .button("Type cd into the open terminal")
-                    .on_hover_text("Only when its shell is waiting for a command: it goes to whatever is running")
-                    .clicked()
-                {
-                    actions.push(Action::CdInTerminal(dir.clone()));
-                    ui.close();
-                }
-                ui.separator();
-                let known = self.terminal_dir.clone();
-                let r = ui.add_enabled(known.is_some(), egui::Button::new("Show the terminal's folder"));
-                let r = r.on_disabled_hover_text(
-                    "The terminal has not said which folder it is in. Turn on \"Follow the terminal's folder\" in the \
+        // Not in a group of its own: that would wrap as one.
+        if !ready {
+            ui.disable();
+        }
+        ui.menu_button("New ⏷", |ui| {
+            if ui.add(egui::Button::new("Folder…").shortcut_text("Ctrl+Shift+N")).clicked() {
+                self.dialog = Dialog::NewFolder { dir: dir.clone(), name: String::new() };
+            }
+            if ui.button("File…").clicked() {
+                self.dialog = Dialog::NewFile { dir: dir.clone(), name: String::new() };
+            }
+            if ui.button("Symbolic link…").clicked() {
+                self.dialog = Dialog::Symlink { dir: dir.clone(), name: String::new(), target: String::new() };
+            }
+        });
+        ui.menu_button("Terminal ⏷", |ui| {
+            if ui.button("Open a terminal here").clicked() {
+                actions.push(Action::TerminalHere(dir.clone()));
+                ui.close();
+            }
+            if ui
+                .button("Type cd into the open terminal")
+                .on_hover_text("Only when its shell is waiting for a command: it goes to whatever is running")
+                .clicked()
+            {
+                actions.push(Action::CdInTerminal(dir.clone()));
+                ui.close();
+            }
+            ui.separator();
+            let known = self.terminal_dir.clone();
+            let r = ui.add_enabled(known.is_some(), egui::Button::new("Show the terminal's folder"));
+            let r = r.on_disabled_hover_text(
+                "The terminal has not said which folder it is in. Turn on \"Follow the terminal's folder\" in the \
                      connection's settings.",
-                );
-                if let Some(d) = known.filter(|_| r.clicked()) {
-                    actions.push(Action::TerminalFolder(d));
-                    ui.close();
-                }
-            });
-            ui.menu_button("More ⏷", |ui| {
-                if ui.button("Find files…").on_hover_text("By name or contents, in this folder and below").clicked() {
-                    actions.push(Action::OpenFind);
-                    ui.close();
-                }
-                if ui
-                    .button("Sync with a folder on this computer…")
-                    .on_hover_text("Compare first; then choose what to copy")
-                    .clicked()
-                {
-                    actions.push(Action::OpenSync);
-                    ui.close();
-                }
-                if ui
-                    .button("Apply a patch…")
-                    .on_hover_text("diff -u or git diff, checked before anything is written")
-                    .clicked()
-                {
-                    actions.push(Action::OpenPatch);
-                    ui.close();
-                }
-                ui.separator();
-                let root = if self.root { "Stop browsing as root" } else { "Browse as root…" };
-                if ui
-                    .add_enabled(!self.root_pending, egui::Button::new(root))
-                    .on_hover_text("See, transfer and edit files as root, with sudo. The list says so while it lasts.")
-                    .clicked()
-                {
-                    actions.push(Action::ToggleRoot);
-                    ui.close();
-                }
-            });
+            );
+            if let Some(d) = known.filter(|_| r.clicked()) {
+                actions.push(Action::TerminalFolder(d));
+                ui.close();
+            }
+        });
+        ui.menu_button("More ⏷", |ui| {
+            if ui.button("Find files…").on_hover_text("By name or contents, in this folder and below").clicked() {
+                actions.push(Action::OpenFind);
+                ui.close();
+            }
+            if ui
+                .button("Sync with a folder on this computer…")
+                .on_hover_text("Compare first; then choose what to copy")
+                .clicked()
+            {
+                actions.push(Action::OpenSync);
+                ui.close();
+            }
+            if ui
+                .button("Apply a patch…")
+                .on_hover_text("diff -u or git diff, checked before anything is written")
+                .clicked()
+            {
+                actions.push(Action::OpenPatch);
+                ui.close();
+            }
+            ui.separator();
+            let root = if self.root { "Stop browsing as root" } else { "Browse as root…" };
+            if ui
+                .add_enabled(!self.root_pending, egui::Button::new(root))
+                .on_hover_text("See, transfer and edit files as root, with sudo. The list says so while it lasts.")
+                .clicked()
+            {
+                actions.push(Action::ToggleRoot);
+                ui.close();
+            }
         });
     }
 

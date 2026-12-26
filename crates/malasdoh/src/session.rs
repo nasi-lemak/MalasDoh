@@ -1077,7 +1077,12 @@ impl Session {
             SessionMsg::Listing { seq, path, result } => {
                 if seq == self.listing {
                     self.moving = false;
-                    self.browser.set_listing(path, result);
+                    // Without a connection, the line above says why.
+                    if result.is_ok() || self.state == ConnState::Connected {
+                        self.browser.set_listing(path, result);
+                    } else {
+                        self.browser.loading = false;
+                    }
                 }
             }
             SessionMsg::NotAFolder { seq, path } => {

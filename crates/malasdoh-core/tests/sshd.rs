@@ -2004,3 +2004,60 @@ async fn a_file_in_an_older_encoding_keeps_it() {
     assert_eq!(std::fs::read(&path).unwrap(), b"name = caf\xe9\r\nx = 2 \xfc\r\n");
     assert_eq!(s.base_text, "name = café\nx = 2 ü\n");
 }
+
+/// Speed of large and of many small files, and what connecting again and
+/// again leaves behind. Run with `cargo test --release -p malasdoh-core
+/// --test sshd throughput -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn throughput_and_leaks() {
+    use malasdoh_core::transfer::{self, Checker, TransferOptions};
+    let Some(env) = Env::new() else { return };
+    let local = tempfile::tempdir().unwrap();
+    let many = local.path().join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..2000u32 {
+        std::fs::write(many.join(format!("f{i}.txt")), noise(2048, i as u64)).unwrap();
+    }
+    let big = local.path().join("big.bin");
+    std::fs::write(&big, noise(200 << 20, 3)).unwrap();
+    let conn = Arc::new(ssh::connect(vec![env.profile()], &env.ctx(TestPrompter::accepting())).await.unwrap());
+    let fs = conn.open_sftp().await.unwrap();
+    let checker = Checker::new(conn.clone(), None);
+    let opts = TransferOptions::default();
+    for (name, src) in [("2000 x 2 KiB", &many), ("1 x 200 MiB", &big)] {
+        let dest = format!("{}/t{}", env.scratch(), name.len());
+        std::fs::create_dir_all(&dest).unwrap();
+        for what in ["upload, new", "upload, over the old"] {
+            let mut job = transfer::plan_upload(std::slice::from_ref(src), &dest, &opts).unwrap();
+            let t = std::time::Instant::now();
+            transfer::run(&fs, &mut job, &opts, &Progress::default(), opts.limit(), Some(&checker)).await.unwrap();
+            assert!(job.is_finished());
+            eprintln!("{name}: {what}: {:.1?}", t.elapsed());
+        }
+        let back = local.path().join(format!("back{}", name.len()));
+        std::fs::create_dir_all(&back).unwrap();
+        let from = format!("{dest}/{}", src.file_name().unwrap().to_str().unwrap());
+        let t = std::time::Instant::now();
+        let mut job = transfer::plan_download(&fs, &[from], &back, &opts).await.unwrap();
+        transfer::run(&fs, &mut job, &opts, &Progress::default(), opts.limit(), Some(&checker)).await.unwrap();
+        assert!(job.is_finished());
+        eprintln!("{name}: download: {:.1?}", t.elapsed());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let memory = || {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap();
+            s.lines().find(|l| l.starts_with("VmRSS")).unwrap().to_string()
+        };
+        for round in 0..=100 {
+            if round % 50 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                eprintln!("after {round} connections: {} open files, {}", files(), memory());
+            }
+            let c = Arc::new(ssh::connect(vec![env.profile()], &env.ctx(TestPrompter::accepting())).await.unwrap());
+            c.open_sftp().await.unwrap().list("/").await.unwrap();
+        }
+    }
+}

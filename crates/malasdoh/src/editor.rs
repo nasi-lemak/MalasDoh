@@ -341,11 +341,20 @@ struct Find {
     query: String,
     with: String,
     case_sensitive: bool,
+    /// `query` is a regular expression; its error, if it is not one yet.
+    regex: bool,
+    error: Option<String>,
     /// Byte ranges of matches, and what they were computed for.
     matches: Vec<std::ops::Range<usize>>,
     key: u64,
     current: usize,
     focus: bool,
+}
+
+impl Find {
+    fn expression(&self) -> Option<Result<regex::Regex, String>> {
+        (self.regex && !self.query.is_empty()).then(|| textops::expression(&self.query, self.case_sensitive))
+    }
 }
 
 impl Editor {
@@ -936,12 +945,20 @@ impl Editor {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&self.text, &self.find.query, self.find.case_sensitive).hash(&mut h);
+            (&self.text, &self.find.query, self.find.case_sensitive, self.find.regex).hash(&mut h);
             h.finish()
         };
         if key != self.find.key {
             self.find.key = key;
-            self.find.matches = textops::find_all(&self.text, &self.find.query, self.find.case_sensitive);
+            self.find.error = None;
+            self.find.matches = match self.find.expression() {
+                None => textops::find_all(&self.text, &self.find.query, self.find.case_sensitive),
+                Some(Ok(e)) => e.find_iter(&self.text).map(|m| m.range()).collect(),
+                Some(Err(e)) => {
+                    self.find.error = Some(e);
+                    Vec::new()
+                }
+            };
             self.find.current = self.find.current.min(self.find.matches.len().saturating_sub(1));
         }
     }
@@ -984,6 +1001,7 @@ impl Editor {
                 }
                 if ui.small_button("✖").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     close = true;
+                    self.focus_text = true;
                 }
             });
             if let Some(n) = go {
@@ -1003,6 +1021,7 @@ impl Editor {
         let mut step = 0;
         let mut replace_one = false;
         let mut replace_all = false;
+        let (mut left, mut shut) = (false, false);
         ui.horizontal(|ui| {
             let arrow = if self.find.replace_open { "⏷" } else { "⏵" };
             if ui.small_button(arrow).on_hover_text("Replace (Ctrl+H)").clicked() {
@@ -1018,8 +1037,12 @@ impl Editor {
                 r.request_focus();
             }
             ui.toggle_value(&mut self.find.case_sensitive, "Aa").on_hover_text("Match case");
+            ui.toggle_value(&mut self.find.regex, ".*")
+                .on_hover_text("Regular expression; $1 in Replace is what its first ( ) found");
             if self.find.query.is_empty() {
                 ui.label(RichText::new("").weak());
+            } else if let Some(e) = &self.find.error {
+                ui.colored_label(ui.visuals().warn_fg_color, e);
             } else if n == 0 {
                 ui.colored_label(ui.visuals().warn_fg_color, "no matches");
             } else {
@@ -1031,21 +1054,29 @@ impl Editor {
             if ui.small_button("⬇").on_hover_text("Next (F3, Enter)").clicked() {
                 step = 1;
             }
-            if ui.small_button("✖").clicked() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
-                self.find.open = false;
-            }
+            // Escape has taken the keyboard from the box by now.
+            left |= r.has_focus() || r.lost_focus();
+            shut = ui.small_button("✖").clicked();
         });
         if self.find.replace_open {
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
                 ui.label("Replace:");
-                ui.add(egui::TextEdit::singleline(&mut self.find.with).desired_width(220.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.find.with).desired_width(220.0));
+                left |= r.has_focus() || r.lost_focus();
                 replace_one = ui.add_enabled(n > 0, egui::Button::new("Replace")).clicked();
                 replace_all = ui.add_enabled(n > 0, egui::Button::new(format!("Replace all ({n})"))).clicked();
             });
         }
         if replace_one && let Some(r) = self.find.matches.get(self.find.current).cloned() {
-            self.text.replace_range(r, &self.find.with);
+            let mut with = self.find.with.clone();
+            if let Some(Ok(e)) = self.find.expression()
+                && let Some(c) = e.captures_at(&self.text, r.start)
+            {
+                with.clear();
+                c.expand(&self.find.with, &mut with);
+            }
+            self.text.replace_range(r, &with);
             self.update_matches();
             if !self.find.matches.is_empty() {
                 // The next match now sits at the same index.
@@ -1054,12 +1085,22 @@ impl Editor {
             }
         }
         if replace_all {
-            let n = textops::replace_all(&mut self.text, &self.find.query, &self.find.with, self.find.case_sensitive);
+            let n = match self.find.expression() {
+                Some(Ok(e)) => textops::replace_all_matching(&mut self.text, &e, &self.find.with),
+                Some(Err(_)) => 0,
+                None => {
+                    textops::replace_all(&mut self.text, &self.find.query, &self.find.with, self.find.case_sensitive)
+                }
+            };
             self.message = Some((format!("Replaced {n} {}.", if n == 1 { "match" } else { "matches" }), false));
             self.update_matches();
         }
         if step != 0 {
             self.step_match(step);
+        }
+        if shut || (left && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
+            self.find.open = false;
+            self.focus_text = true;
         }
     }
 
@@ -1761,6 +1802,26 @@ mod tests {
             got = e.ui(ui, &at).or(got.take());
         });
         got
+    }
+
+    #[test]
+    fn escape_closes_find_and_goes_back_to_the_text() {
+        let mut e = editor("a\n", "a\n");
+        e.find.open = true;
+        e.find.focus = true;
+        // Opened, then Escape, which egui takes the focus away for.
+        let ctx = egui::Context::default();
+        let at = Place { who: &who(""), connected: true, font_size: 13.0, review: true };
+        crate::testui::frame(&ctx, vec![], |ui| drop(e.ui(ui, &at)));
+        crate::testui::frame(&ctx, vec![], |ui| drop(e.ui(ui, &at)));
+        let esc = crate::testui::key(Key::Escape, Modifiers::NONE);
+        crate::testui::frame(&ctx, vec![esc], |ui| drop(e.ui(ui, &at)));
+        assert!(!e.find.open);
+        for _ in 0..2 {
+            crate::testui::frame(&ctx, vec![], |ui| drop(e.ui(ui, &at)));
+        }
+        crate::testui::frame(&ctx, vec![egui::Event::Text("x".into())], |ui| drop(e.ui(ui, &at)));
+        assert_eq!(e.text, "xa\n");
     }
 
     #[test]

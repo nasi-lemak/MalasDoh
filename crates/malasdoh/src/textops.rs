@@ -287,6 +287,26 @@ pub fn find_all(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<usiz
     out
 }
 
+/// What is typed in Find as a regular expression; `^` and `$` are the ends of
+/// a line. The error is for people.
+pub fn expression(query: &str, case_sensitive: bool) -> Result<regex::Regex, String> {
+    let made = regex::RegexBuilder::new(query).multi_line(true).case_insensitive(!case_sensitive).build();
+    made.map_err(|e| match e {
+        // The last line says what is wrong, the others point at it.
+        regex::Error::Syntax(s) => s.lines().last().unwrap_or_default().trim_start_matches("error: ").to_string(),
+        e => e.to_string(),
+    })
+}
+
+/// Replace every match of an expression, with `$1` for its groups.
+pub fn replace_all_matching(text: &mut String, find: &regex::Regex, with: &str) -> usize {
+    let n = find.find_iter(text).count();
+    if n > 0 {
+        *text = find.replace_all(text, with).into_owned();
+    }
+    n
+}
+
 /// Replace every match; returns how many were replaced.
 pub fn replace_all(text: &mut String, query: &str, with: &str, case_sensitive: bool) -> usize {
     let hits = find_all(text, query, case_sensitive);
@@ -325,6 +345,18 @@ pub fn line_of(text: &str, bi: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_and_replaces_expressions() {
+        let mut t = String::from("listen 80;\nListen 8080;\n# end\n");
+        let e = expression(r"^listen (\d+);$", false).unwrap();
+        assert_eq!(e.find_iter(&t).map(|m| m.range()).collect::<Vec<_>>(), [0..10, 11..23]);
+        assert_eq!(replace_all_matching(&mut t, &e, "listen [::]:$1;"), 2);
+        assert_eq!(t, "listen [::]:80;\nlisten [::]:8080;\n# end\n");
+        // An empty match is one too: a sign before every line.
+        assert_eq!(replace_all_matching(&mut t, &expression("^l", true).unwrap(), "#l"), 2);
+        assert!(expression("(", true).unwrap_err().contains("unclosed group"));
+    }
 
     #[test]
     fn detects_indentation() {

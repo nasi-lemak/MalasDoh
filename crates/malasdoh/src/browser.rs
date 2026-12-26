@@ -1642,7 +1642,7 @@ mod tests {
                     let paths: Vec<String> = b.entries.iter().map(|e| e.path.clone()).collect();
                     b.sel.select_all(&paths);
                 }
-                for _ in 0..3 {
+                for _ in 0..if n > 10_000 { 1 } else { 3 } {
                     crate::testui::frame(&ctx, vec![], |ui| drop(b.ui(ui, &who(""), true)));
                 }
                 let t = std::time::Instant::now();

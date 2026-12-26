@@ -100,6 +100,10 @@ pub struct FileTask {
     /// about replacing it. What turns up there later is left alone.
     pub replaces: Option<bool>,
     how: How,
+    /// The server may have stopped half way while putting the upload over the
+    /// file it is for: that file is not to be trusted, and the upload is the
+    /// only whole copy there.
+    broken: bool,
     verified: bool,
 }
 
@@ -130,6 +134,7 @@ impl FileTask {
             resume: false,
             replaces: None,
             how: How::Undecided,
+            broken: false,
             verified: false,
         }
     }
@@ -144,6 +149,8 @@ pub struct Job {
     pub files: Vec<FileTask>,
     /// Left out (symlinks, special files, unsafe names, skip patterns).
     pub skipped: Vec<String>,
+    /// Folders that could not be read, and why: nothing in them is copied.
+    pub unreadable: Vec<String>,
     /// Why files were not compared by checksum, if they were not.
     pub unverified: Option<String>,
 }
@@ -179,15 +186,15 @@ impl Job {
             .collect()
     }
 
-    /// Files written straight into and not finished: what the server has is
-    /// incomplete until the job is resumed.
+    /// Files written straight into and not finished, or whose replacing broke
+    /// off: what the server has is incomplete until the job is resumed.
     pub fn incomplete_on_server(&self) -> Vec<String> {
         if self.way != Way::Up {
             return Vec::new();
         }
         self.files
             .iter()
-            .filter(|f| f.status != Status::Done && f.resume && f.how == How::InPlace)
+            .filter(|f| f.status != Status::Done && (f.broken || f.resume && f.how == How::InPlace))
             .map(|f| f.remote.clone())
             .collect()
     }
@@ -260,9 +267,14 @@ fn walk_local(local: &Path, remote: &str, rel: &str, opts: &TransferOptions, job
     }
     if m.is_dir() {
         job.remote_dirs.push(remote.to_string());
-        let mut entries: Vec<_> = std::fs::read_dir(local)
-            .with_context(|| format!("reading {}", local.display()))?
-            .collect::<std::io::Result<_>>()?;
+        let mut entries: Vec<_> = match std::fs::read_dir(local).and_then(|d| d.collect::<std::io::Result<_>>()) {
+            Ok(entries) => entries,
+            Err(e) if !top => {
+                job.unreadable.push(format!("{rel}: {e}"));
+                return Ok(());
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", local.display())),
+        };
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let name = e.file_name().to_string_lossy().to_string();
@@ -354,8 +366,18 @@ async fn walk_remote(
     opts: &TransferOptions,
     job: &mut Job,
 ) -> Result<()> {
+    let entries = match fs.list(remote).await {
+        Ok(entries) => entries,
+        // One folder inside that is not for us; without a connection, the
+        // one it is in cannot be looked at either.
+        Err(e) if rel.contains('/') && fs.stat(&parent(remote)).await.is_ok() => {
+            job.unreadable.push(format!("{rel}: {e:#}"));
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     job.local_dirs.push(local.to_path_buf());
-    for e in fs.list(remote).await? {
+    for e in entries {
         let r = format!("{rel}/{}", e.name);
         if skip(opts, &r) {
             job.skipped.push(r);
@@ -498,14 +520,15 @@ pub async fn run(
 }
 
 /// Remove what unfinished files left behind (not files written in place,
-/// which are the user's own files: those can still be finished).
+/// which are the user's own files: those can still be finished, nor an
+/// upload whose place on the server was left half written).
 pub async fn discard_partials(fs: &RemoteFs, job: &mut Job) {
     for f in job.files.iter_mut().filter(|f| f.status != Status::Done && f.resume) {
         match job.way {
             Way::Down => {
                 let _ = std::fs::remove_file(local_part(&f.local));
             }
-            Way::Up if f.how == How::InPlace => continue,
+            Way::Up if f.how == How::InPlace || f.broken => continue,
             Way::Up if !fs.is_shell() => {
                 let _ = fs.remove_file(&remote_part(&f.remote)).await;
             }
@@ -655,11 +678,14 @@ async fn upload(
             How::New
         }
         (_, None) => How::New,
-        (How::InPlace, Some(_)) => How::InPlace,
+        (How::InPlace, Some(_)) if task.resume => How::InPlace,
         (How::New | How::Undecided, Some(_)) if task.resume || task.replaces == Some(false) => {
             // Or it is this very file, put there just as the connection went.
             let there = match checker {
-                Some(c) => c.sha256(std::slice::from_ref(&task.remote)).await.ok().and_then(|mut h| h.pop()).flatten(),
+                Some(c) => tokio::select! {
+                    h = c.sha256(std::slice::from_ref(&task.remote)) => h.ok().and_then(|mut h| h.pop()).flatten(),
+                    _ = progress.stopped(Duration::ZERO) => bail!(crate::ssh::Cancelled),
+                },
                 None => None,
             };
             if there.is_none() || there != Some(local_sha256(&task.local).await?) {
@@ -687,7 +713,7 @@ async fn upload(
             Ok(()) => {}
             // No new files in that folder, but the file itself may be
             // writable all the same.
-            Err(e) if task.how == How::Over && !task.resume && !e.is::<crate::ssh::Cancelled>() => {
+            Err(e) if task.how == How::Over && !task.resume && refused(&e) => {
                 task.how = How::InPlace;
             }
             Err(e) => return Err(e),
@@ -702,7 +728,19 @@ async fn upload(
             progress.set_current(&format!("Replacing {}…", task.remote));
             // All of it is there: another file can be sent meanwhile.
             drop(permit);
-            c.copy_over(&part, &task.remote).await?;
+            let placed = tokio::select! {
+                r = c.copy_over(&part, &task.remote) => r,
+                // Usually done in a moment. If not, the server does not stop
+                // half way, and this need not wait for it.
+                _ = progress.stopped(Duration::from_secs(3)) => Err(Broken(format!(
+                    "stopped while the server was still replacing {}, which it goes on with by itself; Retry makes \
+                     sure of it",
+                    task.remote
+                ))
+                .into()),
+            };
+            task.broken = placed.as_ref().is_err_and(|e| e.is::<Broken>());
+            placed?;
         }
         _ => {
             let start = if task.resume { existing.unwrap_or(0) } else { 0 };
@@ -713,6 +751,16 @@ async fn upload(
     task.resume = false;
     progress.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+/// The server said no, rather than nothing.
+fn refused(e: &anyhow::Error) -> bool {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    e.chain().any(|c| match c.downcast_ref::<Error>() {
+        Some(Error::Status(s)) => matches!(s.status_code, StatusCode::PermissionDenied | StatusCode::Failure),
+        _ => false,
+    })
 }
 
 /// Send the file to `target`, continuing after the `have` bytes that are
@@ -762,15 +810,26 @@ async fn set_remote_mtime(fs: &RemoteFs, path: &str, mtime: Option<u64>) {
 /// errors, followed by `end`, which no file name can hold as it is made up
 /// each time.
 fn place_command(pairs: &[(String, String)], end: &str) -> String {
-    // The old file is emptied only once the new one was read (40), fits (41)
-    // and the old one can be written (42).
+    // The old file is touched only once the new one was read (40), looks to
+    // fit (41) and the old one can be written (42). Then first what makes it
+    // longer, behind its end: with that there is room for all of it, and
+    // without, it is cut to what it was. The rest goes over what is there.
     const SCRIPT: &str = concat!(
         r#"LC_ALL=C; export LC_ALL; trap "" HUP PIPE; s() { wc -c < "$1"; }; "#,
+        r#"cut() { dd if=/dev/null of="$1" bs=1 seek="$2" count=0 2>/dev/null; }; "#,
         r#"one() { n=$(s "$1") && o=$(s "$2") || return 40; n=$(($n)); o=$(($o)); "#,
-        r#"if [ "$n" -gt "$o" ]; then a=$(df -Pk -- "$2" 2>/dev/null | awk "NR==2{print \$4}"); "#,
-        r#"if [ -n "$a" ] && [ "$(((n-o)/1024))" -gt "$a" ]; then return 41; fi; fi; "#,
-        r#": >> "$2" || return 42; "#,
-        r#"cat -- "$1" > "$2" && z=$(s "$2") && [ "$(($z))" = "$n" ] || return 43; "#,
+        r#"if [ "$n" -gt 1048576 ]; then "#,
+        r#"a=$(df -Pk -- "$2" 2>/dev/null | awk "NR==2{print \$4}"); "#,
+        // What the old one really takes: less than its size with holes in it.
+        r#"u=$(du -k -- "$2" 2>/dev/null | awk "NR==1{print \$1}"); "#,
+        r#"if [ -n "$a" ] && [ "$((n/1024))" -gt "$((a+${u:-0}))" ]; then return 41; fi; fi; "#,
+        // Not `:`, which ends some shells when it cannot write.
+        r#"true >> "$2" || return 42; "#,
+        r#"if [ "$n" -gt "$o" ]; then tail -c "+$((o+1))" < "$1" >> "$2"; z=$(s "$2") && [ "$(($z))" = "$n" ] || { "#,
+        r#"cut "$2" "$o"; z=$(s "$2") && [ "$(($z))" = "$o" ] && return 41; return 43; }; fi; "#,
+        r#"[ "$o" = 0 ] || d=$(dd if="$1" of="$2" bs=1048576 count="$(((o+1048575)/1048576))" conv=notrunc 2>&1) || "#,
+        r#"{ echo "$d" | grep -v records; return 43; }; "#,
+        r#"if [ "$n" -lt "$o" ]; then cut "$2" "$n"; fi; z=$(s "$2") && [ "$(($z))" = "$n" ] || return 43; "#,
         r#"touch -r "$1" -- "$2" 2>/dev/null; rm -f -- "$1"; return 0; }; "#,
         r#"end=$1; shift; while [ $# -gt 1 ]; do e=$(one "$1" "$2" 2>&1); printf "%s %s%s" "$?" "$e" "$end"; shift 2; done; "#,
         r#"exit 0"#,
@@ -805,7 +864,28 @@ pub struct Checker {
 }
 
 /// The upload, its place, and where its status and errors go.
-type Waiting = (String, String, tokio::sync::oneshot::Sender<Option<(u32, String)>>);
+type Waiting = (String, String, tokio::sync::oneshot::Sender<Placed>);
+
+/// The status and errors of putting one in place.
+enum Placed {
+    Said(u32, String),
+    /// The command did not run at all.
+    NotTried(String),
+    /// Nobody knows, and why.
+    Unknown(String),
+}
+
+/// An upload was not put in its place in full, or nobody knows.
+#[derive(Debug)]
+struct Broken(String);
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broken {}
 
 /// How many files one command puts in place.
 const AT_ONCE: usize = 32;
@@ -842,31 +922,39 @@ impl Checker {
         let answer = loop {
             tokio::select! {
                 biased;
-                r = &mut rx => break r.ok().flatten(),
+                r = &mut rx => break r.unwrap_or_else(|_| Placed::Unknown("stopped".into())),
                 p = self.runners.acquire() => {
                     let _p = p?;
                     self.copy_waiting().await;
                 }
             }
         };
-        let Some((status, why)) = answer else {
-            bail!("no answer from the server while it was replacing {target}; Retry finishes it");
+        let (status, why) = match answer {
+            Placed::Said(status, why) => (status, why),
+            Placed::NotTried(why) => bail!("{target} was not touched: {why}"),
+            Placed::Unknown(why) => {
+                return Err(Broken(format!(
+                    "no answer from the server while it was replacing {target} ({why}); Retry finishes it"
+                ))
+                .into());
+            }
         };
         match status {
             0 => Ok(()),
             41 => bail!("not enough space on the server; {target} was not touched"),
             40 | 42 => bail!("{target} cannot be written, and was not touched: {why}"),
-            43 => bail!(
+            43 => Err(Broken(format!(
                 "{target} is incomplete: the server could not write all of it ({why}). The whole new version is \
                  there as {part}; Retry puts it in place"
-            ),
-            n => bail!("replacing {target} stopped ({n} {why}); Retry finishes it"),
+            ))
+            .into()),
+            n => Err(Broken(format!("replacing {target} stopped ({n} {why}); Retry finishes it")).into()),
         }
     }
 
     /// Put up to [`AT_ONCE`] finished uploads in their places with one
     /// command. It goes on by itself if the connection goes. Each one's
-    /// status and errors come back; those without an answer get none.
+    /// status and errors go to who waits for them.
     async fn copy_waiting(&self) {
         let mut batch = Vec::new();
         let mut pairs = Vec::new();
@@ -884,11 +972,28 @@ impl Checker {
             return;
         }
         let end = uuid::Uuid::new_v4().simple().to_string();
-        let out = self.exec(&place_command(&pairs, &end)).await;
-        let text = out.map(|r| String::from_utf8_lossy(&r.stdout).into_owned()).unwrap_or_default();
+        let (text, tried, why) = match self.exec(&place_command(&pairs, &end)).await {
+            Ok(r) => {
+                let text = String::from_utf8_lossy(&r.stdout).into_owned();
+                // The script itself always ends well: this is sudo, or a
+                // server that runs no commands.
+                let tried = !r.refused && (!text.is_empty() || matches!(r.status, None | Some(0)));
+                let why = match r.stderr_text() {
+                    e if !e.is_empty() => e,
+                    _ if r.refused => "the server does not run commands".into(),
+                    _ => "it broke off".into(),
+                };
+                (text, tried, why)
+            }
+            Err(e) => (String::new(), true, format!("{e:#}")),
+        };
         let mut answers = place_answers(&text, &end);
         for tx in batch {
-            let _ = tx.send(answers.next().flatten());
+            let _ = tx.send(match answers.next().flatten() {
+                Some((status, why)) => Placed::Said(status, why),
+                None if tried => Placed::Unknown(why.clone()),
+                None => Placed::NotTried(why.clone()),
+            });
         }
     }
 
@@ -958,7 +1063,11 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
     };
     progress.set_current(&format!("Comparing checksums of {} files…", idx.len()));
     let paths: Vec<String> = idx.iter().map(|&i| job.files[i].remote.clone()).collect();
-    let remote = match checker.sha256(&paths).await {
+    let remote = tokio::select! {
+        r = checker.sha256(&paths) => r,
+        _ = progress.stopped(Duration::ZERO) => Err(anyhow::anyhow!("stopped before the checksums were compared")),
+    };
+    let remote = match remote {
         Ok(h) => h,
         Err(e) => {
             job.unverified = Some(format!("{e:#}"));
@@ -979,6 +1088,9 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
                 f.status =
                     Status::Failed("the copy's checksum differs from the original; Retry copies it again".into());
                 f.resume = false;
+                // What is there now is this copy: it may be replaced.
+                f.how = How::Undecided;
+                f.replaces = Some(true);
             }
             Err(e) => {
                 f.status = Status::Failed(format!("{e:#}"));
@@ -997,6 +1109,19 @@ async fn verify(job: &mut Job, progress: &Progress, checker: Option<&Checker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_left_half_written_is_told() {
+        let mut f = FileTask::new("/x/a".into(), "/srv/a".into(), 1, None, None);
+        (f.how, f.resume) = (How::Over, true);
+        f.status = Status::Failed("no answer".into());
+        let mut job = Job { files: vec![f], ..Default::default() };
+        // The old one is whole...
+        assert!(job.incomplete_on_server().is_empty());
+        // ...unless putting the new one over it broke off.
+        job.files[0].broken = true;
+        assert_eq!(job.incomplete_on_server(), ["/srv/a"]);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1026,6 +1151,45 @@ mod tests {
         assert_eq!((read("a").as_deref(), read("a.part")), (Some("new a"), None));
         assert_eq!(read("b").as_deref(), Some("old b"));
         assert_eq!(read(odd).as_deref(), Some("new c"));
+        // No room for all of it: the old one is as it was, to the byte. (A
+        // limit on the size of files stands in for a full disk.)
+        std::fs::write(p("e.part"), "n".repeat(60_000)).unwrap();
+        std::fs::write(p("e"), "old e").unwrap();
+        let limited = format!("trap '' XFSZ; ulimit -f 40; {}", place_command(&[(p("e.part"), p("e"))], "END"));
+        let out = std::process::Command::new("sh").arg("-c").arg(limited).output().unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(place_answers(&said, "END").next().flatten().unwrap().0, 41, "{said}");
+        assert_eq!((read("e").as_deref(), read("e.part").map(|t| t.len())), (Some("old e"), Some(60_000)));
+        // Longer, shorter, empty, and over more than a block.
+        for (old, new) in [(5, 3_000_000), (3_000_000, 7), (2_500_000, 2_600_000), (9, 0), (0, 9), (4, 4)] {
+            let text: String = (0..new).map(|i| char::from(b'a' + (i % 23) as u8)).collect();
+            std::fs::write(p("f"), "#".repeat(old)).unwrap();
+            std::fs::write(p("f.part"), &text).unwrap();
+            let cmd = place_command(&[(p("f.part"), p("f"))], "END");
+            let out = std::process::Command::new("sh").arg("-c").arg(cmd).output().unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(place_answers(&said, "END").next().flatten().unwrap().0, 0, "{old} {new} {said}");
+            assert!(read("f").as_deref() == Some(&*text) && read("f.part").is_none(), "{old} {new}");
+        }
+        // Not writable: said so, with nothing written. Root can write
+        // anything, so it asks as nobody.
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            use std::os::unix::process::CommandExt;
+            let mode = |path: &str, m| std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+            std::fs::write(p("d.part"), "new d").unwrap();
+            mode(&dir.path().display().to_string(), 0o755);
+            mode(&p("d.part"), 0o644);
+            mode(&p("b"), 0o444);
+            let mut sh = std::process::Command::new("sh");
+            if std::fs::metadata(p("b")).unwrap().uid() == 0 {
+                sh.uid(65534);
+            }
+            let out = sh.arg("-c").arg(place_command(&[(p("d.part"), p("b"))], "END")).output().unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(place_answers(&said, "END").next().flatten().unwrap().0, 42, "{said}");
+            assert_eq!((read("d.part").as_deref(), read("b").as_deref()), (Some("new d"), Some("old b")));
+        }
         // Cut off: only whole answers count.
         let cut = &text[..text.len() - 1];
         assert_eq!(place_answers(cut, "END").count(), 3);

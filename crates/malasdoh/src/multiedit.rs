@@ -34,8 +34,33 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 pub enum EditMsg {
     Loaded { run: u64, from: ProfileId, result: Result<String, String> },
     Checked { run: u64, index: usize, result: Result<Prepared, String> },
-    Saved { run: u64, index: usize, result: Result<SaveNote, String> },
+    Saved { run: u64, index: usize, result: Result<SaveNote, NotSaved> },
     SaveDone { run: u64 },
+}
+
+/// Why a server's copy was not saved.
+pub struct NotSaved {
+    text: String,
+    /// It may have been changed, in part or in full.
+    unknown: bool,
+}
+
+impl NotSaved {
+    fn of(e: &anyhow::Error) -> Self {
+        let known = |text: &str| Self { text: text.into(), unknown: false };
+        match e.downcast_ref::<SaveError>() {
+            Some(SaveError::Conflict { .. }) => {
+                known("not saved: the file changed there after the preview. Preview again.")
+            }
+            Some(SaveError::Deleted) => {
+                known("not saved: the file was deleted there after the preview. Preview again.")
+            }
+            Some(SaveError::RollbackFailed { .. } | SaveError::VerifyFailed { .. } | SaveError::Unconfirmed { .. }) => {
+                Self { text: format!("open the file there and look: {e:#}"), unknown: true }
+            }
+            _ => known(&format!("{e:#}")),
+        }
+    }
 }
 
 /// One server's copy, read and ready to save.
@@ -66,7 +91,7 @@ struct Host {
     id: ProfileId,
     who: Who,
     check: Check,
-    saved: Option<Result<SaveNote, String>>,
+    saved: Option<Result<SaveNote, NotSaved>>,
 }
 
 pub struct MultiEdit {
@@ -427,15 +452,7 @@ impl MultiEdit {
                     }
                 };
                 let failed = result.is_err();
-                let result = result.map_err(|e| match e.downcast_ref::<SaveError>() {
-                    Some(SaveError::Conflict { .. }) => {
-                        "not saved: the file changed there after the preview. Preview again.".into()
-                    }
-                    Some(SaveError::Deleted) => {
-                        "not saved: the file was deleted there after the preview. Preview again.".into()
-                    }
-                    _ => format!("{e:#}"),
-                });
+                let result = result.map_err(|e| NotSaved::of(&e));
                 events.send(MULTI_RUN, EventKind::MultiEdit(EditMsg::Saved { run, index, result }));
                 if failed && !keep_going {
                     break;
@@ -746,12 +763,15 @@ impl MultiEdit {
         let warn = ui.visuals().warn_fg_color;
         let count = |f: fn(&Check) -> bool| self.hosts.iter().filter(|h| f(&h.check)).count();
         let saved_ok = self.hosts.iter().filter(|h| matches!(h.saved, Some(Ok(_)))).count();
-        let saved_bad = self.hosts.iter().filter(|h| matches!(h.saved, Some(Err(_)))).count();
+        let unknown = self.hosts.iter().filter(|h| matches!(&h.saved, Some(Err(e)) if e.unknown)).count();
+        let refused = self.hosts.iter().filter(|h| matches!(h.saved, Some(Err(_)))).count() - unknown;
+        let saved_bad = refused + unknown;
         let started = self.saving || saved_ok + saved_bad > 0;
         let ready = count(|c| matches!(c, Check::Ready { .. }));
         let parts = [
             (saved_ok, "✔", "saved"),
-            (saved_bad, "✖", "not saved"),
+            (unknown, "⚠", "unknown"),
+            (refused, "✖", "not saved"),
             (ready - (saved_ok + saved_bad).min(ready), "", if started { "not tried" } else { "to change" }),
             (count(|c| matches!(c, Check::Already(_))), "", "already like this"),
             (count(|c| matches!(c, Check::Failed(_))), "✖", "left out"),
@@ -795,8 +815,11 @@ impl MultiEdit {
                     ui.colored_label(color, text);
                     match &h.saved {
                         Some(Ok(m)) => m.label(ui),
+                        Some(Err(m)) if m.unknown => {
+                            ui.colored_label(warn, format!("⚠ Unknown: {}", m.text));
+                        }
                         Some(Err(m)) => {
-                            ui.colored_label(err, format!("✖ {m}"));
+                            ui.colored_label(err, format!("✖ {}", m.text));
                         }
                         None if started && matches!(h.check, Check::Ready { .. }) => {
                             let text = if self.saving { "waiting" } else { "not tried: unchanged" };
@@ -831,7 +854,12 @@ impl MultiEdit {
                 warn,
                 format!(
                     "Stopped {why}. The servers marked saved are changed (each has a backup, and is in the change \
-                     history); the others are not. Preview again to go on with the rest."
+                     history); {}. Preview again to go on with the rest.",
+                    if unknown > 0 {
+                        "the one marked unknown may be: look at the file there first; the others are not"
+                    } else {
+                        "the others are not"
+                    }
                 ),
             );
         }
@@ -841,6 +869,17 @@ impl MultiEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_may_have_been_written_is_not_called_unsaved() {
+        use malasdoh_core::edit::Stage;
+        let unknown = |e: SaveError| NotSaved::of(&anyhow::Error::from(e)).unknown;
+        assert!(unknown(SaveError::Unconfirmed { stage: Stage::Writing, error: "cut off".into(), backup: None }));
+        assert!(unknown(SaveError::VerifyFailed { backup: None }));
+        assert!(unknown(SaveError::RollbackFailed { rule: "nginx".into(), error: "x".into(), backup: None }));
+        assert!(!unknown(SaveError::Conflict { current: Vec::new() }) && !unknown(SaveError::Deleted));
+        assert!(!NotSaved::of(&anyhow::anyhow!("no route")).unknown);
+    }
 
     #[test]
     fn a_preview_does_not_outlive_the_choice_of_servers() {

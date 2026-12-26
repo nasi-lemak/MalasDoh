@@ -45,7 +45,15 @@ impl App {
                 for p in recent {
                     // One without a name of its own is named after its address.
                     let to = if p.name.trim().is_empty() { String::new() } else { p.destination() };
-                    let button = egui::Button::new(p.display_name())
+                    let mut name = egui::text::LayoutJob::default();
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let color = ui.visuals().widgets.inactive.text_color();
+                    name.append(&p.display_name(), 0.0, egui::TextFormat::simple(font, color));
+                    if let Some(e) = p.environment() {
+                        name.append(" ", 0.0, egui::TextFormat::default());
+                        crate::identity::append_short(ui, &mut name, &e);
+                    }
+                    let button = egui::Button::new(name)
                         .right_text(RichText::new(to).weak())
                         .truncate()
                         .min_size(egui::vec2(ui.available_width(), 28.0));

@@ -171,7 +171,7 @@ impl Saved {
                 None => {}
             }
         } else {
-            steps.push("contents not checked".into());
+            steps.push("its syntax was not checked".into());
         }
         Self {
             applies: None,
@@ -287,6 +287,8 @@ pub struct Editor {
     pub trouble: Option<Trouble>,
     /// The trouble's dialog was put away; its banner stays.
     pub trouble_seen: bool,
+    /// The review is of going back to the version before the last save.
+    undoing: bool,
     /// Edits thrown away by a reload or a restored backup, to bring back,
     /// with the version they were made on: saving them later still notices
     /// what changed on the server since.
@@ -379,6 +381,7 @@ impl Editor {
             saved: None,
             trouble: None,
             trouble_seen: false,
+            undoing: false,
             discarded: None,
             moved: false,
             wrap: true,
@@ -476,6 +479,7 @@ impl Editor {
 
     /// Start a save, through review if the user wants one.
     pub fn request_save(&mut self, review: bool) -> Option<EditorAction> {
+        self.undoing = false;
         if !self.is_modified() {
             self.message = Some(("No changes to save.".into(), false));
             return None;
@@ -599,7 +603,10 @@ impl Editor {
                 .show(ui, |ui| ui.horizontal_wrapped(row));
         }
 
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) && matches!(self.state, State::Ready)
+        // Not behind a question or a window that is open.
+        if !crate::shortcut::blocked(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && matches!(self.state, State::Ready)
         {
             action = self.request_save(review);
         }
@@ -639,8 +646,15 @@ impl Editor {
             )));
             st.store(ui.ctx(), te_id);
         }
-        if std::mem::take(&mut self.focus_text) {
-            ui.memory_mut(|m| m.request_focus(te_id));
+        if self.focus_text {
+            // A click, on its tab for one, takes the focus from everything
+            // it is not on: after that.
+            if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+                ui.ctx().request_repaint();
+            } else {
+                self.focus_text = false;
+                ui.memory_mut(|m| m.request_focus(te_id));
+            }
         }
 
         let font = egui::FontId::monospace(font_size);
@@ -1252,7 +1266,9 @@ impl Editor {
                 if undo {
                     let previous = s.previous.clone();
                     self.replace_text(previous);
+                    self.message = None;
                     if self.is_modified() {
+                        self.undoing = true;
                         self.state = State::Review(diff::diff(&self.session.base_text, &self.text, 3));
                     }
                 }
@@ -1435,9 +1451,16 @@ impl Editor {
             State::Review(d) => {
                 crate::dlg::modal(ctx, egui::Id::new(("review", self.id)), |ui| {
                     ui.set_min_width(at_most(ui, wide.min(760.0)));
-                    head(ui, format!("Save changes to {name}?"), wide);
                     // Not "now": whether it has changed since is checked when saving.
-                    let names = [&format!("As last read from {}", at.who.name) as &str, "Your version"];
+                    let last = format!("As last read from {}", at.who.name);
+                    let (title, names) = if self.undoing {
+                        let last = format!("As you saved it to {}", at.who.name);
+                        (format!("Undo the last save of {name}?"), [last, "Before that save".to_string()])
+                    } else {
+                        (format!("Save changes to {name}?"), [last, "Your version".to_string()])
+                    };
+                    let names = [names[0].as_str(), names[1].as_str()];
+                    head(ui, title, wide);
                     crate::diffview::show(ui, d, egui::Id::new(("review-diff", self.id)), height, names);
                     ui.add_space(4.0);
                     ui.label(RichText::new(self.steps(&at.who.name)).weak());
@@ -1447,7 +1470,10 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| {
                         // Production: a second Enter by habit does not save.
                         let careful = at.who.is_production();
-                        let label = format!("Save to {}", at.who.name);
+                        let label = match self.undoing {
+                            true => format!("Put it back on {}", at.who.name),
+                            false => format!("Save to {}", at.who.name),
+                        };
                         let save = if careful { look::danger(ui, label) } else { look::primary(ui, label) };
                         let key = if careful { "Ctrl+Enter" } else { "Enter" };
                         if ui.add_enabled(at.connected, save).on_hover_text(key).clicked()
@@ -1486,7 +1512,8 @@ impl Editor {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if merged.is_some() {
-                            if ui.add(look::primary(ui, "Combine both, then review")).clicked() {
+                            let combine = ui.add(look::primary(ui, "Combine both, then review"));
+                            if combine.on_hover_text("Enter").clicked() || enter(ui, false) {
                                 take_merge = true;
                             }
                             ui.label(

@@ -49,6 +49,8 @@ pub struct SyncWindow {
     planned_for: Option<(String, String, SyncOptions, String)>,
     /// The plan row whose changes are shown, and both its texts once read.
     showing: Option<(String, TextSlot)>,
+    /// What the plan that ran had left out: those are not the same.
+    left_out: Vec<String>,
 }
 
 impl SyncWindow {
@@ -262,12 +264,25 @@ impl SyncWindow {
                                 format!("Stopped after {done}, which stay as they are. Compare again to go on."),
                             );
                         } else if r.failed.is_empty() {
-                            ui.label(format!("✔ In sync: {done} made."));
+                            match self.left_out.len() {
+                                0 => ui.label(format!("✔ In sync: {done} made.")),
+                                n => ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    format!("⚠ {done} made. In sync except for {} left out.", count(n, "item")),
+                                ),
+                            };
                         } else {
                             ui.colored_label(
                                 ui.visuals().warn_fg_color,
                                 format!("⚠ Not all of it: {done} made, {failed}. Compare again to retry the rest."),
                             );
+                        }
+                        if !self.left_out.is_empty() {
+                            egui::CollapsingHeader::new(format!("Left out ({})", self.left_out.len())).show(ui, |ui| {
+                                egui::ScrollArea::vertical().id_salt("sync-left").max_height(160.0).show(ui, |ui| {
+                                    self.left_out.iter().for_each(|s| drop(ui.monospace(s)));
+                                });
+                            });
                         }
                         if !r.backups.is_empty() {
                             ui.label(format!(
@@ -349,6 +364,7 @@ impl SyncWindow {
         }
         if run && let Phase::Planned(plan, local, remote) = std::mem::take(&mut self.phase) {
             let progress = Arc::new(Progress::default());
+            self.left_out = plan.skipped.clone();
             self.phase = Phase::Running(progress.clone());
             let (fs, events) = (fs.clone(), shared.events.clone());
             let topts = shared.transfer.read().unwrap().clone();

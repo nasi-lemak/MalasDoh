@@ -49,9 +49,10 @@ const PAD_Y: f32 = 4.0;
 
 /// Undoes what a program that never got to end has switched on: the other
 /// screen, the mouse, bracketed paste, application keys, a hidden cursor,
-/// colours, line drawing, a scroll region.
-const SOFT_RESET: &[u8] =
-    b"\x1b[?1049l\x1b[?1000;1002;1003;1004;1006;2004;1l\x1b>\x1b[?25h\x1b[?7h\x1b[4l\x1b[r\x1b[0m\x1b(B\x0f";
+/// colours, line drawing, a scroll region. (Undoing that last one moves the
+/// cursor to the top, so it is put back.)
+const SOFT_RESET: &[u8] = b"\x1b[?1049l\x1b[?1000;1002;1003;1004;1006;2004;1l\x1b>\x1b[?25h\x1b[?7h\x1b[4l\
+      \x1b7\x1b[?6l\x1b[r\x1b8\x1b[0m\x1b(B\x0f";
 
 /// What the widget wants the session to do after a frame.
 #[derive(Default)]
@@ -158,6 +159,12 @@ pub struct Terminal {
     zoom: f32,
     /// Start logging, asked for from outside the terminal (the phone menu).
     log_requested: bool,
+    /// Its shell has shown a prompt that takes pasted text as such.
+    prompted: bool,
+    /// It shows tmux (or screen), which keeps what scrolled off.
+    pub lasting: bool,
+    /// Where the pointer was last reported to be: (row, column).
+    pointed: (u16, u16),
     /// On a touch screen, a long press started a selection: dragging now
     /// extends it instead of scrolling.
     touch_selecting: bool,
@@ -202,6 +209,9 @@ impl Terminal {
             refocus: false,
             zoom: 1.0,
             log_requested: false,
+            prompted: false,
+            lasting: false,
+            pointed: (0, 0),
             touch_selecting: false,
         }
     }
@@ -230,7 +240,17 @@ impl Terminal {
         if fed.copied.is_some() {
             self.copied = fed.copied;
         }
+        self.prompted |= self.engine.mode().contains(TermMode::BRACKETED_PASTE);
         fed.reply
+    }
+
+    /// A program runs in it, as far as can be told: one that fills the
+    /// screen, or a shell that takes pasted text as such at its prompt (bash,
+    /// zsh, fish) and does not now.
+    pub fn running(&self) -> bool {
+        let mode = self.engine.mode();
+        self.exited.is_none()
+            && (mode.contains(TermMode::ALT_SCREEN) || (self.prompted && !mode.contains(TermMode::BRACKETED_PASTE)))
     }
 
     /// The shell in here has ended, and another starts below what it left.
@@ -240,6 +260,7 @@ impl Terminal {
         self.feed(format!("\r\n\x1b[2m── {note} ──\x1b[0m\r\n").as_bytes());
         self.engine.go_to_bottom();
         self.exited = None;
+        self.prompted = false;
         self.mouse_down = None;
         self.cwd = None;
         self.cwd_reports = 0;
@@ -336,14 +357,15 @@ impl Terminal {
         }
     }
 
-    fn toolbar_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput) {
+    /// `tools`: all of them, as nothing else has them (see [`Self::tools_ui`]).
+    fn toolbar_ui(&mut self, ui: &mut egui::Ui, out: &mut TerminalOutput, tools: bool) {
         ui.horizontal(|ui| {
             if self.search.is_some() {
                 self.search_ui(ui);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 match self.log_path() {
-                    Some(p) => {
+                    Some(p) if tools => {
                         let p = p.display().to_string();
                         if ui.small_button("Stop logging").on_hover_text(&p).clicked() {
                             self.log = None;
@@ -352,10 +374,11 @@ impl Terminal {
                             .on_hover_text(p);
                     }
                     None => {
-                        if ui
-                            .small_button("Log to file")
-                            .on_hover_text("Save this terminal's output (as plain text) from now on")
-                            .clicked()
+                        if tools
+                            && ui
+                                .small_button("Log to file")
+                                .on_hover_text("Save this terminal's output (as plain text) from now on")
+                                .clicked()
                         {
                             out.start_log = true;
                         }
@@ -365,6 +388,7 @@ impl Terminal {
                             );
                         }
                     }
+                    _ => {}
                 }
                 if self.search.is_none()
                     && ui.small_button("🔍 Find").on_hover_text("Search the scrollback (Ctrl+Shift+F)").clicked()
@@ -388,8 +412,18 @@ impl Terminal {
             ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.modifiers.shift));
         let (n, cur) = (s.matches.len(), s.current);
         if !s.searched.is_empty() {
-            let text = if n == 0 { "no matches".to_string() } else { format!("{} of {n}", cur + 1) };
-            ui.label(text);
+            let text = match n {
+                0 if self.lasting => "not on this screen".to_string(),
+                0 => "no matches".to_string(),
+                _ => format!("{} of {n}", cur + 1),
+            };
+            let r = ui.label(text);
+            if self.lasting {
+                r.on_hover_text(
+                    "Only the screen is searched: tmux keeps what scrolled off it. Search that with Ctrl+B then [ \
+                     and Ctrl+S (or ? with vi keys).",
+                );
+            }
         }
         let prev = ui.small_button("⬆").on_hover_text("Previous (older), Enter").clicked();
         let next = ui.small_button("⬇").on_hover_text("Next (newer), Shift+Enter").clicked();
@@ -576,7 +610,7 @@ impl Terminal {
         // On a phone, Find and Log are in the session's menu; the search row
         // shows only once opened.
         if opts.tools || self.search.is_some() || self.log_error.is_some() {
-            self.toolbar_ui(ui, &mut out);
+            self.toolbar_ui(ui, &mut out, opts.tools);
         }
         if std::mem::take(&mut self.log_requested) {
             out.start_log = true;
@@ -921,12 +955,15 @@ impl Terminal {
                     }
                 }
                 Event::PointerMoved(pos) if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) => {
+                    let (r, c, _) = cells.at(pos);
                     if let Some((b, last)) = self.mouse_down {
-                        let (r, c, _) = cells.at(pos);
                         if (r, c) != last {
                             self.mouse_down = Some((b, (r, c)));
                             out.send.extend(encode_mouse(b, MouseKind::Drag, r, c, sgr, false, false));
                         }
+                    } else if mode.contains(TermMode::MOUSE_MOTION) && ours(pos) && (r, c) != self.pointed {
+                        self.pointed = (r, c);
+                        out.send.extend(encode_mouse(MouseButton::None, MouseKind::Drag, r, c, sgr, false, false));
                     }
                 }
                 _ => {}
@@ -1037,6 +1074,9 @@ impl Terminal {
         let mut done = false;
         // Alt, but not AltGr, which some systems report as Ctrl and Alt.
         let meta = |m: Modifiers| opts.alt_is_meta && m.alt && !m.ctrl;
+        // As they were when the key was pressed: `held` is how the frame
+        // ends, when they may have been let go already.
+        let mut pressed_with = None;
         for ev in events {
             match ev {
                 _ if self.exited.is_some() => {
@@ -1049,9 +1089,20 @@ impl Terminal {
                 }
                 Event::Ime(egui::ImeEvent::Preedit { text, .. }) => self.composing = text,
                 Event::Text(_) if std::mem::take(&mut done) => {}
+                // Enter, on some on-screen keyboards.
+                Event::Text(t) | Event::Ime(egui::ImeEvent::Commit(t)) if matches!(&*t, "\n" | "\r" | "\r\n") => {
+                    self.composing.clear();
+                    out.send.push(b'\r');
+                }
+                // Not typed by hand: a keyboard's clipboard or a dictation,
+                // whose lines would run as they come.
+                Event::Text(t) | Event::Ime(egui::ImeEvent::Commit(t)) if t.chars().any(char::is_control) => {
+                    self.composing.clear();
+                    self.paste(&t, opts.confirm_paste, out);
+                }
                 Event::Text(t) | Event::Ime(egui::ImeEvent::Commit(t)) => {
                     self.composing.clear();
-                    let alt = self.alt.on() || meta(held);
+                    let alt = self.alt.on() || meta(pressed_with.unwrap_or(held));
                     type_text(&t, self.ctrl.on(), alt, &mut out.send);
                     self.ctrl.used();
                     self.alt.used();
@@ -1076,12 +1127,31 @@ impl Terminal {
                 Event::Cut => out.send.push(0x18),
                 Event::Key { key, pressed: true, modifiers, .. } => {
                     done = false;
+                    pressed_with = Some(modifiers);
                     if !self.composing.is_empty() {
                         continue;
                     }
                     if modifiers.ctrl && modifiers.shift && key == Key::C {
                         if let Some(t) = self.engine.selected() {
                             ui.ctx().copy_text(t);
+                        }
+                        continue;
+                    }
+                    if modifiers.shift_only() && key == Key::Insert {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        continue;
+                    }
+                    // tmux has the scrollback, and scrolls it with the wheel
+                    // (five lines each); at the end it goes back by itself.
+                    if self.lasting
+                        && modifiers.shift_only()
+                        && matches!(key, Key::PageUp | Key::PageDown)
+                        && mode.intersects(TermMode::MOUSE_MODE)
+                    {
+                        let b = if key == Key::PageUp { MouseButton::WheelUp } else { MouseButton::WheelDown };
+                        let sgr = mode.contains(TermMode::SGR_MOUSE);
+                        for _ in 0..(self.engine.size().0 / 5).max(1) {
+                            out.send.extend(encode_mouse(b, MouseKind::Press, 0, 0, sgr, false, false));
                         }
                         continue;
                     }
@@ -1158,6 +1228,76 @@ mod tests {
         let text = t.engine.all_text();
         assert!(text.starts_with("make: *** [all] Error 2"), "{text}");
         assert!(text.contains("── reconnected 12:00 ──"), "{text}");
+    }
+
+    #[test]
+    fn a_new_shell_writes_over_nothing() {
+        // On a screen that is not full yet, on one that is, and after a
+        // program that set a scroll region.
+        for (lines, end) in [(5, ""), (300, ""), (12, "\x1b[2;6r\x1b[13;1H"), (12, "\x1b[?1049h\x1b[2;6rvim")] {
+            let mut t = Terminal::new(14.0);
+            for i in 1..=lines {
+                t.feed(format!("step {i}\r\n").as_bytes());
+            }
+            t.feed(b"FATAL");
+            t.feed(end.as_bytes());
+            t.go_on("connected again");
+            t.feed(b"$ df -h");
+            let text = t.engine.all_text();
+            let got: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+            let last = format!("step {lines}");
+            assert_eq!(got.len(), lines + 3, "{end:?}: {text}");
+            assert_eq!(&got[lines - 1..], [&last, "FATAL", "── connected again ──", "$ df -h"], "{end:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_running_program_is_noticed() {
+        let mut t = Terminal::new(14.0);
+        t.feed(b"$ ");
+        assert!(!t.running(), "a plain shell does not say");
+        t.feed(b"\x1b[?2004h$ ");
+        assert!(!t.running(), "at its prompt");
+        t.feed(b"\x1b[?2004lapt upgrade");
+        assert!(t.running());
+        t.feed(b"\x1b[?2004h$ \x1b[?1049h");
+        assert!(t.running(), "a program that fills the screen");
+        t.exited = Some("ended".into());
+        assert!(!t.running());
+    }
+
+    #[test]
+    fn keys_a_terminal_user_expects() {
+        let ctrl_q = |r: &mut Rig| r.frame(press(Key::Q, Modifiers::CTRL, None), Modifiers::CTRL).sent;
+        assert_eq!(ctrl_q(&mut Rig::new(true, b"$ ")), [0x11]);
+        let mut r = Rig::new(true, b"$ ");
+        let f = r.frame(press(Key::Insert, Modifiers::SHIFT, None), Modifiers::SHIFT);
+        assert!(f.asked_to_paste && f.sent.is_empty());
+        // Alt pressed and let go within one frame.
+        assert_eq!(r.frame(press(Key::F, Modifiers::ALT, Some("f")), NONE).sent, b"\x1bf");
+        // In tmux, a page of its scrollback.
+        let mut r = Rig::new(true, b"\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+        r.term.lasting = true;
+        let sent = r.frame(press(Key::PageUp, Modifiers::SHIFT, None), Modifiers::SHIFT).sent;
+        assert!(sent.starts_with(b"\x1b[<64;1;1M"), "{:?}", String::from_utf8_lossy(&sent));
+    }
+
+    #[test]
+    fn lines_from_an_input_method_are_a_paste() {
+        let commit = |t: &str| vec![Event::Ime(egui::ImeEvent::Commit(t.into()))];
+        let mut r = Rig::new(true, b"$ ");
+        assert_eq!(r.frame(commit("ls"), NONE).sent, b"ls");
+        assert_eq!(r.frame(commit("\n"), NONE).sent, b"\r");
+        assert!(r.frame(commit("rm a\nrm b\n"), NONE).sent.is_empty());
+        assert!(r.term.pending_paste.is_some());
+    }
+
+    #[test]
+    fn a_program_can_follow_the_pointer() {
+        let mut r = Rig::new(true, b"\x1b[?1003h\x1b[?1006h");
+        let to = |x| vec![Event::PointerMoved(AT + Vec2::new(x, 0.0))];
+        assert!(r.frame(to(60.0), NONE).sent.starts_with(b"\x1b[<35;"));
+        assert!(r.frame(to(60.0), NONE).sent.is_empty(), "still there");
     }
 
     /// What a frame of the terminal did.

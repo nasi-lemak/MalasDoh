@@ -33,6 +33,33 @@ pub fn chown(paths: &[String], owner: &str, recursive: bool) -> Result<String> {
     Ok(format!("chown -h {r}-- {} {}", q(owner), paths.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ")))
 }
 
+/// Set the permissions of `files`, and of `dirs` with everything inside, to
+/// `modes`: one for files, one for folders, either of which may be left as it
+/// is. Links are left alone, and what they point to.
+pub fn chmod_all(files: &[String], dirs: &[String], modes: [Option<u32>; 2]) -> String {
+    let list = |l: &[String]| l.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
+    let [file, dir] = modes;
+    let mut each = Vec::new();
+    // `-H`: a link given by name is followed, as chmod does.
+    let of_files = file.map(|m| format!("find -H {} -type f -exec chmod {m:o} {{}} +", list(dirs)));
+    // Into a folder only once it can be entered; or, where the new mode ends
+    // that, after all that is in it.
+    let entered = dir.is_some_and(|m| m & 0o500 == 0o500);
+    let of_dirs = dir.map(|m| match entered {
+        true => format!("find -H {} -type d -exec chmod {m:o} {{}} \\;", list(dirs)),
+        false => format!("find -H {} -depth -type d -exec chmod {m:o} {{}} +", list(dirs)),
+    });
+    if let Some(m) = file.filter(|_| !files.is_empty()) {
+        each.push(format!("chmod {m:o} -- {}", list(files)));
+    }
+    if !dirs.is_empty() {
+        let (first, then) = if entered { (of_dirs, of_files) } else { (of_files, of_dirs) };
+        each.extend([first, then].into_iter().flatten());
+    }
+    // All of it, whatever fails; and that is said.
+    format!("s=0; {}; exit $s", each.iter().map(|c| format!("{c} || s=1")).collect::<Vec<_>>().join("; "))
+}
+
 /// A new symlink at `link` pointing to `target`. Never replaces anything.
 pub fn symlink(target: &str, link: &str) -> Result<String> {
     if target.is_empty() || link.is_empty() {
@@ -150,7 +177,8 @@ pub fn create(dir: &str, names: &[String], out: &str, kind: Archive) -> Result<S
 /// case (`*.conf`; empty means any); `contains` limits to text files holding
 /// that text (case-insensitive). Stays on one filesystem, gives up after a
 /// minute, and lists at most `limit` + 1 paths (so the caller can tell the
-/// list was cut).
+/// list was cut). A name without wildcards may be anywhere in the file's name.
+/// What it could not look at goes to stderr, for [`find_limits`].
 pub fn find(dir: &str, name: &str, contains: &str, max_depth: Option<u32>, limit: usize) -> Result<String> {
     if dir.is_empty() {
         bail!("choose a folder to search");
@@ -158,7 +186,9 @@ pub fn find(dir: &str, name: &str, contains: &str, max_depth: Option<u32>, limit
     if name.is_empty() && contains.is_empty() {
         bail!("give a name pattern or text to look for");
     }
-    let mut f = format!("find {} -xdev", q(dir));
+    let part = format!("*{name}*");
+    let name = if name.is_empty() || name.contains(['*', '?', '[']) { name } else { &part };
+    let mut f = format!("find -H {} -xdev", q(dir));
     if let Some(d) = max_depth {
         f.push_str(&format!(" -maxdepth {d}"));
     }
@@ -173,9 +203,29 @@ pub fn find(dir: &str, name: &str, contains: &str, max_depth: Option<u32>, limit
         f.push_str(&format!(" -type f -size -10M -exec grep -l -I -i -F -- {} {{}} +", q(contains)));
     }
     Ok(format!(
-        "if command -v timeout >/dev/null 2>&1; then T='timeout 60'; else T=; fi; $T {f} 2>/dev/null | head -n {}",
+        "[ -d {0} ] || {{ echo 'There is no such folder on this server, or it cannot be opened' >&2; exit 3; }}; \
+         if command -v timeout >/dev/null 2>&1; then T='timeout 60'; else T=; fi; \
+         {{ {{ {{ $T {f}; echo \"malasdoh=$?\" >&2; }} | head -n {1} >&3; }} 2>&1 | \
+         awk '/^malasdoh=/ {{ s = $0; next }} {{ n++ }} END {{ print \"unread=\" n + 0; print s }}' >&2; }} 3>&1",
+        q(dir),
         limit + 1
     ))
+}
+
+/// Why a search with [`find`] may have missed something, from its stderr.
+pub fn find_limits(stderr: &str) -> Option<String> {
+    let value = |key: &str| stderr.lines().find_map(|l| l.trim().strip_prefix(key)?.parse::<u64>().ok());
+    let mut why = Vec::new();
+    match value("unread=") {
+        Some(0) => {}
+        Some(1) => why.push("1 file or folder could not be read".to_string()),
+        Some(n) => why.push(format!("{n} files and folders could not be read")),
+        None => why.push("the server did not say whether it looked at everything".to_string()),
+    }
+    if value("malasdoh=") == Some(124) {
+        why.push("the search was stopped after a minute".to_string());
+    }
+    (!why.is_empty()).then(|| why.join(", and "))
 }
 
 /// Follow a file as it grows, starting with its last `lines` lines. `-F`
@@ -228,6 +278,37 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn permissions_of_a_whole_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).display().to_string();
+        let mode = |n: &str| std::fs::metadata(p(n)).unwrap().permissions().mode() & 0o7777;
+        std::fs::create_dir_all(p("it's/deep")).unwrap();
+        for f in ["it's/a", "it's/deep/b", "c", "outside"] {
+            std::fs::write(p(f), "").unwrap();
+            std::fs::set_permissions(p(f), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::os::unix::fs::symlink(p("outside"), p("it's/link")).unwrap();
+        let run = |modes| {
+            let cmd = chmod_all(&[p("c")], &[p("it's")], modes);
+            assert!(std::process::Command::new("sh").arg("-c").arg(&cmd).status().unwrap().success(), "{cmd}");
+        };
+        run([Some(0o640), Some(0o750)]);
+        assert_eq!(
+            [mode("it's"), mode("it's/deep"), mode("it's/a"), mode("it's/deep/b"), mode("c")],
+            [0o750, 0o750, 0o640, 0o640, 0o640]
+        );
+        assert_eq!(mode("outside"), 0o600, "not through a link");
+        run([None, Some(0o755)]);
+        assert_eq!((mode("it's/deep"), mode("it's/a")), (0o755, 0o640));
+        run([Some(0o600), Some(0o600)]);
+        assert_eq!(mode("it's"), 0o600);
+        run([Some(0o644), Some(0o755)]);
+        assert_eq!((mode("it's/deep"), mode("it's/deep/b")), (0o755, 0o644));
+    }
+
     #[test]
     fn moving_and_copying_on_the_server() {
         let dir = tempfile::tempdir().unwrap();
@@ -293,10 +374,47 @@ mod tests {
         assert!(create("/srv", &["a".into()], "../x.tar", Archive::Tar).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_search_says_what_it_could_not_see() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        for d in ["open", "shut"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+            std::fs::write(dir.path().join(d).join("a.conf"), "x").unwrap();
+        }
+        mode(dir.path(), 0o755);
+        mode(&dir.path().join("shut"), 0o000);
+        let root = std::fs::metadata(dir.path()).unwrap().uid() == 0;
+        let at = |p: &str| dir.path().join(p).display().to_string();
+        let run = |cmd: String| {
+            let mut sh = std::process::Command::new("sh");
+            // Root can read everything, so it asks as nobody.
+            if root {
+                sh.uid(65534);
+            }
+            let out = sh.arg("-c").arg(cmd).output().unwrap();
+            (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+        };
+        let (_, found, err) = run(find(&at(""), "conf", "", None, 10).unwrap());
+        assert_eq!(found.lines().count(), 1, "{found}{err}");
+        assert_eq!(find_limits(&err).as_deref(), Some("1 file or folder could not be read"), "{err}");
+        let (_, found, err) = run(find(&at("open"), "nothing", "", None, 10).unwrap());
+        assert_eq!((found.as_str(), find_limits(&err)), ("", None), "{err}");
+        let (status, _, err) = run(find(&at("gone"), "a", "", None, 10).unwrap());
+        assert_eq!(status, Some(3), "{err}");
+        assert!(find_limits("unread=0\nmalasdoh=124").unwrap().contains("after a minute"));
+        mode(&dir.path().join("shut"), 0o755);
+    }
+
     #[test]
     fn searching() {
         let c = find("/etc", "*.conf", "", Some(3), 100).unwrap();
-        assert!(c.contains("find '/etc' -xdev -maxdepth 3 -iname '*.conf' -print 2>/dev/null | head -n 101"), "{c}");
+        assert!(c.contains("find -H '/etc' -xdev -maxdepth 3 -iname '*.conf' -print;"), "{c}");
+        assert!(c.contains("head -n 101"), "{c}");
+        assert!(find("/etc", "ngi", "", None, 10).unwrap().contains("-iname '*ngi*'"));
         let c = find("/etc", "", "listen 80", None, 10).unwrap();
         assert!(c.contains("-type f -size -10M -exec grep -l -I -i -F -- 'listen 80' {} +"), "{c}");
         assert!(find("/etc", "", "", None, 10).is_err());

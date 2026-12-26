@@ -78,6 +78,19 @@ impl App {
         if let Some(i) = scroll {
             self.side_scroll = self.side_order.get(i).copied();
         }
+        // What is marked follows the tab shown, for the two not to name
+        // different servers; unless the list is being used.
+        let shown = self.active.and_then(|id| self.sessions.iter().find(|s| s.id == id)).map(|s| s.profile.id);
+        if shown != self.side_shown && !self.side_sel.focused {
+            self.side_shown = shown;
+            match shown.filter(|id| self.profiles.get(*id).is_some()) {
+                Some(id) => {
+                    self.side_sel.only(&id);
+                    self.side_scroll = Some(id);
+                }
+                None => self.side_sel.clear(),
+            }
+        }
         let mut order = Vec::new();
         let mut duplicate = None;
         let mut rdp_via = None;
@@ -108,6 +121,8 @@ impl App {
                 // Open while searching; otherwise as it was left.
                 let open = !self.filter.trim().is_empty() || !self.layout.collapsed.contains(group);
                 let n = members.len();
+                let room = ((ui.available_width() - 30.0) / 6.6).max(12.0) as usize;
+                let title = bar::shorten(&title, room);
                 let title = if open { title } else { format!("{title}  ({n})") };
                 let header = egui::CollapsingHeader::new(title).id_salt(("group", group)).open(Some(open));
                 let shown = header.show(ui, |ui| {

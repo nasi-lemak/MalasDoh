@@ -82,6 +82,14 @@ impl Progress {
         Ok(())
     }
 
+    /// Returns once the user has stopped this and `grace` has gone by.
+    pub(crate) async fn stopped(&self, grace: std::time::Duration) {
+        while self.check_cancel().is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(grace).await;
+    }
+
     pub(crate) fn set_current(&self, s: &str) {
         *self.current.lock().unwrap() = s.to_string();
     }

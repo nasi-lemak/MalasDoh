@@ -58,8 +58,9 @@ impl App {
                         ui.checkbox(&mut s.ctrl_v_pastes, "Ctrl+V pastes")
                             .on_hover_text("Off: it goes to the program (Vim, Emacs). Ctrl+Shift+V always pastes.");
                         let alt = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
-                        ui.checkbox(&mut s.alt_is_meta, format!("{alt} with a key is a shortcut of the program"))
-                            .on_hover_text("Such as Alt+B and Alt+F in a shell. Off: it types the character the keyboard has there.");
+                        ui.checkbox(&mut s.alt_is_meta, format!("Send {alt}+key to the shell (Meta)")).on_hover_text(
+                            "Such as Alt+B and Alt+F in a shell. Off: it types the character the keyboard has there.",
+                        );
                         ui.label(
                             RichText::new(
                                 "Middle click pastes; Ctrl+click opens a link. Programs that use the mouse get \
@@ -151,8 +152,9 @@ fn transfers_ui(ui: &mut egui::Ui, t: &mut malasdoh_core::transfer::TransferOpti
     ui.label(
         RichText::new(
             "Interrupted files continue where they stopped when you resume (Pause, or a lost connection). \
-             Downloads and new uploads are written as name.malasdoh-part and renamed when complete; files \
-             already on the server are written in place, keeping their owner and permissions.",
+             Everything is first written next to its place as name.malasdoh-part. New files are then renamed; \
+             a file already on the server gets the new contents once all of them are there, and keeps its owner \
+             and permissions.",
         )
         .weak()
         .small(),
@@ -169,69 +171,76 @@ fn checks_ui(ui: &mut egui::Ui, rules: &mut Vec<ValidationRule>) {
     ui.add_space(4.0);
     let mut remove = None;
     let mut swap = None;
+    // What was asked to go, and is asked about: a rule, or all changes.
+    let ask_id = ui.id().with("check-rules-ask");
+    let mut ask: Option<Option<usize>> = ui.data(|d| d.get_temp(ask_id)).unwrap_or_default();
     egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-        egui::Grid::new("rules").striped(true).num_columns(8).spacing([6.0, 4.0]).show(ui, |ui| {
-            for h in ["On", "Name", "Path pattern", "Check command", "When", "Then reload", "", ""] {
-                ui.label(RichText::new(h).strong());
-            }
-            ui.end_row();
-            for (i, r) in rules.iter_mut().enumerate() {
-                ui.checkbox(&mut r.enabled, "");
-                ui.add(egui::TextEdit::singleline(&mut r.name).desired_width(140.0));
-                ui.add(
-                    egui::TextEdit::singleline(&mut r.pattern)
-                        .desired_width(170.0)
-                        .hint_text("/etc/nginx/** or *.json"),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut r.check)
-                        .desired_width(crate::dlg::field_width(ui, 250.0))
-                        .font(egui::TextStyle::Monospace),
-                );
-                egui::ComboBox::from_id_salt(("when", i))
-                    .width(70.0)
-                    .selected_text(match r.when {
-                        CheckWhen::BeforeWrite => "Before",
-                        CheckWhen::AfterWrite => "After",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut r.when, CheckWhen::BeforeWrite, "Before writing (on a copy)");
-                        ui.selectable_value(&mut r.when, CheckWhen::AfterWrite, "After writing (roll back)");
+        for (i, r) in rules.iter_mut().enumerate() {
+            let id = ui.make_persistent_id(("rule", i));
+            let head = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+            head.show_header(ui, |ui| {
+                ui.checkbox(&mut r.enabled, "").on_hover_text("Use this rule");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("✖").on_hover_text("Remove this rule…").clicked() {
+                        ask = Some(Some(i));
+                    }
+                    let up = ui.add_enabled(i > 0, egui::Button::new("⬆").small());
+                    if up.on_hover_text("Move up (earlier rules win)").clicked() {
+                        swap = Some(i);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let mut text = egui::text::LayoutJob::default();
+                        let v = ui.visuals();
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let color = if r.enabled { v.strong_text_color() } else { v.weak_text_color() };
+                        text.append(&r.name, 0.0, egui::TextFormat::simple(font.clone(), color));
+                        text.append(&r.pattern, 10.0, egui::TextFormat::simple(font, v.weak_text_color()));
+                        ui.add(egui::Label::new(text).truncate()).on_hover_text(&r.check);
                     });
-                ui.add(
-                    egui::TextEdit::singleline(&mut r.reload)
-                        .desired_width(190.0)
-                        .hint_text("systemctl reload …")
-                        .font(egui::TextStyle::Monospace),
-                );
-                if ui
-                    .add_enabled(i > 0, egui::Button::new("⬆").small())
-                    .on_hover_text("Move up (earlier rules win)")
-                    .clicked()
-                {
-                    swap = Some(i);
-                }
-                if ui.small_button("✖").clicked() {
-                    remove = Some(i);
-                }
-                ui.end_row();
+                });
+            })
+            .body(|ui| rule_ui(ui, i, r));
+            if ask == Some(Some(i)) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Remove \u{201c}{}\u{201d}?", r.name));
+                    if ui.add(crate::look::danger(ui, "Remove")).clicked() {
+                        remove = Some(i);
+                        ask = None;
+                    }
+                    if ui.button("Keep").clicked() {
+                        ask = None;
+                    }
+                });
             }
-        });
+        }
     });
     if let Some(i) = swap {
         rules.swap(i - 1, i);
+        ask = None;
     }
     if let Some(i) = remove {
         rules.remove(i);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("+ Add rule").clicked() {
             rules.push(ValidationRule { name: "custom".into(), ..Default::default() });
+            let id = ui.make_persistent_id(("rule", rules.len() - 1));
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true).store(ui.ctx());
         }
-        if ui.button("Reset to defaults").clicked() {
-            *rules = builtin_rules();
+        if ask == Some(None) {
+            ui.label("Your own rules and changes go. Reset?");
+            if ui.add(crate::look::danger(ui, "Reset")).clicked() {
+                *rules = builtin_rules();
+                ask = None;
+            }
+            if ui.button("Keep them").clicked() {
+                ask = None;
+            }
+        } else if ui.button("Reset to defaults…").clicked() {
+            ask = Some(None);
         }
     });
+    ui.data_mut(|d| d.insert_temp(ask_id, ask));
     ui.label(
         RichText::new(
             "Built-in checks: builtin:json, builtin:toml, builtin:yaml (no server tools needed); \
@@ -240,4 +249,29 @@ fn checks_ui(ui: &mut egui::Ui, rules: &mut Vec<ValidationRule>) {
         .weak()
         .small(),
     );
+}
+
+fn rule_ui(ui: &mut egui::Ui, i: usize, r: &mut ValidationRule) {
+    egui::Grid::new(("rule-form", i)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        let width = crate::dlg::field_width(ui, 420.0);
+        let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, mono: bool| {
+            ui.label(label);
+            let mut edit = egui::TextEdit::singleline(text).desired_width(width).hint_text(hint);
+            if mono {
+                edit = edit.font(egui::TextStyle::Monospace);
+            }
+            ui.add(edit);
+            ui.end_row();
+        };
+        field(ui, "Name", &mut r.name, "", false);
+        field(ui, "Files", &mut r.pattern, "/etc/nginx/** or *.json", true);
+        field(ui, "Check command", &mut r.check, "nginx -t", true);
+        ui.label("When");
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut r.when, CheckWhen::BeforeWrite, "Before writing, on a copy");
+            ui.radio_value(&mut r.when, CheckWhen::AfterWrite, "After writing, and roll back");
+        });
+        ui.end_row();
+        field(ui, "Then run", &mut r.reload, "systemctl reload … (may stay empty)", true);
+    });
 }

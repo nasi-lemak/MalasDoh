@@ -127,6 +127,17 @@ impl Session {
         use crate::queue::{Control, State};
         match c {
             Control::Resume(id) => self.run_job(id, shared),
+            Control::Clear => {
+                let mut jobs = self.browser.transfers.clear_finished();
+                jobs.retain(|j| !j.is_finished());
+                let Some(fs) = self.fs.clone().filter(|_| !jobs.is_empty()) else { return };
+                shared.rt.spawn(async move {
+                    for mut job in jobs {
+                        transfer::discard_partials(&fs, &mut job).await;
+                    }
+                });
+            }
+            Control::Dismiss(id) => self.browser.transfers.items.retain(|t| t.id != id || t.is_unfinished()),
             Control::Pause(id) => {
                 if let Some(t) = self.browser.transfers.get_mut(id) {
                     t.progress.pause.store(true, Ordering::Relaxed);
@@ -285,12 +296,15 @@ impl Session {
     /// journal once their upload is done, with what changed for text.
     pub(super) fn journal_uploads(&mut self, id: u64, job: &Job, ended: &Result<Ended, String>, shared: &Shared) {
         let Some(list) = self.upload_backups.remove(&id) else { return };
-        if matches!(ended, Ok(Ended::Cancelled)) {
-            return;
-        }
         let done: std::collections::HashSet<&str> =
             job.files.iter().filter(|f| f.status == transfer::Status::Done).map(|f| f.remote.as_str()).collect();
-        let (now, later): (Vec<_>, Vec<_>) = list.into_iter().partition(|(remote, ..)| done.contains(remote.as_str()));
+        let (now, mut later): (Vec<_>, Vec<_>) =
+            list.into_iter().partition(|(remote, ..)| done.contains(remote.as_str()));
+        // Cancelled: only what is part old, part new can still be finished.
+        if matches!(ended, Ok(Ended::Cancelled)) {
+            let half = job.incomplete_on_server();
+            later.retain(|(remote, ..)| half.contains(remote));
+        }
         if !later.is_empty() {
             self.upload_backups.insert(id, later);
         }

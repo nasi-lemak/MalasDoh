@@ -194,7 +194,9 @@ pub(super) fn tab<'a>(
         let side = ui.spacing().interact_size.y.clamp(18.0, 30.0);
         let mut atoms = text.into_atoms();
         atoms.push_right(egui::Atom::default().atom_size(egui::vec2(side - 8.0, 0.0)));
-        let r = ui.add(egui::Button::selectable(selected, atoms).sense(egui::Sense::click_and_drag()));
+        // Whole, on a new row if need be, and not letter by letter.
+        let button = egui::Button::selectable(selected, atoms).wrap_mode(egui::TextWrapMode::Extend);
+        let r = ui.add(button.sense(egui::Sense::click_and_drag()));
         // Its ✖ is part of it: the current tab's, and the one pointed at.
         let mut closed = false;
         if selected || ui.rect_contains_pointer(r.rect) {
@@ -248,7 +250,7 @@ pub(super) fn pane_tabs(ui: &mut egui::Ui, s: &mut Session, shared: &Shared, set
                 Pane::Log(_) => "📄",
                 Pane::Editor(_) => "📝",
             };
-            let selected = s.active == Some(*pane);
+            let selected = s.current() == Some(*pane);
             let id = egui::Id::new(("pane-tab", s.id, pane));
             let text = format!("{icon} {}", shorten(name, 34));
             let (r, closed) = tab(ui, id, selected, text, "Close (Ctrl+Shift+W)");

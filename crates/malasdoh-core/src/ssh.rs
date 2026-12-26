@@ -135,8 +135,9 @@ pub enum HostKeyError {
     #[error(
         "the host key for {host} has CHANGED since you last connected.\n\
          Recorded: {recorded}\nPresented: {presented}\n\
-         This can mean someone is intercepting the connection. If the server was \
-         reinstalled or its keys rotated, remove the old key ({file}, line {line}) and try again."
+         This can mean someone is intercepting the connection. It is expected if the server was \
+         reinstalled or got new keys: compare the new key with what whoever runs it says it is, before trusting \
+         it. The old one is in {file}, line {line}."
     )]
     Changed { host: String, port: u16, recorded: String, presented: String, file: PathBuf, line: usize },
     #[error("the host key for {host} is marked @revoked in {file} (line {line}); refusing to connect")]
@@ -1022,14 +1023,24 @@ pub enum ShellEvent {
 }
 
 /// An interactive shell with a PTY.
+///
+/// Sending waits while the program reads nothing, for as long as that takes.
+/// The events must be read meanwhile: what is not holds up the connection,
+/// and with it the word that there is room to send again. So the two are
+/// separate, for a task each.
 pub struct Shell {
-    writer: ChannelWriteHalf<client::Msg>,
+    pub input: ShellInput,
     /// Bounded: a program that prints faster than anyone reads is made to
     /// wait, by way of SSH's own flow control.
     pub events: mpsc::Receiver<ShellEvent>,
 }
 
-impl Shell {
+/// What is typed into a [`Shell`].
+pub struct ShellInput {
+    writer: ChannelWriteHalf<client::Msg>,
+}
+
+impl ShellInput {
     pub async fn send(&self, bytes: &[u8]) -> Result<()> {
         self.writer.data_bytes(bytes.to_vec()).await?;
         Ok(())
@@ -1040,8 +1051,8 @@ impl Shell {
         Ok(())
     }
 
-    pub fn writer(&self) -> &ChannelWriteHalf<client::Msg> {
-        &self.writer
+    pub async fn close(&self) {
+        let _ = self.writer.close().await;
     }
 }
 
@@ -1138,6 +1149,11 @@ impl Connection {
             // A refusal (AllowAgentForwarding no) is not worth failing over.
             let _ = ch.agent_forward(false).await;
         }
+        // As `ssh` does on most systems, for vim, less and tmux to know that
+        // this is UTF-8. A server that does not take it keeps its own.
+        if let Some(lang) = std::env::var("LANG").ok().filter(|l| is_utf8_locale(l)) {
+            let _ = ch.set_env(false, "LANG", lang).await;
+        }
         ch.request_pty(true, "xterm-256color", cols, rows, 0, 0, &[]).await?;
         ch.request_shell(true).await?;
         let (mut read, writer) = ch.split();
@@ -1160,7 +1176,7 @@ impl Connection {
             let _ = tx.send(ShellEvent::Exited(status)).await;
             notify();
         });
-        Ok(Shell { writer, events: rx })
+        Ok(Shell { input: ShellInput { writer }, events: rx })
     }
 
     pub async fn open_sftp(&self) -> Result<crate::sftp::RemoteFs> {
@@ -1237,14 +1253,29 @@ impl Connection {
 
     /// Run a command without a PTY and collect its output.
     pub async fn exec(&self, command: &str, stdin: Option<&[u8]>) -> Result<ExecOutput> {
-        let mut ch = self.handle.channel_open_session().await?;
+        let ch = self.handle.channel_open_session().await?;
         ch.exec(true, command).await?;
-        if let Some(input) = stdin {
-            ch.data(input).await?;
-        }
-        ch.eof().await?;
+        let (mut read, write) = ch.split();
+        // At once with reading: a command that answers before it has read
+        // everything would wait for the one, and we for the other.
+        let send = async {
+            if let Some(input) = stdin {
+                write.data_bytes(input.to_vec()).await?;
+            }
+            write.eof().await
+        };
+        tokio::pin!(send);
+        let mut sent = None;
         let mut out = ExecOutput { status: None, refused: false, stdout: Vec::new(), stderr: Vec::new() };
-        while let Some(msg) = ch.wait().await {
+        loop {
+            let msg = tokio::select! {
+                r = &mut send, if sent.is_none() => {
+                    sent = Some(r);
+                    continue;
+                }
+                msg = read.wait() => msg,
+            };
+            let Some(msg) = msg else { break };
             match msg {
                 ChannelMsg::Data { data } => out.stdout.extend_from_slice(&data),
                 ChannelMsg::ExtendedData { data, ext: 1 } => out.stderr.extend_from_slice(&data),
@@ -1252,12 +1283,19 @@ impl Connection {
                 // Nothing more comes after a refusal, not even a close.
                 ChannelMsg::Failure => {
                     out.refused = true;
-                    let _ = ch.close().await;
+                    let _ = write.close().await;
                     break;
                 }
                 ChannelMsg::Close => break,
                 _ => {}
             }
+        }
+        // Without an answer either, it was cut off.
+        if let Some(Err(e)) = sent
+            && out.status.is_none()
+            && !out.refused
+        {
+            return Err(e.into());
         }
         Ok(out)
     }
@@ -1268,6 +1306,11 @@ impl Connection {
             let _ = hop.disconnect(Disconnect::ByApplication, "", "en").await;
         }
     }
+}
+
+fn is_utf8_locale(lang: &str) -> bool {
+    let encoding = lang.rsplit_once('.').map(|(_, e)| e.split('@').next().unwrap_or(e).to_lowercase());
+    lang.len() < 64 && matches!(encoding.as_deref(), Some("utf-8" | "utf8"))
 }
 
 /// Quote for a POSIX shell.
@@ -1282,6 +1325,12 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(shell_quote("/etc/it's here"), r"'/etc/it'\''s here'");
+    }
+
+    #[test]
+    fn only_utf8_locales_are_passed_on() {
+        assert!(is_utf8_locale("ms_MY.UTF-8") && is_utf8_locale("de_DE.utf8@euro"));
+        assert!(!is_utf8_locale("C") && !is_utf8_locale("de_DE.ISO-8859-1") && !is_utf8_locale(""));
     }
 
     #[test]

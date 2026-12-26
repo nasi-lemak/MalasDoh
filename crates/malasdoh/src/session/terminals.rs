@@ -77,6 +77,7 @@ impl Session {
         let Some(tx) = self.start_shell(id, lasting.as_deref(), fresh, dir, shared) else { return };
         let mut term = Terminal::new(settings.terminal_font_size);
         term.take_focus = true;
+        term.lasting = lasting.is_some();
         let number = (1..).find(|n| self.terms.iter().all(|t| t.number != *n)).unwrap_or(1);
         self.terms.push(TermPane { id, term, tx: Some(tx), lasting, ended: false, used: false, number, name: None });
         self.active = Some(Pane::Term(id));
@@ -129,13 +130,28 @@ impl Session {
         let session = self.id;
         shared.rt.spawn(async move {
             let repaint = events.clone();
-            let mut shell = match conn.open_shell(80, 24, Arc::new(move || repaint.repaint())).await {
+            let ssh::Shell { input, events: mut shell } = match conn.open_shell(80, 24, Arc::new(move || repaint.repaint())).await {
                 Ok(s) => s,
                 Err(e) => {
                     events.session(session, SessionMsg::ShellFailed { term: id, error: format!("{e:#}") });
                     return;
                 }
             };
+            // Typed into it by a task of its own: a program that reads nothing
+            // holds that up, and must not hold up what is read here. It ends
+            // with this one.
+            let input = Arc::new(input);
+            let (typed, mut queue) = mpsc::unbounded_channel();
+            let mut typing = tokio::task::JoinSet::new();
+            let to = input.clone();
+            typing.spawn(async move {
+                while let Some(cmd) = queue.recv().await {
+                    let _ = match cmd {
+                        ShellCmd::Input(b) => to.send(&b).await,
+                        ShellCmd::Resize(c, r) => to.resize(c as u32, r as u32).await,
+                    };
+                }
+            });
             // What was read and waits for room, and since when.
             let room = Arc::new(tokio::sync::Semaphore::new(OUTPUT_WAITING));
             let mut waiting: Option<(Vec<u8>, tokio::time::Instant)> = None;
@@ -151,9 +167,14 @@ impl Session {
                 tokio::select! {
                     biased;
                     cmd = rx.recv() => match cmd {
-                        Some(ShellCmd::Input(b)) => { let _ = shell.send(&b).await; }
-                        Some(ShellCmd::Resize(c, r)) => { let _ = shell.resize(c as u32, r as u32).await; }
-                        None => { let _ = shell.writer().close().await; return; }
+                        Some(cmd) => { let _ = typed.send(cmd); }
+                        None => {
+                            // What was typed last still goes, if it is taken.
+                            drop(typed);
+                            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), typing.join_next()).await;
+                            input.close().await;
+                            return;
+                        }
                     },
                     permit = room.clone().acquire_many_owned(size), if waiting.is_some() => {
                         unwatched = false;
@@ -167,7 +188,7 @@ impl Session {
                             output(data, None);
                         }
                     }
-                    ev = shell.events.recv(), if waiting.is_none() => match ev {
+                    ev = shell.recv(), if waiting.is_none() => match ev {
                         Some(ShellEvent::Output(data)) => waiting = Some((data, tokio::time::Instant::now())),
                         Some(ShellEvent::Exited(status)) => {
                             events.session(session, SessionMsg::ShellExited { term: id, status });
@@ -239,7 +260,7 @@ impl Session {
     /// Typing from another server's terminal ("type into several"): goes to
     /// this session's current terminal, without switching panes.
     pub fn echo_input(&self, bytes: &[u8]) {
-        let target = match self.active {
+        let target = match self.current() {
             Some(Pane::Term(id)) => Some(id),
             _ => self.terms.iter().find(|t| t.is_live()).map(|t| t.id),
         };
@@ -248,8 +269,9 @@ impl Session {
         }
     }
 
+    /// Into the terminal used last, which gets the keyboard.
     pub fn send_to_terminal(&mut self, bytes: Vec<u8>) {
-        let target = match self.active {
+        let target = match self.current() {
             Some(Pane::Term(id)) => Some(id),
             _ => self.terms.first().map(|t| t.id),
         };
@@ -257,7 +279,11 @@ impl Session {
             && let Some(tx) = &t.tx
         {
             let _ = tx.send(ShellCmd::Input(bytes));
-            self.active = Some(Pane::Term(t.id));
+            let pane = Pane::Term(t.id);
+            if self.split != Some(pane) {
+                self.active = Some(pane);
+            }
+            self.focus_pane(pane);
         }
     }
 

@@ -47,8 +47,11 @@ pub enum Action {
     },
     Delete(Vec<String>),
     Chmod {
-        path: String,
-        mode: u32,
+        files: Vec<String>,
+        dirs: Vec<String>,
+        /// For files, and for folders; none leaves them as they are.
+        modes: [Option<u32>; 2],
+        recursive: bool,
     },
     /// Type `cd` into the terminal that is open.
     CdInTerminal(String),
@@ -114,11 +117,7 @@ enum Dialog {
         dir: String,
         name: String,
     },
-    Chmod {
-        path: String,
-        dir: bool,
-        mode: String,
-    },
+    Chmod(Box<Modes>),
     ConfirmDelete(Vec<String>),
     /// Move or copy to another folder.
     Relocate {
@@ -440,8 +439,6 @@ impl Browser {
     }
 
     fn path_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        // The path is what one looks for: then it has a line of its own.
-        let narrow = ui.available_width() < 270.0;
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.back.is_empty(), egui::Button::new("⬅")).on_hover_text("Back (Alt+Left)").clicked()
             {
@@ -464,14 +461,10 @@ impl Browser {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.folders_menu(ui, actions);
-                if !narrow {
-                    self.path_box(ui, actions);
-                }
             });
         });
-        if narrow {
-            self.path_box(ui, actions);
-        }
+        // The path is what one looks for: it has a line of its own.
+        self.path_box(ui, actions);
     }
 
     /// Saved folders, the ones visited lately, and each folder above.
@@ -524,11 +517,15 @@ impl Browser {
     fn path_box(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let r = path_field(ui, egui::Id::new(("path", self.session)), &mut self.path_input, "/path");
         if r.lost_focus() {
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Taken, or the list, which has the keyboard from here on, would
+            // open what is selected in it as well.
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 actions.push(Action::Navigate(self.path_input.trim().to_string()));
                 self.take_keyboard();
             } else {
-                // Left without Enter: the box says where the list is.
+                // Left without Enter: the box says where the list is, and what
+                // was wrong with what it said before is no news.
+                self.error = None;
                 self.path_input = self.path.clone();
             }
         }
@@ -566,6 +563,22 @@ impl Browser {
     /// What can be done now: with the selected files, or else in the folder.
     /// Everything on the right-click menu can be reached from here.
     fn action_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // As high with something selected as without, however it wraps: a
+        // double click must not find another file under the pointer.
+        let width = ui.available_width().round();
+        let id = egui::Id::new(("action-row", self.session));
+        let seen = ui.data(|d| d.get_temp::<(f32, f32)>(id)).filter(|(w, _)| *w == width).map_or(0.0, |(_, h)| h);
+        let top = ui.cursor().top();
+        self.action_buttons(ui, actions);
+        let high = ui.min_rect().bottom() - top;
+        if high < seen {
+            ui.add_space(seen - high);
+        }
+        ui.data_mut(|d| d.insert_temp(id, (width, high.max(seen))));
+    }
+
+    fn action_buttons(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let room = ui.available_width() > 300.0;
         ui.horizontal_wrapped(|ui| {
             self.update_rows();
             let picked = self.picked.clone();
@@ -586,7 +599,7 @@ impl Browser {
                 self.dialog = Dialog::ConfirmDelete(self.sel.selected.clone());
             }
             ui.menu_button("More ⏷", |ui| crate::dlg::tall(ui, |ui| self.entry_menu(ui, first, actions)));
-            if ui.button("✖").on_hover_text("Select nothing (Esc)").clicked() {
+            if room && ui.button("✖").on_hover_text("Select nothing (Esc)").clicked() {
                 self.sel.clear();
             }
         });
@@ -756,16 +769,18 @@ impl Browser {
         if e.is_dir_like() {
             use crate::local::{LocalDrag, RemoteDrag};
             let mine = |d: &RemoteDrag| d.session == self.session && !d.paths.contains(&e.path);
-            let over = resp.dnd_hover_payload::<LocalDrag>().is_some()
-                || resp.dnd_hover_payload::<RemoteDrag>().is_some_and(|d| mine(&d));
-            if over {
+            // Which it is comes first: asking for the wrong kind when it is let
+            // go loses it.
+            let local = resp.dnd_hover_payload::<LocalDrag>().is_some();
+            let remote = resp.dnd_hover_payload::<RemoteDrag>().is_some_and(|d| mine(&d));
+            if local || remote {
                 let line = egui::Stroke::new(2.0, crate::look::sem(ui.ctx()).accent);
                 ui.painter().rect_stroke(rect, 2.0, line, egui::StrokeKind::Inside);
                 self.drop_into = Some(e.name.clone());
             }
-            if over && let Some(d) = resp.dnd_release_payload::<LocalDrag>() {
+            if local && let Some(d) = resp.dnd_release_payload::<LocalDrag>() {
                 actions.push(Action::UploadInto(d.0.clone(), e.path.clone()));
-            } else if over && let Some(d) = resp.dnd_release_payload::<RemoteDrag>() {
+            } else if remote && let Some(d) = resp.dnd_release_payload::<RemoteDrag>() {
                 self.dialog = Dialog::Relocate { paths: d.paths.clone(), to: e.path.clone() };
             }
         }
@@ -948,12 +963,9 @@ impl Browser {
                 actions.push(Action::Duplicate(e.path.clone()));
                 ui.close();
             }
-            if n == 1 && ui.button("Permissions…").clicked() {
-                self.dialog = Dialog::Chmod {
-                    path: e.path.clone(),
-                    dir: e.is_dir_like(),
-                    mode: format!("{:o}", e.mode.unwrap_or(0o644) & 0o7777),
-                };
+            if ui.button("Permissions…").clicked() {
+                let chosen = self.entries.iter().filter(|x| self.sel.selected.contains(&x.path));
+                self.dialog = Dialog::Chmod(Box::new(Modes::of(chosen)));
                 ui.close();
             }
             if ui.button("Owner…").on_hover_text("chown").clicked() {
@@ -1074,10 +1086,11 @@ impl Browser {
                     close = true;
                 }
             }
-            Dialog::Chmod { path, dir, mode } => {
-                if let Some(ok) = chmod_dialog(ctx, who, path, *dir, mode) {
-                    if let Some(m) = ok {
-                        actions.push(Action::Chmod { path: path.clone(), mode: m });
+            Dialog::Chmod(m) => {
+                if let Some(ok) = chmod_dialog(ctx, who, m) {
+                    if let Some(modes) = m.ready().filter(|_| ok) {
+                        let (files, dirs) = (std::mem::take(&mut m.files), std::mem::take(&mut m.dirs));
+                        actions.push(Action::Chmod { files, dirs, modes, recursive: m.recursive });
                     }
                     close = true;
                 }
@@ -1298,6 +1311,7 @@ pub fn header(ui: &mut egui::Ui, id: egui::Id, cols: &Columns, order: (&mut Sort
         ui.painter_at(r).text(align.pos_in_rect(&r), align, format!("{what}{arrow}{more}"), font, color);
         let tip = match by == SortBy::Size && name != "Size" {
             true => "The size of the selected files. Click to sort by size",
+            false if by == SortBy::Modified => "In UTC, as in server logs. Click to sort by it",
             false => "Sort by this",
         };
         if resp.on_hover_text(tip).clicked() {
@@ -1308,7 +1322,7 @@ pub fn header(ui: &mut egui::Ui, id: egui::Id, cols: &Columns, order: (&mut Sort
     let [name, size] = texts;
     head(SortBy::Name, name, x.name, egui::Align2::LEFT_CENTER);
     head(SortBy::Size, size, x.size, egui::Align2::RIGHT_CENTER);
-    head(SortBy::Modified, "Changed".into(), x.time, egui::Align2::RIGHT_CENTER);
+    head(SortBy::Modified, "Changed UTC".into(), x.time, egui::Align2::RIGHT_CENTER);
 }
 
 /// Which columns there is room for.
@@ -1344,60 +1358,159 @@ impl Columns {
     }
 }
 
-/// Permissions as ticks and as an octal number, whichever is easier.
-/// `Some(Some(mode))` = set it, `Some(None)` = cancelled.
-fn chmod_dialog(ctx: &egui::Context, who: &Who, path: &str, dir: bool, mode: &mut String) -> Option<Option<u32>> {
+/// What "Permissions…" is about to set.
+#[derive(Clone)]
+pub struct Modes {
+    files: Vec<String>,
+    dirs: Vec<String>,
+    /// What the files have now, for all to see when it is not the same.
+    now: [String; 2],
+    /// For files and for folders: whether to set it, and to what.
+    set: [(bool, String); 2],
+    recursive: bool,
+}
+
+impl Modes {
+    fn of<'a>(entries: impl Iterator<Item = &'a RemoteEntry>) -> Self {
+        let (dirs, files): (Vec<_>, Vec<_>) = entries.partition(|e| e.is_dir_like());
+        let modes = |list: &[&RemoteEntry], usual: &str| {
+            let mut all: Vec<String> =
+                list.iter().filter_map(|e| e.mode).map(|m| format!("{:03o}", m & 0o7777)).collect();
+            all.sort();
+            all.dedup();
+            let first = list.first().and_then(|e| e.mode).map(|m| format!("{:03o}", m & 0o7777));
+            let now = if all.len() > 1 { format!("Now {}", crate::dlg::some_of(&all, 4)) } else { String::new() };
+            (now, (!list.is_empty(), first.unwrap_or_else(|| usual.into())))
+        };
+        let (now_f, set_f) = modes(&files, "644");
+        let (now_d, set_d) = modes(&dirs, "755");
+        let paths = |l: Vec<&RemoteEntry>| l.into_iter().map(|e| e.path.clone()).collect();
+        Self { files: paths(files), dirs: paths(dirs), now: [now_f, now_d], set: [set_f, set_d], recursive: false }
+    }
+
+    /// Whether files (0) or folders (1) are among what is set.
+    fn about(&self, i: usize) -> bool {
+        match i {
+            0 => !self.files.is_empty() || self.recursive,
+            _ => !self.dirs.is_empty(),
+        }
+    }
+
+    /// The modes for files and folders, once they can be set.
+    fn ready(&self) -> Option<[Option<u32>; 2]> {
+        let mut out = [None, None];
+        for (i, out) in out.iter_mut().enumerate() {
+            let (on, text) = &self.set[i];
+            if *on && self.about(i) {
+                *out = Some(parse_mode(text)?);
+            }
+        }
+        out.iter().any(Option::is_some).then_some(out)
+    }
+}
+
+/// Permissions as ticks and as an octal number, whichever is easier, for
+/// files and folders apart. `Some(true)` = set them, `Some(false)` = cancelled.
+fn chmod_dialog(ctx: &egui::Context, who: &Who, m: &mut Modes) -> Option<bool> {
     let mut result = None;
     crate::dlg::modal(ctx, egui::Id::new("chmod-dialog"), |ui| {
-        ui.heading(format!("Permissions of {}", sftp::file_name(path)));
-        who.line(ui);
-        ui.monospace(path);
-        let parsed = parse_mode(mode);
-        let mut m = parsed.unwrap_or(0);
-        ui.add_enabled_ui(parsed.is_some(), |ui| {
-            egui::Grid::new("chmod-grid").num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
-                ui.label("");
-                let run = if dir { "Enter" } else { "Run" };
-                for h in ["Read", if dir { "Add and remove" } else { "Write" }, run] {
-                    ui.label(RichText::new(h).weak());
+        ui.set_max_width(crate::dlg::at_most(ui, 460.0));
+        let all: Vec<&String> = m.dirs.iter().chain(&m.files).collect();
+        match all.as_slice() {
+            [one] => {
+                ui.heading(format!("Permissions of {}", sftp::file_name(one)));
+                who.line(ui);
+                path_label(ui, one);
+            }
+            _ => {
+                ui.heading(format!("Permissions of {}", count(all.len(), "item")));
+                who.line(ui);
+                let names: Vec<String> = all.iter().map(|p| sftp::file_name(p).to_string()).collect();
+                ui.label(crate::dlg::some_of(&names, 5));
+            }
+        }
+        if !m.dirs.is_empty() {
+            let was = m.recursive;
+            ui.checkbox(&mut m.recursive, "Also everything inside the folders");
+            // Files in there are left as they are unless asked for.
+            if m.recursive != was && m.files.is_empty() {
+                m.set[0].0 = false;
+            }
+        }
+        let both = m.about(0) && m.about(1);
+        ui.vertical(|ui| {
+            for i in [1, 0] {
+                if !m.about(i) {
+                    continue;
                 }
-                ui.end_row();
-                for (whose, shift) in [("Owner", 6), ("Group", 3), ("Everyone else", 0)] {
-                    ui.label(whose);
-                    for bit in [4, 2, 1] {
-                        let mut on = m & (bit << shift) != 0;
-                        if ui.checkbox(&mut on, "").changed() {
-                            m ^= bit << shift;
-                            *mode = format!("{m:03o}");
-                        }
+                let dir = i == 1;
+                if both {
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut m.set[i].0, if dir { "Folders" } else { "Files" });
+                }
+                let (on, mode) = &mut m.set[i];
+                if *on {
+                    mode_ui(ui, dir, mode);
+                    if !m.now[i].is_empty() {
+                        ui.label(RichText::new(&m.now[i]).weak().small());
                     }
-                    ui.end_row();
                 }
-            });
+            }
         });
-        ui.horizontal(|ui| {
-            ui.label("Octal");
-            ui.add(egui::TextEdit::singleline(mode).desired_width(60.0));
-            match parse_mode(mode) {
-                Some(m) => ui.label(RichText::new(mode_string(m)).monospace().weak()),
-                None => ui.colored_label(ui.visuals().warn_fg_color, "Not an octal mode like 644 or 0755"),
-            };
-        });
-        if parse_mode(mode).is_some_and(|m| m & 0o002 != 0) {
+        let ok = m.ready();
+        if ok.is_some_and(|m| m.iter().flatten().any(|m| m & 0o002 != 0)) {
             ui.colored_label(ui.visuals().warn_fg_color, "Every user on the server will be able to change it.");
         }
         ui.horizontal(|ui| {
-            let ok = parse_mode(mode);
-            let set = ui.add_enabled(ok.is_some(), crate::look::primary(ui, "Set permissions"));
-            if set.clicked() || (ok.is_some() && crate::dlg::enter(ui, false)) {
-                result = Some(ok);
+            // Much at once, and no way back: only with a click.
+            let button = match m.recursive {
+                true => crate::look::danger(ui, "Set permissions of everything"),
+                false => crate::look::primary(ui, "Set permissions"),
+            };
+            let set = ui.add_enabled(ok.is_some(), button);
+            if set.clicked() || (ok.is_some() && !m.recursive && crate::dlg::enter(ui, false)) {
+                result = Some(true);
             }
             if ui.button("Cancel").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
-                result = Some(None);
+                result = Some(false);
             }
         });
     });
     result
+}
+
+fn mode_ui(ui: &mut egui::Ui, dir: bool, mode: &mut String) {
+    let parsed = parse_mode(mode);
+    let mut m = parsed.unwrap_or(0);
+    ui.add_enabled_ui(parsed.is_some(), |ui| {
+        egui::Grid::new(("chmod-grid", dir)).num_columns(4).spacing([18.0, 4.0]).show(ui, |ui| {
+            ui.label("");
+            let run = if dir { "Enter" } else { "Run" };
+            for h in ["Read", if dir { "Add and remove" } else { "Write" }, run] {
+                ui.label(RichText::new(h).weak());
+            }
+            ui.end_row();
+            for (whose, shift) in [("Owner", 6), ("Group", 3), ("Everyone else", 0)] {
+                ui.label(whose);
+                for bit in [4, 2, 1] {
+                    let mut on = m & (bit << shift) != 0;
+                    if ui.checkbox(&mut on, "").changed() {
+                        m ^= bit << shift;
+                        *mode = format!("{m:03o}");
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Octal");
+        ui.add(egui::TextEdit::singleline(mode).desired_width(60.0));
+        match parse_mode(mode) {
+            Some(m) => ui.label(RichText::new(mode_string(m)).monospace().weak()),
+            None => ui.colored_label(ui.visuals().warn_fg_color, "Not an octal mode like 644 or 0755"),
+        };
+    });
 }
 
 fn parse_mode(text: &str) -> Option<u32> {

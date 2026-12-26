@@ -311,7 +311,10 @@ impl Compares {
         let servers: Vec<(SessionId, String)> = sessions
             .iter()
             .filter(|s| s.state == ConnState::Connected)
-            .map(|s| (s.id, s.profile.display_name()))
+            .map(|s| {
+                let name = s.profile.display_name();
+                (s.id, s.profile.environment().map_or(name.clone(), |e| format!("{name} · {}", e.label)))
+            })
             .collect();
         let mut result = None;
         crate::dlg::modal(ctx, "compare-pick".into(), |ui| {

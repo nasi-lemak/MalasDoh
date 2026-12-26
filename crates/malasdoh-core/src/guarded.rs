@@ -62,7 +62,9 @@ const SCRIPT: &str = concat!(
     r#"cat -- "$1" > "$3" || { rm -f -- "$3"; exit 41; }; "#,
     r#"[ "$(h "$3")" = "$4" ] || { rm -f -- "$3"; exit 42; }; "#,
     r#"cat -- "$2" > "$1"; n=$(h "$1"); "#,
-    r#"if [ "$n" = "$5" ]; then sync -d -- "$1" 2>/dev/null; rm -f -- "$2" "$3"; exit 0; fi; "#,
+    r#"if [ "$n" = "$5" ]; then sync -d -- "$1" 2>/dev/null; rm -f -- "$2" "$3"; "#,
+    // New contents of saves that were cut off while being sent, long ago.
+    r#"find "${2%/*}/" -maxdepth 1 -name ".malasdoh-upload-*" -type f -mmin +1440 -exec rm -f -- {} \; >/dev/null 2>&1; exit 0; fi; "#,
     r#"if [ "$n" = "$4" ]; then rm -f -- "$2" "$3"; exit 43; fi; "#,
     r#"cat -- "$3" > "$1"; "#,
     r#"if [ "$(h "$1")" = "$4" ]; then rm -f -- "$2" "$3"; exit 44; fi; "#,

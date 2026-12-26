@@ -169,6 +169,12 @@ pub fn visuals(theme: &AppTheme, accent: Option<Color32>) -> Visuals {
     let text = v.text_color();
     v.weak_text_color = Some(at_contrast(mix(v.panel_fill, text, 0.55), text, v.panel_fill, 4.5));
     let s = Semantic::new(theme, &v);
+    // On a light ground the fill alone does not show where a text box or a
+    // checkbox is.
+    if !v.dark_mode {
+        let line = at_contrast(v.widgets.noninteractive.bg_stroke.color, text, v.extreme_bg_color, 3.0);
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, line);
+    }
     v.warn_fg_color = s.warn;
     v.error_fg_color = s.bad;
     // Softer corners than egui's defaults.

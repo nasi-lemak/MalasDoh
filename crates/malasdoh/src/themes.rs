@@ -223,13 +223,15 @@ pub enum MouseButton {
     Right,
     WheelUp,
     WheelDown,
+    /// Moved with none held.
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseKind {
     Press,
     Release,
-    /// Movement with a button held.
+    /// Movement, with a button held or without.
     Drag,
 }
 
@@ -249,6 +251,7 @@ pub fn encode_mouse(
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
+        MouseButton::None => 3,
         MouseButton::WheelUp => 64,
         MouseButton::WheelDown => 65,
     };

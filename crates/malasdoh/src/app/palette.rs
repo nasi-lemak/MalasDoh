@@ -297,7 +297,7 @@ impl App {
         match cmd {
             Cmd::NewTerminal | Cmd::FindFiles | Cmd::Sync | Cmd::Patch | Cmd::Root | Cmd::Disconnect => up,
             Cmd::LastingTerminal => up,
-            Cmd::Compare | Cmd::Backups => up && s.is_some_and(|s| matches!(s.active, Some(Pane::Editor(_)))),
+            Cmd::Compare | Cmd::Backups => up && s.is_some_and(|s| matches!(s.current(), Some(Pane::Editor(_)))),
             Cmd::Split | Cmd::CloseTab => s.is_some_and(|s| s.active.is_some()),
             Cmd::Maximise | Cmd::GoToFiles | Cmd::Files | Cmd::LocalFiles => s.is_some() && !self.compact,
             Cmd::Forwards | Cmd::CloseConnection | Cmd::EditConnection => s.is_some(),
@@ -383,7 +383,7 @@ impl App {
             Cmd::Compare | Cmd::Backups => {
                 use crate::editor::EditorAction as E;
                 if let Some(s) = session
-                    && let Some(Pane::Editor(id)) = s.active
+                    && let Some(Pane::Editor(id)) = s.current()
                 {
                     let act = if cmd == Cmd::Compare { E::Compare } else { E::Backups };
                     s.editor_action(id, act, &shared, &settings);
@@ -403,7 +403,7 @@ impl App {
             Cmd::EditOnMany => {
                 // With the file in front, unless another's edits are there.
                 let front = session.and_then(|s| {
-                    let Some(Pane::Editor(id)) = s.active else { return None };
+                    let Some(Pane::Editor(id)) = s.current() else { return None };
                     let e = s.editors.iter().find(|e| e.id == id)?;
                     Some((e.session.path.clone(), s.profile.id, e.access.is_sudo()))
                 });

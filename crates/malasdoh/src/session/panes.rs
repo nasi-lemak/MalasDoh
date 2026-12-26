@@ -17,6 +17,58 @@ impl Session {
         }
     }
 
+    /// The pane commands are for: of two side by side, the one that had the
+    /// keyboard last.
+    pub fn current(&self) -> Option<Pane> {
+        self.split.filter(|_| self.split_last).or(self.active)
+    }
+
+    fn has_keyboard(&self, pane: Pane) -> bool {
+        match pane {
+            Pane::Term(id) => self.terms.iter().any(|t| t.id == id && t.term.had_focus),
+            Pane::Editor(id) => self.editors.iter().any(|e| e.id == id && e.typing),
+            Pane::Log(_) => false,
+        }
+    }
+
+    /// "End it?" for a terminal asked to close while something runs in it.
+    fn end_ask_ui(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.end_ask else { return };
+        // It ended meanwhile, or was never more than a prompt.
+        let Some(t) = self.terms.iter().find(|t| t.id == id && t.is_live()) else {
+            self.end_ask = None;
+            return;
+        };
+        let who = Who::of(&self.profile);
+        let mut answer = None;
+        crate::dlg::modal(ctx, egui::Id::new(("end-terminal", self.id)), |ui| {
+            ui.set_max_width(crate::dlg::at_most(ui, 480.0));
+            ui.heading(format!("Close {}?", t.title()));
+            who.line(ui);
+            ui.label("Something is running in it, and ends with it.");
+            ui.label(
+                RichText::new("To leave something running, start it in a lasting terminal (⏷ next to + Terminal).")
+                    .weak(),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                // Not on Enter: that is typed into terminals all day.
+                if ui.add(crate::look::danger(ui, "End it and close")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep it open").on_hover_text("Esc").clicked() || crate::dlg::escape(ui) {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(end) = answer else { return };
+        self.end_ask = None;
+        if end {
+            self.close_terminal(id);
+        }
+        self.focus_active();
+    }
+
     /// "Save the changes?" for a file asked to close.
     pub(super) fn close_ask_ui(&mut self, ctx: &egui::Context, shared: &Shared, settings: &Settings) {
         // A save that was called off (or failed) does not close it later.
@@ -88,12 +140,12 @@ impl Session {
     /// The terminal shown has the keyboard (on a phone, the rest makes room).
     /// In a terminal, or in a file.
     pub fn typing_in_pane(&self) -> bool {
-        self.typing_in_terminal()
-            || matches!(self.active, Some(Pane::Editor(id)) if self.editors.iter().any(|e| e.id == id && e.typing))
+        [self.active, self.split].into_iter().flatten().any(|p| self.has_keyboard(p))
     }
 
     pub fn typing_in_terminal(&self) -> bool {
-        matches!(self.active, Some(Pane::Term(id)) if self.terms.iter().any(|t| t.id == id && t.term.had_focus))
+        let shown = [self.active, self.split].into_iter().flatten();
+        shown.filter(|p| matches!(p, Pane::Term(_))).any(|p| self.has_keyboard(p))
     }
 
     /// Give a file just opened the keyboard, unless that is in use.
@@ -147,18 +199,26 @@ impl Session {
 
     /// Give the keyboard to the pane shown (after switching to it).
     pub fn focus_active(&mut self) {
-        match self.active {
-            Some(Pane::Term(id)) => {
+        if let Some(p) = self.active {
+            self.focus_pane(p);
+        }
+    }
+
+    /// Give the keyboard to `pane`, one of those shown.
+    pub fn focus_pane(&mut self, pane: Pane) {
+        self.split_last = self.split == Some(pane);
+        match pane {
+            Pane::Term(id) => {
                 if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
                     t.term.take_focus = true;
                 }
             }
-            Some(Pane::Editor(id)) => {
+            Pane::Editor(id) => {
                 if let Some(e) = self.editors.iter_mut().find(|e| e.id == id) {
                     e.focus();
                 }
             }
-            _ => {}
+            Pane::Log(_) => {}
         }
     }
 
@@ -177,18 +237,24 @@ impl Session {
         self.focus_active();
     }
 
-    /// Close the pane shown, as [`Self::close_pane`].
+    /// Close the pane in use, as [`Self::close_pane`].
     pub fn close_active(&mut self) {
-        if let Some(p) = self.active {
+        if let Some(p) = self.current() {
             self.close_pane(p);
         }
     }
 
-    /// Close a terminal, a followed log, or a file (asking about unsaved
-    /// changes). If it was shown, the keyboard goes to what is shown next.
+    /// Close a terminal (asking when something runs in it), a followed log,
+    /// or a file (asking about unsaved changes). If it was shown, the keyboard goes to what is shown next.
     pub fn close_pane(&mut self, pane: Pane) {
-        let shown = self.active == Some(pane);
+        let shown = self.active == Some(pane) || self.split == Some(pane);
         match pane {
+            Pane::Term(id)
+                if self.terms.iter().any(|t| t.id == id && t.is_live() && t.lasting.is_none() && t.term.running()) =>
+            {
+                self.end_ask = Some(id);
+                return;
+            }
             Pane::Term(id) => self.close_terminal(id),
             Pane::Log(id) => self.close_log(id),
             Pane::Editor(id) => self.close_file(id),
@@ -290,6 +356,11 @@ impl Session {
         // A split side that closed, or became the active pane, goes away.
         if self.split.is_some_and(|s| Some(s) == self.active || !panes.iter().any(|(p, _)| *p == s)) {
             self.split = None;
+        }
+        if self.split.is_some_and(|p| self.has_keyboard(p)) {
+            self.split_last = true;
+        } else if self.split.is_none() || self.active.is_some_and(|p| self.has_keyboard(p)) {
+            self.split_last = false;
         }
         match (self.active, self.split) {
             (Some(left), Some(right)) => {
@@ -439,6 +510,7 @@ impl Session {
         }
         self.reviews_ui(ui.ctx(), shared);
         self.close_ask_ui(ui.ctx(), shared, settings);
+        self.end_ask_ui(ui.ctx());
         self.not_opened_ui(ui.ctx(), shared, settings);
         match self.patch.ui(ui.ctx(), &Who::of(&self.profile), self.id) {
             Some(crate::patch_ui::PatchAction::Check { text, base, strip, sudo }) => {

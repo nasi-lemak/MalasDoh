@@ -66,6 +66,8 @@ pub struct App {
     filter: String,
     /// The connection list's selection, and its rows as shown last frame.
     side_sel: crate::listsel::Selection<ProfileId>,
+    /// The connection in front when the list last followed it.
+    side_shown: Option<ProfileId>,
     side_order: Vec<ProfileId>,
     /// A row to bring into view (the keyboard moved to it).
     side_scroll: Option<ProfileId>,
@@ -308,6 +310,7 @@ impl App {
             next_session: 1,
             filter: String::new(),
             side_sel: Default::default(),
+            side_shown: None,
             side_order: Vec::new(),
             side_scroll: None,
             form: None,
@@ -375,7 +378,14 @@ impl App {
             app.reopen_last();
         }
         // Ours, which keeps the size chosen (`App::set_scale`).
-        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        egui_ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            // egui's own Ctrl+Q would end every shell on every server. It is
+            // XON in a terminal, and vim's; on a Mac, ⌘Q is the system's way.
+            if !cfg!(target_os = "macos") {
+                o.quit_shortcuts.clear();
+            }
+        });
         egui_ctx.set_zoom_factor(app.settings.scale);
         // Phones with the app lock on: locked from the start.
         app.locked = app.settings.app_lock && crate::lock::available();
@@ -600,7 +610,7 @@ impl App {
         if skipped > 0 {
             msg.push_str(&format!(" {skipped} were already here."));
         }
-        msg.push_str(" Saved passwords are not imported.");
+        msg.push_str(" Saved passwords are not imported, nor sessions of other kinds (Telnet, serial, FTP).");
         if !lost.is_empty() {
             msg.push_str(&format!(
                 " Without the way there they had, which MalasDoh does not support: {}. They would connect directly.",
@@ -614,6 +624,10 @@ impl App {
         let Some(path) = malasdoh_core::paths::user_ssh_dir().map(|d| d.join("config")) else {
             return self.notify("No home directory found", true);
         };
+        if !path.exists() {
+            let msg = format!("Nothing to import: there is no {} on this computer.", path.display());
+            return self.notify(msg, false);
+        }
         let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
         match ssh_config::import_file(&path, &user) {
             Ok(found) => {
@@ -984,7 +998,8 @@ impl App {
                 self.confirm_close = None;
                 return;
             };
-            let (files, work, who) = (s.unsaved(), s.work(), Who::of(&s.profile));
+            let (files, mut work, who) = (s.unsaved(), s.work(), Who::of(&s.profile));
+            work.extend(s.programs());
             crate::dlg::modal(ctx, "confirm-close".into(), |ui| {
                 ui.set_max_width(crate::dlg::at_most(ui, 560.0));
                 ui.heading(format!("Close {}?", who.name));
@@ -1039,7 +1054,7 @@ impl App {
         for s in &self.sessions {
             let on = s.profile.display_name();
             files.extend(s.unsaved().into_iter().map(|f| format!("{f} on {on}")));
-            work.extend(s.work().into_iter().map(|w| format!("{w} ({on})")));
+            work.extend(s.work().into_iter().chain(s.programs()).map(|w| format!("{w} ({on})")));
         }
         if self.multi_edit.saving() {
             work.push("Saving a file to many servers".into());

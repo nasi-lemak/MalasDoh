@@ -171,7 +171,11 @@ fn scan_local(
         let ft = e.file_type()?;
         if ft.is_dir() {
             out.insert(path.clone(), Meta { dir: true, size: 0, mtime: 0 });
-            scan_local(root, &path, exclude, out, left)?;
+            // One that cannot be read is left alone on both sides.
+            if let Err(e) = scan_local(root, &path, exclude, out, left) {
+                tracing::warn!("sync leaves {path} out: {e:#}");
+                left.odd.insert(path);
+            }
         } else if ft.is_file() {
             let m = e.metadata()?;
             let mtime =
@@ -206,7 +210,11 @@ async fn scan_remote(
         match e.kind {
             EntryKind::Dir => {
                 out.insert(path.clone(), Meta { dir: true, size: 0, mtime: 0 });
-                Box::pin(scan_remote(fs, root, &path, exclude, out, left)).await?;
+                if let Err(e) = Box::pin(scan_remote(fs, root, &path, exclude, out, left)).await {
+                    // Without a connection the rest is unknown too.
+                    fs.stat(root).await.map_err(|_| e)?;
+                    left.odd.insert(path);
+                }
             }
             EntryKind::File => {
                 out.insert(path, Meta { dir: false, size: e.size, mtime: e.mtime.unwrap_or(0) as u64 });

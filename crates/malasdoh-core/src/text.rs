@@ -162,11 +162,11 @@ pub fn decode(bytes: &[u8]) -> Result<(String, TextFormat), NotText> {
         if !body.len().is_multiple_of(2) {
             return Err(NotText::Not(encoding));
         }
-        let unit = |c: &[u8]| match encoding {
-            Encoding::Utf16Le => u16::from_le_bytes([c[0], c[1]]),
-            _ => u16::from_be_bytes([c[0], c[1]]),
+        let unit = |c: &[u8; 2]| match encoding {
+            Encoding::Utf16Le => u16::from_le_bytes(*c),
+            _ => u16::from_be_bytes(*c),
         };
-        let units: Vec<u16> = body.chunks_exact(2).map(unit).collect();
+        let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(unit).collect();
         String::from_utf16(&units).map_err(|_| NotText::Not(encoding))?
     };
     finish(text, encoding, bom, bytes)

@@ -17,6 +17,8 @@ pub struct FindWindow {
     pub results: Vec<String>,
     pub truncated: bool,
     pub error: Option<String>,
+    /// Why the results may not be all there is.
+    missed: Option<String>,
     searched: bool,
     /// The result the keyboard is on (↑/↓, letters; Enter opens it).
     sel: crate::listsel::Selection<String>,
@@ -55,6 +57,7 @@ impl Default for FindWindow {
             results: Vec::new(),
             truncated: false,
             error: None,
+            missed: None,
             searched: false,
             sel: Default::default(),
             scroll_to: None,
@@ -72,11 +75,14 @@ impl FindWindow {
         }
     }
 
-    pub fn done(&mut self, result: Result<Vec<String>, String>) {
+    /// The paths, and why some may be missing.
+    pub fn done(&mut self, result: Result<(Vec<String>, Option<String>), String>) {
+        self.missed = None;
         self.running = false;
         self.searched = true;
         match result {
-            Ok(mut r) => {
+            Ok((mut r, missed)) => {
+                self.missed = missed;
                 self.truncated = r.len() > LIMIT;
                 r.truncate(LIMIT);
                 self.results = r;
@@ -109,7 +115,7 @@ impl FindWindow {
                     ui.label("Name");
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.name)
-                            .hint_text("*.conf, nginx*, …")
+                            .hint_text("part of it, or *.conf")
                             .desired_width(crate::dlg::field_width(ui, 250.0)),
                     );
                     if std::mem::take(&mut self.focus) {
@@ -159,7 +165,10 @@ impl FindWindow {
                         ui.spinner();
                         ui.label("Searching…");
                     } else if self.searched && self.error.is_none() {
-                        let mut s = format!("{} found", self.results.len());
+                        let mut s = match (self.results.len(), &self.missed) {
+                            (0, Some(_)) => "None found where it could look".to_string(),
+                            (n, _) => format!("{n} found"),
+                        };
                         if self.truncated {
                             s.push_str(&format!(" (only the first {LIMIT} shown)"));
                         }
@@ -168,6 +177,13 @@ impl FindWindow {
                 });
                 if let Some(e) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                if let Some(why) = self.missed.as_ref().filter(|_| !self.running) {
+                    let root = if self.sudo { "" } else { " As root (sudo) may see more." };
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("This list may not be complete: {why}.{root}"),
+                    );
                 }
                 ui.separator();
                 let (key, scroll) =

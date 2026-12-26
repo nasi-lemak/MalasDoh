@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::forward::{ForwardKind, ForwardSpec};
 use crate::profile::{AuthMethod, Profile};
 use crate::proxy::Proxy;
 
@@ -104,6 +105,9 @@ pub fn from_fields(source: Source, raw_name: &str, f: &HashMap<String, String>) 
     {
         p.start_dir = unescape(dir);
     }
+    if source == Source::Putty {
+        p.forwards = get("PortForwardings").map(putty_forwards).unwrap_or_default();
+    }
     let (mut through, mut lost) = (None, None);
     let number = |k: &str| get(k).and_then(|v| v.parse::<u16>().ok());
     let jump = |host: String, port: Option<u16>, user: Option<&str>, key: Option<&str>| Profile {
@@ -157,6 +161,36 @@ pub fn from_fields(source: Source, raw_name: &str, f: &HashMap<String, String>) 
         through = Some(j);
     }
     Some(Found { profile: p, through, lost })
+}
+
+/// PuTTY's tunnels: `L8080=db:5432,R9000=localhost:90,D1080=`, each perhaps
+/// with 4 or 6 (the kind of address) in front, and the address to listen on
+/// before the port. They start with the connection, as there.
+fn putty_forwards(text: &str) -> Vec<ForwardSpec> {
+    let port_of = |s: &str| -> Option<(String, u16)> {
+        let (host, port) = s.rsplit_once(':').unwrap_or(("", s));
+        Some((host.trim_matches(['[', ']']).to_string(), port.parse().ok()?))
+    };
+    let one = |item: &str| -> Option<ForwardSpec> {
+        let item = item.trim().trim_start_matches(['4', '6']);
+        let kind = match item.chars().next()? {
+            'L' => ForwardKind::Local,
+            'R' => ForwardKind::Remote,
+            'D' => ForwardKind::Dynamic,
+            _ => return None,
+        };
+        let (from, to) = item[1..].split_once('=').unwrap_or((&item[1..], ""));
+        let (bind_host, bind_port) = port_of(from)?;
+        let mut f = ForwardSpec { kind, bind_port, auto_start: true, ..Default::default() };
+        if !bind_host.is_empty() {
+            f.bind_host = bind_host;
+        }
+        if f.kind != ForwardKind::Dynamic {
+            (f.target_host, f.target_port) = port_of(to).filter(|(h, _)| !h.is_empty())?;
+        }
+        Some(f)
+    };
+    text.split(',').filter_map(one).collect()
 }
 
 /// PuTTY's proxy command in OpenSSH's terms, if it only uses what both have.
@@ -340,6 +374,22 @@ fn registry(source: Source, path: &str) -> Result<Vec<Found>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn putty_tunnels_come_along() {
+        let t = "Protocol=ssh\nHostName=h\nPortForwardings=L8080=db.example:5432,4R127.0.0.1:9000=localhost:90,D1080=,Lx=y\n";
+        let f = parse_putty_file("x", t).unwrap().profile.forwards;
+        assert_eq!(f.len(), 3);
+        assert_eq!(
+            (f[0].kind, f[0].bind_port, &*f[0].target_host, f[0].target_port),
+            (ForwardKind::Local, 8080, "db.example", 5432)
+        );
+        assert_eq!(
+            (f[1].kind, &*f[1].bind_host, f[1].bind_port, f[1].target_port),
+            (ForwardKind::Remote, "127.0.0.1", 9000, 90)
+        );
+        assert_eq!((f[2].kind, f[2].bind_port, f[2].auto_start), (ForwardKind::Dynamic, 1080, true));
+    }
 
     #[test]
     fn winscp_ini_sessions() {

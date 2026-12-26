@@ -88,7 +88,11 @@ impl Session {
         let (events, id) = (shared.events.clone(), self.id);
         shared.rt.spawn(async move {
             let result = match io.run(&cmd).await {
-                Ok(out) => Ok(String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()),
+                Ok(out) if out.success() => {
+                    let found = String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect();
+                    Ok((found, commands::find_limits(&out.stderr_text())))
+                }
+                Ok(out) => Err(out.stderr_text()),
                 Err(e) => Err(format!("{e:#}")),
             };
             events.session(id, SessionMsg::FindDone { result });
@@ -118,10 +122,19 @@ impl Session {
                 Err(e) => return events.session(session, SessionMsg::LogEnded { id, why: format!("{e:#}") }),
             };
             let mut stderr = Vec::new();
+            // Read as it comes, and handed over as it is shown: a log that
+            // grows faster loses its middle, not the app's memory.
+            let room = Arc::new(tokio::sync::Semaphore::new(OUTPUT_WAITING));
+            let mut waiting = crate::logview::Waiting::default();
             loop {
+                let size = waiting.next_len(OUTPUT_WAITING) as u32;
                 tokio::select! {
+                    permit = room.clone().acquire_many_owned(size), if size > 0 => {
+                        let data = waiting.take(size as usize);
+                        events.session(session, SessionMsg::LogData { id, data, room: permit.ok() });
+                    }
                     ev = stream.events.recv() => match ev {
-                        Some(ssh::StreamEvent::Stdout(data)) => events.session(session, SessionMsg::LogData { id, data }),
+                        Some(ssh::StreamEvent::Stdout(data)) => waiting.push(data),
                         Some(ssh::StreamEvent::Stderr(e)) => stderr.extend_from_slice(&e),
                         ev @ (Some(ssh::StreamEvent::Exited(_)) | None) => {
                             let status = match ev { Some(ssh::StreamEvent::Exited(s)) => s, _ => None };
@@ -131,6 +144,8 @@ impl Session {
                                 Some(s) => format!("Stopped (exit status {s})"),
                                 None => "Stopped".into(),
                             };
+                            let data = waiting.take(usize::MAX);
+                            events.session(session, SessionMsg::LogData { id, data, room: None });
                             events.session(session, SessionMsg::LogEnded { id, why });
                             break;
                         }
@@ -339,9 +354,36 @@ impl Session {
                     events.session(id, SessionMsg::OpDone { result });
                 });
             }
-            A::Chmod { path, mode } => {
-                self.fs_op(shared, format!("Permissions of {path} set to {mode:o}"), move |fs| async move {
-                    fs.chmod(&path, mode).await
+            A::Chmod { files, dirs, modes, recursive } => {
+                let what = match files.iter().chain(&dirs).collect::<Vec<_>>().as_slice() {
+                    [one] => one.to_string(),
+                    all => count(all.len(), "item"),
+                };
+                let said: Vec<String> = [("files", modes[0]), ("folders", modes[1])]
+                    .into_iter()
+                    .filter_map(|(of, m)| m.map(|m| format!("{m:03o} for {of}")))
+                    .collect();
+                if recursive {
+                    let cmd = commands::chmod_all(&files, &dirs, modes);
+                    let done = format!("Permissions of {what} and all inside set: {}", said.join(", "));
+                    let sudo = self.browser.root;
+                    return self.run_op(cmd, "Setting permissions", done, sudo, shared);
+                }
+                let done = format!("Permissions of {what} set: {}", said.join(", "));
+                self.fs_op(shared, done, move |fs| async move {
+                    let [f, d] = modes;
+                    let each = files.into_iter().map(|p| (p, f)).chain(dirs.into_iter().map(|p| (p, d)));
+                    let (mut failed, mut n) = (Vec::new(), 0);
+                    for (path, mode) in each.filter_map(|(p, m)| Some((p, m?))) {
+                        n += 1;
+                        if let Err(e) = fs.chmod(&path, mode).await {
+                            failed.push(format!("{path}: {e:#}"));
+                        }
+                    }
+                    if !failed.is_empty() {
+                        anyhow::bail!("Not set on {} of {n}:\n{}", failed.len(), failed.join("\n"));
+                    }
+                    Ok(())
                 })
             }
             A::TerminalHere(dir) => {

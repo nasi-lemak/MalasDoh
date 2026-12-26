@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use malasdoh_core::journal::{Entry, Journal};
 use malasdoh_core::replace;
 use malasdoh_core::sftp::{Progress, RemoteFs, file_name, join};
 use malasdoh_core::transfer::{self, Checker, Ended, Job, TransferOptions};
@@ -22,6 +23,9 @@ pub struct Relay {
     pub backups: PathBuf,
     pub opts: TransferOptions,
     pub limit: Arc<Semaphore>,
+    pub journal: Journal,
+    /// The journal's entry for a file on the destination.
+    pub entry: Box<dyn Fn(&str) -> Entry + Send + Sync>,
 }
 
 impl Relay {
@@ -49,6 +53,7 @@ impl Relay {
         let replaced = replace::find(dst, &up, &self.dest, Some(dst_check)).await;
         up.set_replaces(&replaced);
         let mut unsaved = 0;
+        let mut saved = Vec::new();
         if self.opts.backup {
             let differ: Vec<_> = replaced.iter().filter(|r| r.same != Some(true)).cloned().collect();
             let b = replace::back_up(dst, &up, &differ, &self.backups).await;
@@ -56,8 +61,25 @@ impl Relay {
                 bail!("Not copied: {} could not be backed up first ({e})", up.files[*i].remote);
             }
             unsaved = b.too_big.len();
+            saved = b.saved;
         }
-        self.step(dst, &mut up, progress, dst_check).await?;
+        let stepped = self.step(dst, &mut up, progress, dst_check).await;
+        self.note_replaced(&up, saved);
+        if let Err(e) = stepped {
+            let (done, all) = (up.done(), up.files.len());
+            let half = up.incomplete_on_server();
+            if !half.is_empty() {
+                let names: Vec<&str> = half.iter().map(String::as_str).collect();
+                return Err(e.context(format!(
+                    "{} on the server left INCOMPLETE (the old version is in Backups… if it was backed up)",
+                    crate::identity::several(&names, 3)
+                )));
+            }
+            return Err(e.context(match done {
+                0 => "nothing was changed on the server".to_string(),
+                _ => format!("{done} of {} were copied before that and stay there", count(all, "file")),
+            }));
+        }
 
         let mut s = format!("Copied to {target}: {}", count(up.files.len(), "file"));
         if up.verified() == up.files.len() && !up.files.is_empty() {
@@ -66,11 +88,25 @@ impl Relay {
         if unsaved > 0 {
             s.push_str(&format!(". {} replaced without a backup, being too big", count(unsaved, "file")));
         }
-        if !down.skipped.is_empty() {
-            let names: Vec<&str> = down.skipped.iter().map(String::as_str).collect();
+        if !down.skipped.is_empty() || !down.unreadable.is_empty() {
+            let names: Vec<&str> = down.unreadable.iter().chain(&down.skipped).map(String::as_str).collect();
             s.push_str(&format!(". Left out: {}", crate::identity::several(&names, 5)));
         }
         Ok(s)
+    }
+
+    /// What was replaced, and has a backup, goes into the change journal.
+    fn note_replaced(&self, up: &Job, saved: Vec<(usize, PathBuf)>) {
+        for (i, backup) in saved {
+            let f = &up.files[i];
+            if f.status != transfer::Status::Done {
+                continue;
+            }
+            let entry = replace::journal_entry((self.entry)(&f.remote), &backup, &f.local);
+            if let Err(e) = self.journal.append(&entry) {
+                tracing::warn!("could not write the change journal: {e:#}");
+            }
+        }
     }
 
     async fn step(&self, fs: &RemoteFs, job: &mut Job, progress: &Progress, checker: &Checker) -> Result<()> {

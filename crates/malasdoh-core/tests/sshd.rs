@@ -94,7 +94,7 @@ async fn exec_and_shell() {
     assert_eq!(out.stdout, b"piped");
 
     let mut shell = conn.open_shell(80, 24, Arc::new(|| {})).await.unwrap();
-    shell.send(b"echo $((6*7))-marker; exit\n").await.unwrap();
+    shell.input.send(b"echo $((6*7))-marker; exit\n").await.unwrap();
     let mut seen = Vec::new();
     let exited = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(ev) = shell.events.recv().await {
@@ -1095,10 +1095,52 @@ async fn file_commands_links_owner_archives_find_and_follow() {
     assert!(gone.await, "tail was stopped on the server");
 }
 
+/// A big paste into a program that is not reading yet, while it prints more
+/// than anyone has read: this once stopped everything on the connection.
+#[tokio::test]
+async fn a_big_paste_does_not_hold_up_the_connection() {
+    let Some(env) = Env::new() else { return };
+    let conn = env.connect().await;
+    let ssh::Shell { input, mut events } = conn.open_shell(80, 24, Arc::new(|| {})).await.unwrap();
+    let writing = tokio::spawn(async move {
+        input.send(b"stty raw -echo; echo rea''dy; sleep 2; head -c 6000000; echo do''ne\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        input.send(&vec![b'x'; 6_000_000]).await.unwrap();
+        input
+    });
+    let mut read = 0;
+    let all = tokio::time::timeout(Duration::from_secs(40), async {
+        let mut last = Vec::new();
+        while let Some(ShellEvent::Output(b)) = events.recv().await {
+            read += b.len();
+            last.extend(b);
+            last.drain(..last.len().saturating_sub(100));
+            if String::from_utf8_lossy(&last).contains("done") {
+                return;
+            }
+        }
+    });
+    let other = tokio::time::timeout(Duration::from_secs(40), async {
+        for _ in 0..10 {
+            conn.exec("true", None).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    let (all, other) = tokio::join!(all, other);
+    assert!(all.is_ok(), "it came back: {read}");
+    assert!(other.is_ok(), "other commands ran meanwhile");
+    writing.await.unwrap().close().await;
+
+    // The same for a command that answers while it is sent its input.
+    let big = vec![b'y'; 8_000_000];
+    let out = tokio::time::timeout(Duration::from_secs(40), conn.exec("cat", Some(&big))).await;
+    assert_eq!(out.expect("no standstill").unwrap().stdout.len(), big.len());
+}
+
 /// Run `script` in an interactive shell and return what it printed.
 async fn shell_output(conn: &ssh::Connection, script: &str) -> String {
     let mut shell = conn.open_shell(200, 24, Arc::new(|| {})).await.unwrap();
-    shell.send(format!("{script}; exit\n").as_bytes()).await.unwrap();
+    shell.input.send(format!("{script}; exit\n").as_bytes()).await.unwrap();
     let mut seen = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(ev) = shell.events.recv().await {

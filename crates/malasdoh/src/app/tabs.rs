@@ -93,9 +93,12 @@ fn refused(error: &str, p: &Profile) -> Option<String> {
         (true, false) => format!("Is the user name {user} right, and the password?"),
         (true, true) => format!("Is the user name {user} right, and the password? None of the keys is allowed there."),
         (false, true) if takes_password => {
-            "Is this key in the server's authorized_keys? The server also takes a password: choose that under \
-             Authentication."
-                .into()
+            // Asking questions may be for a code alone.
+            let also = match accepts.split([',', ' ']).any(|m| m == "password") {
+                true => "also takes a password",
+                false => "may also take a password (it asks questions)",
+            };
+            format!("Is this key in the server's authorized_keys? The server {also}: choose that under Authentication.")
         }
         (false, true) => {
             format!("Is the user name {user} right? The server takes only keys listed in its authorized_keys file.")
@@ -363,7 +366,11 @@ impl App {
         match act {
             Act::Show(id) => self.show_tab(id),
             Act::Close(id) => {
-                if self.sessions.iter().any(|s| s.id == id && (s.has_unsaved() || !s.work().is_empty())) {
+                if self
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == id && (s.has_unsaved() || !s.work().is_empty() || !s.programs().is_empty()))
+                {
                     self.confirm_close = Some(id);
                 } else {
                     self.close_session(id);
@@ -371,7 +378,8 @@ impl App {
             }
             Act::CloseOthers(id) => {
                 self.show_tab(id);
-                let idle = |s: &&Session| s.id != id && !s.has_unsaved() && s.work().is_empty();
+                let idle =
+                    |s: &&Session| s.id != id && !s.has_unsaved() && s.work().is_empty() && s.programs().is_empty();
                 let others: Vec<SessionId> = self.sessions.iter().filter(idle).map(|s| s.id).collect();
                 for o in others {
                     self.close_session(o);

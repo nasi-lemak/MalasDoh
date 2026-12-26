@@ -54,7 +54,13 @@ impl App {
             });
             ui.checkbox(&mut c.replace, "Replace items that already exist there");
             if c.replace {
-                ui.colored_label(ui.visuals().warn_fg_color, "What is replaced there is not backed up.");
+                let text = if self.shared.transfer.read().unwrap().backup {
+                    let most = malasdoh_core::sftp::human_size(malasdoh_core::replace::BACKUP_MAX);
+                    format!("What is replaced there is backed up first, except files over {most}.")
+                } else {
+                    "What is replaced there is not backed up: that is switched off in Settings → Transfers.".into()
+                };
+                ui.colored_label(ui.visuals().warn_fg_color, text);
             }
             ui.label(RichText::new("Files pass through this computer (a private temporary folder), so both servers only need to reach you.").weak().small());
             ui.horizontal(|ui| {
@@ -93,6 +99,8 @@ impl App {
         let Some(dst) = self.sessions.iter_mut().find(|s| s.id == to) else { return };
         let (Some(dst_fs), Some(dst_check)) = (dst.fs(), dst.checker()) else { return };
         let limit = dst.transfer_limit(self.shared.transfer.read().unwrap().parallel);
+        let (profile, root) = (dst.profile.clone(), dst.browser.root);
+        let journal_file = self.shared.paths.journal_file();
         let backups = dst.profile.backup_dir(&self.shared.paths.backups_dir());
         let dest = c.dest.trim().to_string();
         let replace = c.replace;
@@ -114,6 +122,11 @@ impl App {
                 backups: backups.clone(),
                 opts: self.shared.transfer.read().unwrap().clone(),
                 limit: limit.clone(),
+                journal: malasdoh_core::journal::Journal::new(journal_file.clone()),
+                entry: {
+                    let profile = profile.clone();
+                    Box::new(move |path| Session::journal_entry(&profile, path, root))
+                },
             };
             let events = events.clone();
             self.shared.rt.spawn(async move {

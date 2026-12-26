@@ -128,13 +128,16 @@ pub enum SessionMsg {
     LogData {
         id: u64,
         data: Vec<u8>,
+        /// As for a terminal's output.
+        room: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     LogEnded {
         id: u64,
         why: String,
     },
+    /// The paths, and why some may be missing.
     FindDone {
-        result: Result<Vec<String>, String>,
+        result: Result<(Vec<String>, Option<String>), String>,
     },
     Forward(ForwardMsg),
     Sync(SyncMsg),
@@ -482,6 +485,8 @@ pub struct Session {
     pub bookmarks_changed: bool,
     /// The pane shown beside the active one.
     pub split: Option<Pane>,
+    /// The split side had the keyboard last: commands are for that one.
+    split_last: bool,
     /// Disconnected on purpose (not dropped): not reconnected by itself.
     pub disconnected_by_user: bool,
     /// On a narrow screen, which one of the side-by-side parts is shown.
@@ -507,6 +512,8 @@ pub struct Session {
     connecting: Option<tokio::task::AbortHandle>,
     /// A changed file asked to close: save it first?
     close_ask: Option<u64>,
+    /// A terminal asked to close, where something runs.
+    end_ask: Option<u64>,
     /// Close this file once its save is done.
     close_after_save: Option<u64>,
     /// Your own file access, kept while browsing as root.
@@ -575,6 +582,7 @@ impl Session {
             find: FindWindow::default(),
             bookmarks_changed: false,
             split: None,
+            split_last: false,
             disconnected_by_user: false,
             compact_view: CompactView::default(),
             compact_seen: None,
@@ -587,6 +595,7 @@ impl Session {
             just_connected: false,
             connecting: None,
             close_ask: None,
+            end_ask: None,
             close_after_save: None,
             fs_user: None,
             patch: Default::default(),
@@ -653,6 +662,12 @@ impl Session {
             _ => None,
         }));
         v
+    }
+
+    /// Terminals where a program runs that closing them ends.
+    pub fn programs(&self) -> Vec<String> {
+        let ends = |t: &&TermPane| t.is_live() && t.lasting.is_none() && t.term.running();
+        self.terms.iter().filter(ends).map(|t| format!("What runs in \u{201c}{}\u{201d}", t.title())).collect()
     }
 
     /// Open files with changes that are not on the server.
@@ -839,7 +854,7 @@ impl Session {
 
     pub fn handle(&mut self, msg: SessionMsg, shared: &Shared, settings: &Settings) {
         match msg {
-            SessionMsg::LogData { id, data } => {
+            SessionMsg::LogData { id, data, room: _room } => {
                 if let Some(l) = self.logs.iter_mut().find(|l| l.id == id) {
                     l.push(&data);
                 }
@@ -1378,7 +1393,15 @@ impl Session {
                             if let (Some(a), Some(ed)) =
                                 (self.sudo.clone(), self.editors.iter_mut().find(|e| e.id == editor))
                             {
+                                // The draft goes along: as the user's own it
+                                // would be offered after the save.
+                                let had = ed.draft_saved.take().filter(|_| !ed.access.is_sudo()).is_some();
                                 ed.access = a;
+                                let path = ed.session.path.clone();
+                                self.autosave_drafts(shared);
+                                if had {
+                                    shared.drafts.remove(self.profile.id, &path, false);
+                                }
                             }
                             self.save_editor(editor, over, check, shared, settings);
                         }

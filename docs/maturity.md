@@ -34,6 +34,7 @@ or Windows computer.**
 | Another try could write into the upload the server was still copying, and mix versions | Found in the third review; repeated with a slow disk | The server first takes each upload under a name of its own, one command at a time; a try whose end is not known is settled by comparing checksums before anything is sent again | `an_upload_is_put_in_place_once_at_a_time`, `transfer_faults` | Where the server hides other users' processes, theirs count as gone |
 | A later refusal took back the warning that a file is incomplete | Traced in the code | Only a try that went well does | – | – |
 | Recursive permissions were called set although folders were refused | Reproduced with a protected folder | Any refusal is an error, with its reason | `permissions_of_a_whole_folder` | – |
+| On macOS and BSD servers, setting permissions of files gave an error although they were set | CI on macOS | The command is in the order all of them take | `permissions_of_a_whole_folder` | – |
 | "Permissions…" on several files made all like the first | Reproduced: 600 became 644 | Where they differ, nothing is set until it is chosen | `different_permissions_are_not_made_the_same_unasked` | – |
 | Sync did not say that it replaces a newer file | Reproduced | Said in the warning colour | – | – |
 | A folder that cannot be read stopped the whole transfer | Reproduced | Left out and named; the result is "not all", not success | `a_folder_that_could_not_be_read_is_not_all_well` | – |

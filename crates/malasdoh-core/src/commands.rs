@@ -52,7 +52,8 @@ pub fn chmod_all(files: &[String], dirs: &[String], modes: [Option<u32>; 2]) -> 
         false => format!("find -H {} -depth -type d -exec chmod {m:o} {{}} +", list(dirs)),
     });
     if let Some(m) = file.filter(|_| !files.is_empty()) {
-        each.push(format!("chmod {m:o} -- {}", list(files)));
+        // `--` first: after the mode, macOS and BSD take it for a file.
+        each.push(format!("chmod -- {m:o} {}", list(files)));
     }
     if !dirs.is_empty() {
         let (first, then) = if entered { (of_dirs, of_files) } else { (of_files, of_dirs) };

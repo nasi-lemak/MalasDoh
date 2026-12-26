@@ -136,7 +136,7 @@ impl ShellFs {
     }
 
     pub(crate) async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
-        self.run(&format!("chmod {:o} -- {}", mode & 0o7777, q(path)), &format!("changing permissions of {path}"))
+        self.run(&format!("chmod -- {:o} {}", mode & 0o7777, q(path)), &format!("changing permissions of {path}"))
             .await
             .map(drop)
     }
@@ -213,7 +213,7 @@ impl ShellFs {
         progress: Option<&Progress>,
     ) -> Result<()> {
         let p = q(path);
-        let create = |m: u32| format!("umask 077; cat > {p} && chmod {m:o} -- {p}");
+        let create = |m: u32| format!("umask 077; cat > {p} && chmod -- {m:o} {p}");
         let script = match mode {
             WriteMode::Overwrite => format!("[ -f {p} ] || {{ echo 'not an existing file' >&2; exit 2; }}; cat > {p}"),
             WriteMode::CreateNew(Some(m)) => format!("set -C; {}", create(m)),
